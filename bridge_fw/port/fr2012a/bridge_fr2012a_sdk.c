@@ -361,9 +361,10 @@ void sdk_reset(void)
 
 void sdk_enter_bootloader(void)
 {
-    /* FR2012A 的 ROM ISP 入口由厂商烧录工具/Boot 引脚决定，当前无软件入口；
-     * 与 sdk_reset 等价，后续按 EVB 手册补充。 */
-    sdk_reset();
+    extern int fr_boot_request(void);
+    if (fr_boot_request() == 0) {
+        sdk_reset();
+    }
 }
 
 void sdk_sleep_disable(void)

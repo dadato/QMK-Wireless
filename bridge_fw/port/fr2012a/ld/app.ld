@@ -13,8 +13,8 @@
 
 MEMORY
 {
-    /* App 区 256KB：与厂商 ldscript 一致（OTA 镜像大小也按 0x32000 报给 ROM） */
-    FLASH (rx)    : ORIGIN = 0x10000000, LENGTH = 256K
+    /* 独立 BOOT 后的 APP 区，与 boot/fr2012a/layout.h 一致。 */
+    FLASH (rx)    : ORIGIN = 0x10020000, LENGTH = 176K
     RST_MEM (xrw) : ORIGIN = 0x11000000, LENGTH = 0x100
     /* 0x1100C000 以上留给 BLE 闭源栈（其符号表里 __initial_sp = 0x1100C000），
      * 应用只使用 0x11001000..0x1100C000。 */

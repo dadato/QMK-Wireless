@@ -23,9 +23,9 @@
 # 芯片相关参数（SDK 路径 / 源文件集合 / BOOT 镜像源）全部在 port/<chip>/port.mk，
 # 本文件只保留与芯片无关的规则；换芯片时新增 port/<newchip>/ 即可。
 #
-# MounRiver Studio：File → Import → C/C++ → Existing Code as Makefile Project，
-# 选本目录，工具链选 RISC-V，两个 Build Configuration 分别填目标名
-# keyboard / dongle（见 .cproject）。
+# MounRiver Studio Ⅱ：分别打开 mrs/ch58x/<role>/<role>.wvproj，
+# keyboard / dongle / boot_keyboard / boot_dongle 为四个独立原生工程。
+# IDE 使用 GCC12 与同一套源码，不调用本 Makefile。
 #
 # 设计依据：wireless/bridge_fw/docs/bridge_impl_checklist.md §1/§2/§9/§11
 # ===========================================================================
@@ -63,6 +63,20 @@ CC        := $(CROSS)gcc
 OBJCOPY   := $(CROSS)objcopy
 SIZE      := $(CROSS)size
 
+# 仅纯 clean/help 调用豁免；无显式目标（默认 all）及混合目标仍须先检查。
+# 解析阶段失败，避免 make -j 已开始编译才发现 SDK / 子模块或工具链缺失。
+ifneq ($(if $(MAKECMDGOALS),$(filter-out clean help,$(MAKECMDGOALS)),all),)
+CHIP_MISSING_DIRS := $(foreach d,$(CHIP_REQUIRED_DIRS),$(if $(wildcard $(d)/.),,$(d)))
+CHIP_MISSING_FILES := $(foreach f,$(CHIP_REQUIRED_FILES),$(if $(wildcard $(f)),,$(f)))
+ifneq ($(strip $(CHIP_MISSING_DIRS) $(CHIP_MISSING_FILES)),)
+$(error chip=$(CHIP) SDK / 子模块依赖缺失。目录: $(strip $(CHIP_MISSING_DIRS)) 文件: $(strip $(CHIP_MISSING_FILES))。$(CHIP_DEPENDENCY_HINT))
+endif
+MISSING_TOOLS := $(foreach tool,$(CC) $(OBJCOPY) $(SIZE),$(if $(shell command -v "$(tool)" 2>/dev/null),,$(tool)))
+ifneq ($(strip $(MISSING_TOOLS)),)
+$(error 交叉工具链缺失: $(strip $(MISSING_TOOLS))。请将工具链 bin 目录加入 PATH，或设置 CROSS=<工具链前缀>)
+endif
+endif
+
 # --------------------------- 目标合法性 -------------------------------------
 ifeq ($(filter $(TARGET),keyboard dongle),)
 $(error TARGET 必须是 keyboard（模组）或 dongle（接收器），当前为 '$(TARGET)')
@@ -74,7 +88,7 @@ endif
 # （如 fr2012a 的 user_main），由 port.mk 通过 CHIP_APP_MAIN 指定并从通配中排除。
 CHIP_PORT_SRC := $(filter-out $(CHIP_APP_MAIN),$(wildcard $(ROOT)/port/$(CHIP)/*.c))
 OUR_SRC := $(wildcard $(ROOT)/core/*.c) \
-           $(CHIP_PORT_SRC) \
+           $(CHIP_PORT_SRC) $(CHIP_APP_SRC) \
            $(if $(strip $(CHIP_APP_MAIN)),$(CHIP_APP_MAIN),$(ROOT)/app/main.c)
 
 ALL_SRC := $(OUR_SRC) $(CHIP_SDK_SRC) $(RF24_SRC)
@@ -196,6 +210,44 @@ $(foreach s,$(ALL_ASM),$(eval $(call ASSEMBLE_RULE,$(s))))
 # 用法：make images      （产出 BOOT bin/hex + APP + 合并 hex，可直接 WCHISPStudio 烧录）
 # BOOT 源文件/链接脚本/启动文件由 port/<chip>/port.mk 提供（CHIP_BOOT_*）。
 # ===========================================================================
+ifeq ($(CHIP),fr2012a)
+BOOT_DIR := $(ROOT)/build/boot-fr2012a/$(TARGET)
+BOOT_ELF := $(BOOT_DIR)/boot.elf
+BOOT_SRC := $(if $(filter dongle,$(TARGET)),$(CHIP_BOOT_DGL_SRC),$(CHIP_BOOT_KBD_SRC))
+BOOT_CFLAGS := $(ARCH) $(OPT) $(WARN) -std=gnu99 -fmessage-length=0 -fsigned-char \
+               -ffunction-sections -fdata-sections -fno-common -g3 \
+               $(CHIP_CDEFS) -DBRIDGE_FR_BOOT_BUILD \
+               -I$(ROOT)/port/fr2012a/board/$(TARGET) $(CHIP_BOOT_INCS)
+
+.PHONY: boot_keyboard boot_dongle __boot images __images
+boot_keyboard boot_dongle:
+	@$(MAKE) --no-print-directory __boot TARGET=$(patsubst boot_%,%,$@) CHIP=$(CHIP) \
+	        LOG=$(LOG) SLEEP=$(SLEEP)
+
+__boot: $(BOOT_ELF)
+	@$(SIZE) $(BOOT_ELF)
+
+$(BOOT_ELF): $(BOOT_SRC) $(CHIP_BOOT_LD) $(CHIP_BOOT_LIB) $(FR_COMP)/ble/library/syscall_gcc.txt $(ROOT)/Makefile $(CHIP_MK) | $(BOOT_DIR)
+	$(CC) $(BOOT_CFLAGS) -T$(CHIP_BOOT_LD) $(CHIP_LDFLAGS) $(CHIP_BOOT_LDFLAGS) -nostartfiles \
+	      -Wl,--gc-sections -Wl,-Map=$(BOOT_DIR)/boot.map $(SYS_LIBS) \
+	      -o $@ $(BOOT_SRC) $(CHIP_BOOT_LIB)
+	$(OBJCOPY) -O binary $@ $(BOOT_DIR)/boot.bin
+	$(OBJCOPY) -O ihex $@ $(BOOT_DIR)/boot.hex
+
+images: boot_keyboard boot_dongle
+	@$(MAKE) --no-print-directory both CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP)
+	@$(MAKE) --no-print-directory __images TARGET=keyboard CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP)
+	@$(MAKE) --no-print-directory __images TARGET=dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP)
+
+__images: $(BOOT_ELF) $(ELF)
+	$(OBJCOPY) -O binary --gap-fill 0xff --pad-to 0x10020000 $(BOOT_ELF) $(BOOT_DIR)/full.bin
+	@cat $(OUT)/$(BIN).bin >> $(BOOT_DIR)/full.bin
+	$(OBJCOPY) -I binary -O ihex --change-addresses 0x10000000 $(BOOT_DIR)/full.bin $(BOOT_DIR)/full.hex
+	@echo "  FR2012A $(TARGET): $(BOOT_DIR)/full.hex  $(BOOT_DIR)/full.bin"
+
+$(BOOT_DIR):
+	mkdir -p $(BOOT_DIR)
+else
 BOOT_DIR  := $(ROOT)/build/boot
 BOOT_ELF_KBD := $(BOOT_DIR)/bridge_boot_keyboard.elf
 BOOT_ELF_DGL := $(BOOT_DIR)/bridge_boot_dongle.elf
@@ -216,7 +268,7 @@ DONGLE_APP_HEX   := $(ROOT)/build/dongle$(APP_SFX)/bridge_dongle.hex
 
 .PHONY: images
 ifeq ($(strip $(CHIP_BOOT_LD)),)
-# 该芯片无常驻 BOOT（如 fr2012a v1）：只构建 App，不合并整机 hex
+# 该芯片无常驻 BOOT：只构建 App，不合并整机 hex
 images:
 	@echo ""
 	@echo "  chip=$(CHIP) 无常驻 BOOT 镜像：仅构建 App（不做 BOOT+APP 合并）"
@@ -276,10 +328,12 @@ $(BOOT_ELF_DGL): $(CHIP_BOOT_DGL_SRC) $(CHIP_BOOT_ASM) $(CHIP_BOOT_LD) | $(BOOT_
 
 $(BOOT_DIR):
 	mkdir -p $(BOOT_DIR)
+endif
 
 clean:
 	rm -rf $(ROOT)/build
 
 help:
 	@echo "make keyboard|dongle|both [CHIP=ch58x|fr2012a] [LOG=0|1] [SDK_ROOT=<openwch/ch583 仓库根>] [SDK_DIR=<例程目录>] [RF24_DIR=...] [LIB_FLASH_BASE_ADDRESSS=...]"
-	@echo "make images        # BOOT@0x0(模组/接收器) + APP_A@0x2000 + 合并整机 hex（工厂只烧一条）"
+	@echo "make images        # ch58x: BOOT@0x0 + APP_A@0x2000 + 合并整机 hex"
+	@echo "make images CHIP=fr2012a # BOOT@0x10000000(128K) + APP@0x10020000(176K) + 整机 hex/bin"

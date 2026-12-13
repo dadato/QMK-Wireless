@@ -1076,8 +1076,12 @@ void usb_hid_Endpoints_Handler(uint8_t RxStatus, uint8_t TxStatus)
         
 
         usb_Endpoints_FlushRxFIFO();
-        /* 本工程未启用厂商 OTA 通道（EP3 vendor 写入仅丢弃），
-         * 故不向 usb_hid_ota 任务投递事件。 */
+#ifdef BRIDGE_FR_BOOT_BUILD
+        {
+            extern void fr_boot_usb_receive(const uint8_t *data, uint16_t len);
+            fr_boot_usb_receive(lu8_Buffer, lu8_RxCount);
+        }
+#endif
     }
 	
 }

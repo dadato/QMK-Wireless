@@ -82,6 +82,26 @@ RF24_SRC  := $(filter-out %_main.c %Main.c,$(call rwildcard,$(RF24_DIR),%.c))
 RF24_INCS := $(sort $(dir $(call rwildcard,$(RF24_DIR),%.h)))
 endif
 
+# 明确列出通配源码的必要成员，目录为空或部分缺失时也不能静默漏编。
+CHIP_REQUIRED_DIRS := $(SDK_ROOT) $(SDK_DIR)/APP $(SDK_DIR)/Profile \
+                      $(SDK_SHARED)/StdPeriphDriver $(CHIP_SDK_INCS)
+CHIP_REQUIRED_FILES := $(CHIP_SDK_SRC) $(CHIP_SDK_ASM) $(CHIP_SDK_LIBS) \
+                       $(SDK_DIR)/APP/hidkbd.c \
+                       $(addprefix $(SDK_DIR)/Profile/,hiddev.c devinfoservice.c scanparamservice.c) \
+                       $(SDK_DIR)/APP/include/hidkbd.h \
+                       $(addprefix $(SDK_DIR)/Profile/include/,hiddev.h hidkbdservice.h battservice.h devinfoservice.h scanparamservice.h) \
+                       $(addprefix $(SDK_SHARED)/StdPeriphDriver/,CH58x_adc.c CH58x_clk.c CH58x_flash.c CH58x_gpio.c CH58x_i2c.c CH58x_pwm.c CH58x_pwr.c CH58x_spi0.c CH58x_spi1.c CH58x_sys.c CH58x_timer0.c CH58x_timer1.c CH58x_uart0.c CH58x_uart1.c CH58x_uart2.c CH58x_uart3.c CH58x_usbdev.c CH58x_usbhostBase.c CH58x_usbhostClass.c CH58x_usb2dev.c CH58x_usb2hostBase.c CH58x_usb2hostClass.c) \
+                       $(SDK_SHARED)/StdPeriphDriver/inc/CH58x_common.h \
+                       $(SDK_SHARED)/RVMSIS/core_riscv.h \
+                       $(SDK_BLE)/LIB/CH58xBLE_LIB.h \
+                       $(SDK_BLE)/HAL/include/HAL.h $(SDK_BLE)/HAL/include/config.h \
+                       $(SDK_BLE)/BackupUpgrade_IAP/Startup/startup_CH583.S
+CHIP_DEPENDENCY_HINT := 默认 SDK 请在 wireless 仓库根执行 git submodule update --init --recursive -- bridge_fw/port/ch58x/sdk/ch583；外部 SDK 请检查 SDK_ROOT / SDK_DIR
+ifneq ($(strip $(RF24_DIR)),)
+CHIP_REQUIRED_DIRS += $(RF24_DIR)
+CHIP_REQUIRED_FILES += $(RF24_DIR)/RF_PHY.c $(RF24_SRC)
+endif
+
 # --------------------------- 常驻 BOOT 镜像源 -------------------------------
 # 「一个常驻 BOOT」结构（见 port/ch58x/bridge_ota_layout.h）：
 #   模组 BOOT   → 0x00000000（8K，查标志搬运 Stage→APP_A；模组 UART OTA 收包）

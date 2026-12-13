@@ -1,0 +1,47 @@
+{
+  "version":"1.0","hasAllParsed":true,"isNormalMRSProject":true,
+  "basic":{
+    "chipInfo":{"vendor":"WCH","toolchain":"RISC-V","series":"CH58X","rtos":"NoneOS","mcu":"CH582M","artifactType":"executable","link":"WCH-Link","peripheral_version":"1.0"},
+    "linkedFolders":[
+      {"name":"core","location":"../../../core"},
+      {"name":"hal","location":"../../../hal"},
+      {"name":"Port","location":"../../../port/ch58x"},
+      {"name":"App","location":"../../../app"},
+      {"name":"SdkApp","location":"../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HID_Keyboard/APP"},
+      {"name":"Profile","location":"../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HID_Keyboard/Profile"},
+      {"name":"HAL","location":"../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HAL"},
+      {"name":"RVMSIS","location":"../../../port/ch58x/sdk/ch583/EVT/EXAM/SRC/RVMSIS"},
+      {"name":"Startup","location":"../../../port/ch58x/sdk/ch583/EVT/EXAM/SRC/Startup"},
+      {"name":"StdPeriphDriver","location":"../../../port/ch58x/sdk/ch583/EVT/EXAM/SRC/StdPeriphDriver"},
+      {"name":"LIB","location":"../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/LIB"}
+    ],
+    "removedResources":[{"parentLogicPath":"","type":"file","name":"*.wvproj"}],
+    "projectName":"bridge_ch582_keyboard","architecture":"RISC-V","projectType":"c"
+  },
+  "buildConfig":{"configurations":[{
+    "buildArtifact":{"artifact_name":"bridge_keyboard","artifact_extension":"elf","output_prefix":"","artifact_type":"Executable"},
+    "parallelizationNumber":"optimal","stop_on_first_build_error":true,
+    "pre_script":"","pre_script_description":"","post_script":"riscv-wch-elf-objcopy -O binary bridge_keyboard.elf bridge_keyboard.bin","post_script_description":"Create BIN image",
+    "excludeResources":["${project}/Port/sdk","${project}/SdkApp/hidkbd_main.c","${project}/Profile/hidkbdservice.c","${project}/Profile/battservice.c","${project}/HAL/KEY.c","${project}/HAL/LED.c","${project}/HAL/SLEEP.c","${project}/LIB","${project}/StdPeriphDriver/libISP583.a"],
+    "optimization":{"level":"size","message_length":true,"char_is_signed":true,"function_sections":true,"data_sections":true,"no_common_unitialized":true,"other_optimization_flags":""},
+    "warnings":{"enable_all_common_warnings":true,"other_warning_flags":"-Wno-unused-parameter"},
+    "debugging":{"debug_level":"default","debug_format":"default","other_debugging_flags":"-g3"},
+    "assembler":{"preprocessor":{"use_preprocessor":true,"defined_symbols":[],"undefined_symbols":[]},"includes":{"include_paths":["${project}/../../../core","${project}/../../../hal","${project}/../../../port/ch58x","${project}/../../../app/keyboard","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HID_Keyboard/APP/include","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HID_Keyboard/Profile/include","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/SRC/StdPeriphDriver/inc","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HAL/include","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/LIB","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/SRC/RVMSIS"],"include_system_paths":[],"include_files":[]},"miscellaneous":{"assembler_flags":[],"other_assembler_flags":"-g3"}},
+    "ccompiler":{"preprocessor":{"defined_symbols":["HAL_SLEEP=TRUE","BLE_BUFF_MAX_LEN=128"],"undefined_symbols":[]},"includes":{"include_paths":["${project}/../../../core","${project}/../../../hal","${project}/../../../port/ch58x","${project}/../../../app/keyboard","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HID_Keyboard/APP/include","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HID_Keyboard/Profile/include","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/SRC/StdPeriphDriver/inc","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/HAL/include","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/LIB","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/SRC/RVMSIS"],"include_system_paths":[],"include_files":[]},"optimization":{"language_standard":"gnu99","other_optimization_flags":""},"warnings":{"other_warning_flags":""},"miscellaneous":{"other_compiler_flags":""}},
+    "clinker":{"general":{"scriptFiles":["${project}/../../../app/keyboard/Link_App216K.ld"],"do_not_use_standard_start_files":true,"remove_unused_sections":true},"libraries":{"libraries":[],"library_search_path":[]},"miscellaneous":{"picolibc":"disabled","linker_flags":["--print-memory-usage"],"other_objects":["${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/BLE/LIB/LIBCH58xBLE.a","${project}/../../../port/ch58x/sdk/ch583/EVT/EXAM/SRC/StdPeriphDriver/libISP583.a"],"generate_map":"\"${BuildArtifactFileBaseName}.map\"","use_newlib_nano":true,"do_not_use_syscalls":true,"other_linker_flags":""}},
+    "archiver":{"archiver_flags":"-r","libOutputPrefix":"lib"},
+    "createFlash":{"enabled":true,"outputFileFormat":"ihex","copy_only_sections":[],"other_flags":""},
+    "createList":{"enabled":true,"display_source":true,"display_all_headers":true,"demangle_names":true,"display_line_numbers":true,"wide_lines":true,"other_flags":""},
+    "printSize":{"enabled":true,"size_format":"berkeley","other_flags":""},"configVariables":[],
+    "riscvTargetProcessor":{"architecture":"rv32i","multiply_extension":true,"atomic_extension":true,"floating_point":"none","compressed_extension":true,"integer_ABI":"ilp32","floating_point_ABI":"none","tuning":"default","code_model":"any","small_data_limit":8,"align":"default","save_restore":false,"other_target_flags":""},
+    "component_toolchain":"${WCH:Toolchain:GCC12}","name":"../../../build/mrs/ch58x/keyboard"
+  }]},
+  "flashConfig":{"mcutype":"CH58x","address":"0x00002000","target_path":"../../../build/mrs/ch58x/keyboard/bridge_keyboard.hex","clkSpeed":"High","erase":true,"program":true,"verify":true,"reset":true,"clearcodeflash":false},
+  "debugConfigurations":{
+    "openOCDCfg":{"useLocalOpenOCD":true,"executable":"${WCH:OpenOCD:default}","gdbport":3333,"telnetport":4444,"tclport":6666,"configOptions":["-f \"${WCH:OpenOCD:default}/bin/wch-riscv.cfg\""],"host":"127.0.0.1","port":3333,"skipDownloadBeforeDebug":true,"enablePageEraser":false},
+    "gdbCfg":{"executable":"${WCH:Toolchain:GCC12}","options":[],"commands":["set mem inaccessible-by-default off","set architecture riscv:rv32","set remotetimeout unlimited"]},
+    "startup":{"initCommands":{"initReset":true,"initResetType":"init","additionalCommands":[]},"loadedFiles":{"loadSymbols":true,"useProjBinaryForSymbols":true,"loadImage":false,"useProjBinaryForImage":true},"runCommands":{"runReset":true,"runResetType":"halt","additionalCommands":[],"setBreakAt":"handle_reset","continue":true,"setBreak":true},"debugInRAM":false},
+    "svdpath":null,"output":{"showDebugGDBTrace":true,"saveDebugOutputToFile":false,"showDebugOutputTimestamps":true},
+    "reserve":{"PROGRAM_NAME":"../../../build/mrs/ch58x/keyboard/bridge_keyboard.elf","PROJECT_ATTR":"bridge_ch582_keyboard","PROJECT_BUILD_CONFIG_AUTO_ATTR":true,"PROJECT_BUILD_CONFIG_ID_ATTR":"","ATTR_BUILD_BEFORE_LAUNCH_ATTR":2,"GdbServerAllocateConsole":true,"GdbServerAllocateTelnetConsole":false,"StartGdbCLient":true,"UPDATE_THREADLIST_ON_SUSPEND":false}
+  }
+}

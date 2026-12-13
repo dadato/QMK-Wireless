@@ -31,6 +31,7 @@
 #include "bridge_usb_fr2012a.h"
 #include "bridge_app.h"
 #include "bridge_log.h"
+#include "layout.h"
 
 #define BRIDGE_MOD_BOOT "boot"
 
@@ -51,7 +52,7 @@ const struct jump_table_version_t _jump_table_version
 
 const struct jump_table_image_t _jump_table_image
     __attribute__((section("jump_table_1"))) = {
-        .image_size = 0x32000u,
+        .image_size = FR_BOOT_APP_SIZE,
         .image_type = IMAGE_TYPE_APP,
 };
 

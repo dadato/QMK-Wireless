@@ -388,29 +388,30 @@ int port_radio_test_mode(uint8_t mode, uint8_t channel, uint8_t power)
     return BRIDGE_ERR_UNSUPPORTED;
 }
 
-/* ============================ 固件升级（FR2012A v1 不支持） ============================ */
+#include "boot_common.h"
+
+/* ============================ 独立 BOOT 暂存升级 ============================ */
 
 int port_fw_begin(uint32_t total_len)
 {
-    (void)total_len;
-    return BRIDGE_ERR_UNSUPPORTED;
+    return fr_boot_begin(total_len);
 }
 
 int port_fw_write(uint32_t offset, const uint8_t *d, uint16_t len)
 {
-    (void)offset;
-    (void)d;
-    (void)len;
-    return BRIDGE_ERR_UNSUPPORTED;
+    return fr_boot_write(offset, d, len);
 }
 
 void port_fw_finish(uint16_t crc)
 {
-    (void)crc;
+    if (fr_boot_finish(crc) == BRIDGE_OK) {
+        sdk_reset();
+    }
 }
 
 void port_fw_abort(void)
 {
+    (void)fr_boot_abort();
 }
 
 /* ============================ 电源 / 系统 ============================ */

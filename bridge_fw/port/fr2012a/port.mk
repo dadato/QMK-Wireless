@@ -26,16 +26,17 @@ SYS_LIBS  := --specs=nano.specs --specs=nosys.specs
 # 闭源库要求链接其符号地址表（第二个 -T）
 CHIP_LDFLAGS := -T$(FR_COMP)/ble/library/syscall_gcc.txt
 
-# 应用占用 0x10000000 起的 256KB（见 port/fr2012a/ld/app.ld）；
+# 应用占用 0x10020000 起的 176KB，前 128KB 为独立 BOOT；
 # NV / MAC / BLE 绑定区在其后 0x7A000 / 0x7B000 / 0x7D000~0x7F000。
 CHIP_CDEFS   := -DFLASH_CAPACITY=0x00080000
 
 # 角色入口：厂商 ROM 的 main() 调用 user_main()，故不用 app/main.c
 CHIP_APP_MAIN := $(ROOT)/port/fr2012a/bridge_fr2012a_boot.c
+CHIP_APP_SRC := $(ROOT)/boot/fr2012a/boot_common.c
 
 # 板级头：本芯片把 keyboard/dongle 的 bridge_board.h 放在 port/fr2012a/board/ 下，
 # 必须排在 -Iapp/$(TARGET) 之前，避免误用 CH58x 的同名板级头。
-CHIP_INCS := -I$(ROOT)/port/fr2012a/board/$(TARGET)
+CHIP_INCS := -I$(ROOT)/port/fr2012a/board/$(TARGET) -I$(ROOT)/boot/fr2012a
 
 # 输出目录后缀：与 ch58x 的 build/<target>/ 分开，避免不同架构目标文件混用
 CHIP_OUT_SUFFIX := -fr2012a
@@ -81,7 +82,40 @@ CHIP_SDK_INCS := $(FR_COMP)/driver/include \
                  $(ROOT)/port/fr2012a/usb \
                  $(ROOT)/port/fr2012a/hid
 
-# v1 无 BOOT 镜像：CHIP_BOOT_* 留空（`make images` 只构建 App）
-CHIP_BOOT_LD  :=
+# SDK 必需头、源及 GNU 专用库/ROM 符号表由顶层在解析阶段统一检查。
+CHIP_REQUIRED_DIRS := $(FR_ROOT) $(FR_COMP) $(CHIP_SDK_INCS)
+CHIP_REQUIRED_FILES := $(CHIP_SDK_SRC) $(CHIP_SDK_LIBS) \
+                       $(FR_COMP)/ble/library/syscall_gcc.txt \
+                       $(addprefix $(FR_COMP)/driver/include/,driver_system.h driver_pmu.h driver_gpio.h driver_uart.h driver_uart_ex.h driver_flash.h driver_wdt.h usb_core.h usb_dev.h) \
+                       $(FR_COMP)/modules/platform/include/plf.h \
+                       $(FR_COMP)/modules/platform/include/jump_table.h \
+                       $(FR_COMP)/modules/platform/include/cmsis/core_cm3.h \
+                       $(FR_COMP)/modules/common/include/co_log.h \
+                       $(FR_COMP)/modules/sys/include/sys_utils.h \
+                       $(addprefix $(FR_COMP)/modules/os/include/,os_timer.h os_task.h os_mem.h) \
+                       $(FR_COMP)/ble/include/ble_stack.h \
+                       $(FR_COMP)/ble/include/gap/gap_api.h \
+                       $(addprefix $(FR_COMP)/ble/include/gatt/,gatt_api.h gatt_sig_uuid.h)
+CHIP_DEPENDENCY_HINT := 请安装完整 FR800x SDK v2.2（含 GNU 库），或设置 FR_ROOT=<fr8000u-customer 目录>
+
+# 独立 BOOT：不编译 APP 入口、业务 core 或 BLE HID 服务。
+CHIP_BOOT_LD := $(ROOT)/boot/fr2012a/boot.ld
 CHIP_BOOT_ASM :=
-CHIP_BOOT_LIB :=
+CHIP_BOOT_LIB := $(CHIP_SDK_LIBS)
+CHIP_BOOT_LDFLAGS := -Wl,--wrap=rwble_hl_init_imp,--wrap=prf_itf_get_imp
+CHIP_BOOT_KBD_SRC := $(ROOT)/boot/fr2012a/boot_main.c \
+                     $(ROOT)/boot/fr2012a/boot_common.c \
+                     $(ROOT)/core/bridge_crc16.c \
+                     $(FR_COMP)/driver/driver_pmu.c \
+                     $(FR_COMP)/driver/driver_gpio.c \
+                     $(FR_COMP)/driver/driver_uart_ex.c \
+                     $(FR_COMP)/driver/driver_flash.c \
+                     $(FR_COMP)/modules/common/src/co_log.c \
+                     $(FR_COMP)/toolchain/gcc/boot_vectors.c
+CHIP_BOOT_DGL_SRC := $(CHIP_BOOT_KBD_SRC) \
+                     $(FR_COMP)/driver/usb_core.c \
+                     $(FR_COMP)/driver/usb_dev.c \
+                     $(ROOT)/port/fr2012a/usb/usb_hid_user.c
+CHIP_BOOT_INCS := -I$(ROOT)/boot/fr2012a -I$(ROOT)/core -I$(ROOT)/port/fr2012a \
+                  $(addprefix -I,$(CHIP_SDK_INCS))
+CHIP_REQUIRED_FILES += $(CHIP_BOOT_KBD_SRC) $(CHIP_BOOT_DGL_SRC) $(CHIP_BOOT_LD)
