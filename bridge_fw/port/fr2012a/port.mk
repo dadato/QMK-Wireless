@@ -8,14 +8,14 @@
 #   C:\ChibiStudio\tools\GNU Tools ARM Embedded\11.3 2022.08\bin）
 #   命令行覆盖示例：make keyboard CHIP=fr2012a CROSS=/d/gcc-arm/bin/arm-none-eabi-
 #
-# 厂商 SDK 目录（可覆盖）：wireless/vendor/FREQCHIP/FR8000U-SDK-v2.2
+# 厂商 SDK 目录（可覆盖）：wireless/vendor/FREQCHIP/sdk_v2.2/fr8000u-customer
 #   components/driver            外设驱动 + USB 栈（driver_pmu/gpio/uart_ex/flash、
 #                                usb_core/usb_dev/usb_hid），随工程编译
 #   components/ble/library       libfr800x_stack.a + syscall_gcc.txt（符号地址表）
 #   components/ble/profiles      厂商 GATT 服务（hid_service）
 #   components/toolchain/gcc     启动向量 boot_vectors.c
 #   components/modules/...       co_log 与 OS/平台头文件
-FR_ROOT ?= $(ROOT)/../vendor/FREQCHIP/FR8000U-SDK-v2.2
+FR_ROOT ?= $(ROOT)/../vendor/FREQCHIP/sdk_v2.2/fr8000u-customer
 FR_COMP := $(FR_ROOT)/components
 
 # --------------------------- 工具链 / 编译参数 ------------------------------

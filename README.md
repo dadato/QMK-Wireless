@@ -64,7 +64,7 @@ make keyboard CHIP=fr2012a           # 切换到 FR2012A 适配层
 - `SLEEP=0`：`build/{keyboard,dongle}-nosleep/`
 - 整机合并：`build/boot/bridge_keyboard_full.hex`、`build/boot/bridge_dongle_full.hex`
 
-FR2012A 构建前需将厂商 SDK 放到 `vendor/FREQCHIP/FR8000U-SDK-v2.2`（该目录默认被忽略）。
+FR2012A 构建前需将厂商 SDK 放到 `vendor/FREQCHIP/sdk_v2.2/fr8000u-customer`（该目录默认被忽略）。
 
 ## 文档
 

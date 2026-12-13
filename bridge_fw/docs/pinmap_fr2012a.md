@@ -1,7 +1,7 @@
 # FR2012A 端口（port/fr2012a）引脚与构建说明
 
 > 芯片：FreqChip FR2012A（FR800x 系列，ARM Cortex-M3）
-> 厂商资料：`wireless/vendor/FREQCHIP/FR8000U-SDK-v2.2`（厂商 SDK v2.2 / FR8000U）
+> 厂商资料：`wireless/vendor/FREQCHIP/sdk_v2.2/fr8000u-customer`（厂商 SDK v2.2 / FR8000U）
 > 构建：`make keyboard CHIP=fr2012a` / `make dongle CHIP=fr2012a`
 >
 > **引脚为初版默认值，投板前须对照 `FR201x-U_GPIO复用功能表` 与 EVB 原理图核对。**
