@@ -8,7 +8,8 @@
  *   - 厂商 ROM 启动流程要求用户实现 `user_main()`（而非 `main()`），
  *     由 port/fr2012a/bridge_fr2012a_boot.c 提供；
  *   - BLE 协议栈是闭源库 libfr800x_stack.a，需 jump_table 段描述镜像与栈顶；
- *   - 本芯片只有 BLE 射频，`BRIDGE_RADIO_2G4` 在 v1 映射为「与接收器的私有 BLE 链路」。
+ *   - 本端口业务射频通过 BLE 栈实现，`BRIDGE_RADIO_2G4` 映射为私有 BLE GATT 链路，
+ *     不代表已实现原始 2.4GHz PHY；SRRC 连续载波测试独立于业务数据通路。
  */
 #ifndef BRIDGE_CHIP_H
 #define BRIDGE_CHIP_H
@@ -16,7 +17,8 @@
 /* 上电引导：系统时钟 → MAC/BLE 协议栈 → 桥服务注册 → core 初始化。 */
 void bridge_chip_boot(void);
 
-/* 每轮主循环：串口 TX 排空 → BLE 连接维护 → USB(Dongle) → core 主循环。 */
+/* 主循环任务上下文每轮调用：UART TX → BLE 维护 → USB(Dongle) → core → 睡眠。
+ * 外层须先推进 SDK BLE 调度；本接口不是中断入口，也不保证排空所有队列。 */
 void bridge_chip_poll(void);
 
 #endif /* BRIDGE_CHIP_H */

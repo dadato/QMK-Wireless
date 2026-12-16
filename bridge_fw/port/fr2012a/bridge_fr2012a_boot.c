@@ -44,18 +44,24 @@ extern void patch_init(void);
 static uint32_t s_stack[FR_STACK_SIZE / sizeof(uint32_t)]
     __attribute__((section("stack_section")));
 
+/* ROM/独立 BOOT 读取的启动契约：栈顶为 RAM 末端，版本号为镜像元数据。 */
 const struct jump_table_version_t _jump_table_version
     __attribute__((section("jump_table_3"))) = {
         .stack_top_address = &s_stack[FR_STACK_SIZE / sizeof(uint32_t)],
         .firmware_version  = 0x00000001u,
 };
 
+/* image_size 填 APP 分区容量（176KB），不是当前 bin 实际字节数；
+ * jump_table 段由链接脚本 KEEP 保留在 APP 起始地址。 */
 const struct jump_table_image_t _jump_table_image
     __attribute__((section("jump_table_1"))) = {
         .image_size = FR_BOOT_APP_SIZE,
         .image_type = IMAGE_TYPE_APP,
 };
 
+/* 上电任务上下文初始化 BLE：先设本机地址，再分配栈缓冲、安装补丁与绑定管理。
+ * sdk_mac_get 的地址为本工程持久地址，并非厂商保证的芯片唯一地址；
+ * 配置的两条连接为栈资源预算，业务层仍只维护一个活动对端。 */
 static void fr_ble_stack_boot(void)
 {
     uint8_t     mac[6];
@@ -85,16 +91,19 @@ static void fr_ble_stack_boot(void)
                           BLE_REMOTE_SERVICE_SAVE_ADDR, 8, true);
 }
 
+/* 仅在 user_main 启动时调用一次；依赖 SDK 启动代码已完成 RAM 初始化。
+ * BLE 服务先注册，core 再加载 NV 并选择模式；接收器最后打开 USB 枚举。 */
 void bridge_chip_boot(void)
 {
     sdk_sys_init();             /* 时钟 / Flash / GPIO */
 
     fr_ble_stack_boot();        /* MAC + 协议栈 + 绑定管理 */
-    /* 厂商快速响应（double rate）：必须在 patch_init() 之后调用；
-     * 本包库未导出 → 返回 false，连接间隔回落到 7.5ms。 */
+    /* 厂商快速响应（double rate）：必须在 patch_init() 之后调用。
+     * 当前 SDK v2.2 库提供该能力；若换库缺少弱符号，则回落到 7.5ms 下限。
+     * 实际连接间隔仍取决于对端协商，不调用依赖缺失符号的 evt_time_min_slot_enable。 */
     (void)sdk_rf_fast_response_enable();
     sdk_rf_set_tx_power_max();
-    sdk_tick_init();            /* 1ms 时基（协议栈 os_timer 就绪后） */
+    sdk_tick_init();            /* 栈初始化后启用连续毫秒时基，不创建周期唤醒定时器 */
 
     bridge_fr_ble_init();       /* GAP 回调 / 安全参数 / HID + 桥服务注册 */
     bridge_gatt_init();
@@ -109,7 +118,9 @@ void bridge_chip_boot(void)
           BRIDGE_BOARD_IS_DONGLE ? "dongle" : "keyboard");
 }
 
-/* 厂商 ROM 的 main() 会调用本函数（见 components/toolchain/gcc/boot_vectors.c） */
+/* 厂商启动链中的 main() 调用本函数；应用不另定义 main，循环不返回。
+ * 每轮先按 SDK 许可推进协议栈，再执行有界业务轮询及睡眠判定；
+ * 不能在业务轮询里长期阻塞，否则会延误连接事件与协议栈回调。 */
 void user_main(void)
 {
     bridge_chip_boot();

@@ -1,15 +1,8 @@
-/*
- * Memory Spaces Definitions.
- *
- * Need modifying for a specific board.
- *   FLASH.ORIGIN: starting address of flash
- *   FLASH.LENGTH: length of flash
- *   RAM.ORIGIN: starting address of RAM bank 0
- *   RAM.LENGTH: length of RAM bank 0
- *
- * The values below can be addressed in further linker scripts
- * using functions like 'ORIGIN(RAM)' or 'LENGTH(RAM)'.
- */
+/* FR2012A GNU APP 链接布局，与独立 BOOT 的 layout.h 共用分区契约。
+ * 所有 ORIGIN 均为 CPU 绝对地址，区别于 flash_* API 的相对偏移。
+ * APP 在 0x10020000 运行；0x1004C000 起为升级暂存区，不能链接普通代码。
+ * AT>FLASH 指定 RAM 段的加载镜像地址，SDK 启动代码按 .inits 表搬运。
+ * 向量表独占 RAM 首 256B，用户 RAM 从 0x11001000 起，栈顶为 0x1100C000。 */
 
 MEMORY
 {
@@ -32,6 +25,7 @@ ENTRY(main)
 
 SECTIONS
 {
+    /* ROM/BOOT 的镜像和栈顶元数据必须保留，即使业务代码未直接引用。 */
     .jump_table : ALIGN(4)
     {
         KEEP(*(jump_table_0))
@@ -71,6 +65,8 @@ SECTIONS
 
     } >FLASH
 
+    /* SDK 驱动注册表：用起止符号遍历，KEEP 防止 --gc-sections 裁掉注册项。
+     * core/bus/early/vfs/level/post 各表依赖 SDK 初始化顺序，不能随意合并。 */
     .core_driver_entry (.):ALIGN(4)
     {
         . = ALIGN(4);
@@ -246,7 +242,7 @@ SECTIONS
 
     } >FLASH
 
-	/* ARM magic sections */
+	/* ARM 异常展开元数据及边界符号；保留工具链标准段，不属于业务 NV。 */
 	.ARM.extab : ALIGN(4)
    	{
        *(.ARM.extab* .gnu.linkonce.armextab.*)
@@ -266,10 +262,8 @@ SECTIONS
 
     /* MEMORY_ARRAY */
 
-	/*
-     * For Cortex-M devices, the beginning of the startup code is stored in
-     * the .isr_vector section, which goes to FLASH.
-     */
+	/* 中断向量运行地址在 RST_MEM（RAM），初值保存在 FLASH。
+     * SDK 启动按 vector_regions 表搬运并设置 VTOR，不能按普通 Flash 向量理解。 */
     .isr_vector : ALIGN(4)
     {
         FILL(0xFF)
@@ -288,6 +282,8 @@ SECTIONS
      * It is one task of the startup to copy the initial values from
      * FLASH to RAM.
      */
+    /* 睡眠/Flash 不可读阶段使用的代码复制到 RAM；函数自身及该阶段调用链
+     * 必须满足 RAM/ROM 可执行约束，仅给入口加 section 并不能搬运全部依赖。 */
     .critical_regions_front : ALIGN(4)
     {
         *(.ram_code_front.*)            /* RAM code */
@@ -349,7 +345,7 @@ SECTIONS
         _end_noinit = .;
     } > RAM
 
-    /* User_heap section, used to check that there is enough RAM left */
+    /* 预留 1KB 用户堆预算，NOLOAD 不占 bin；不等同于 SDK heap_ke 的大小。 */
     .user_heap_section (NOLOAD):
     {
         . = ALIGN(4);
@@ -358,6 +354,7 @@ SECTIONS
     } >RAM
 
 
+    /* 闭源栈的内核堆由输入段给出，必须位于固定栈区之前并保留。 */
     .heap_ke (NOLOAD) : ALIGN(4)
     {
         KEEP(*(heap_ke))
@@ -367,7 +364,8 @@ SECTIONS
     /* ROM 启动用栈：`jump_table_3.stack_top_address` 指向本段末尾
      * （见 port/fr2012a/bridge_fr2012a_boot.c 的 s_stack）。
      * 显式贴到 RAM 顶端（= 库里 __initial_sp = 0x1100C000），
-     * 使栈向下增长时有 .bss 之后的整段空闲可缓冲。 */
+     * 栈保留 2KB；向下增长不得越过 __stack_start__ 覆盖堆/业务数据。
+     * 链接布局不替代运行期栈溢出检查。 */
     .stack_section (NOLOAD) : ALIGN(8)
     {
         . = ORIGIN(RAM) + LENGTH(RAM) - 0x800;

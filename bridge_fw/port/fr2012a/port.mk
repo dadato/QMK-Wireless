@@ -12,7 +12,7 @@
 #   components/driver            外设驱动 + USB 栈（driver_pmu/gpio/uart_ex/flash、
 #                                usb_core/usb_dev/usb_hid），随工程编译
 #   components/ble/library       libfr800x_stack.a + syscall_gcc.txt（符号地址表）
-#   components/ble/profiles      厂商 GATT 服务（hid_service）
+#   components/ble/profiles      GATT profile 头文件；HID 实现编译本端口自有副本
 #   components/toolchain/gcc     启动向量 boot_vectors.c
 #   components/modules/...       co_log 与 OS/平台头文件
 FR_ROOT ?= $(ROOT)/../vendor/FREQCHIP/sdk_v2.2/fr8000u-customer
@@ -27,7 +27,9 @@ SYS_LIBS  := --specs=nano.specs --specs=nosys.specs
 CHIP_LDFLAGS := -T$(FR_COMP)/ble/library/syscall_gcc.txt
 
 # 应用占用 0x10020000 起的 176KB，前 128KB 为独立 BOOT；
+# 暂存区为偏移 0x4C000 起的 176KB，元数据备份/主副本位于 0x78000/0x79000；
 # NV / MAC / BLE 绑定区在其后 0x7A000 / 0x7B000 / 0x7D000~0x7F000。
+# FLASH_CAPACITY 描述物理芯片容量，不扩大 APP 链接区，修改分区需同步 layout.h。
 CHIP_CDEFS   := -DFLASH_CAPACITY=0x00080000
 
 # 角色入口：厂商 ROM 的 main() 调用 user_main()，故不用 app/main.c
@@ -61,7 +63,7 @@ CHIP_SDK_SRC += $(FR_COMP)/driver/usb_core.c \
                 $(FR_COMP)/driver/usb_dev.c \
                 $(ROOT)/port/fr2012a/usb/usb_hid_user.c
 else
-# 模组：HOGP HID 服务（键盘 / 多媒体 / 鼠标报表）
+# 模组：本端口 HOGP HID 服务（键盘 / LED / 消费者 / 鼠标 / 系统报表）
 CHIP_SDK_SRC += $(ROOT)/port/fr2012a/hid/hid_service.c
 endif
 
@@ -99,6 +101,9 @@ CHIP_REQUIRED_FILES := $(CHIP_SDK_SRC) $(CHIP_SDK_LIBS) \
 CHIP_DEPENDENCY_HINT := 请安装完整 FR800x SDK v2.2（含 GNU 库），或设置 FR_ROOT=<fr8000u-customer 目录>
 
 # 独立 BOOT：不编译 APP 入口、业务 core 或 BLE HID 服务。
+# wrap 两个 SDK host/profile 初始化符号，避免 BOOT 拉入不需要的 BLE host 逻辑；
+# 仍保留 ROM 符号表和启动库，不能用 APP 的入口或链接脚本替代。
+# USB BOOT 与 APP 共用描述符源，接收入口由编译条件选择，旧 usb_hid_ota 不在源集。
 CHIP_BOOT_LD := $(ROOT)/boot/fr2012a/boot.ld
 CHIP_BOOT_ASM :=
 CHIP_BOOT_LIB := $(CHIP_SDK_LIBS)

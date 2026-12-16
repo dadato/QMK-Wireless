@@ -15,9 +15,11 @@
 #include "bridge_log.h"
 #include "bridge_gatt_fr2012a.h"
 #include "bridge_fr2012a.h"
+#include "bridge_ble_fr2012a.h"
 
 #define BRIDGE_MOD_GATT "gatt"
 
+/* 本地属性下标（不是 ATT 句柄）：服务 + RX 声明/值 + TX 声明/值/CCCD。 */
 enum {
     BGS_IDX_SERVICE = 0,
     BGS_IDX_RX_DECL,
@@ -28,6 +30,10 @@ enum {
     BGS_IDX_NB,
 };
 
+/* 单活动连接：conidx=FF 为无连接，ntf_enabled 是当前链路的通知资格。
+ * tx_ccc 保存主机写入的两字节小端 CCCD 值，bit0 允许 Notification；
+ * 资格在建链/断链时重置，但字节缓冲不随每次链路事件清零，不能仅读缓冲判断就绪。
+ * rx_value 是初始化清零的保留缓冲；实际 RX 直接使用 SDK 事件数据，不在此缓存。 */
 static uint8_t s_svc_uuid[2] = { LO_UINT16(BRIDGE_GATT_SVC_UUID),
                                  HI_UINT16(BRIDGE_GATT_SVC_UUID) };
 static uint8_t s_rx_value[BRIDGE_GATT_PAYLOAD_MAX];
@@ -37,6 +43,8 @@ static uint8_t s_conidx = 0xFFu;
 static bool    s_ntf_enabled;
 static gatt_service_t s_svc;
 
+/* FFF1 值以 WRITE 属性交给 SDK 写事件，FFF2 仅 NOTI；
+ * CCCD 可读写 2B，本层不要求配对加密，也不将私有模式当 HOGP 服务。 */
 static const gatt_attribute_t s_att_table[BGS_IDX_NB] = {
     [BGS_IDX_SERVICE] = {
         { UUID_SIZE_2, UUID16_ARR(GATT_PRIMARY_SERVICE_UUID) },
@@ -76,6 +84,9 @@ static const gatt_attribute_t s_att_table[BGS_IDX_NB] = {
     },
 };
 
+/* msg 为服务端 GATT 事件：CCCD 读返回 2B，RX 值读返回空；其他事件返回 0。
+ * RX 写 <=67B 原样交 port（语义/空帧校验在上层），CCCD 必须恰好 2B，
+ * bit0 开启时通知 BLE 层 private_ready；建链/断链只重置资格，不恢复历史订阅。 */
 static uint16_t bgs_msg_handler(gatt_msg_t *msg)
 {
     switch (msg->msg_evt) {
@@ -90,12 +101,17 @@ static uint16_t bgs_msg_handler(gatt_msg_t *msg)
         break;
 
     case GATTC_MSG_WRITE_REQ:
-        if (msg->att_idx == BGS_IDX_RX_VAL) {
+        if (msg->att_idx == BGS_IDX_RX_VAL &&
+            msg->param.msg.msg_len <= BRIDGE_GATT_PAYLOAD_MAX) {
             bridge_fr2012a_link_rx(msg->param.msg.p_msg_data,
                                    (uint8_t)msg->param.msg.msg_len);
-        } else if (msg->att_idx == BGS_IDX_TX_CFG) {
+        } else if (msg->att_idx == BGS_IDX_TX_CFG &&
+                   msg->param.msg.msg_len == sizeof(s_tx_ccc)) {
             memcpy(s_tx_ccc, msg->param.msg.p_msg_data, sizeof(s_tx_ccc));
             s_ntf_enabled = ((s_tx_ccc[0] & 0x01u) != 0u);
+            if (s_ntf_enabled) {
+                bridge_fr_ble_private_ready(msg->conn_idx);
+            }
             LOG_I(BRIDGE_MOD_GATT, "bridge notif %s",
                   s_ntf_enabled ? "on" : "off");
         }
@@ -119,6 +135,7 @@ static uint16_t bgs_msg_handler(gatt_msg_t *msg)
     return 0;
 }
 
+/* 清本地保留值与 CCCD，再注册属性表及回调；s_svc_id 保存 SDK 服务 ID。 */
 void bridge_gatt_init(void)
 {
     memset(s_rx_value, 0, sizeof(s_rx_value));
@@ -132,12 +149,15 @@ void bridge_gatt_init(void)
     LOG_I(BRIDGE_MOD_GATT, "bridge svc id=%u", (unsigned)s_svc_id);
 }
 
+/* conidx 为 SDK 索引，up=false 撤销为 FF；无论建立或撤销都要求重新订阅 TX。 */
 void bridge_gatt_set_link(uint8_t conidx, bool up)
 {
     s_conidx      = up ? conidx : 0xFFu;
     s_ntf_enabled = false;
 }
 
+/* data/len 是完整帧与字节数；检查 1~67B、活动连接和 CCCD 后通知 TX 值。
+ * 返回 PARAM/STATE/OK；SDK gatt_notification 为 void，OK 仅表示提交而非空中送达。 */
 int bridge_gatt_notify(const uint8_t *data, uint8_t len)
 {
     gatt_ntf_t ntf;

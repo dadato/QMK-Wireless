@@ -10,7 +10,7 @@
 #define HID_SERVICE_H
 
 /*
- * INCLUDES (����ͷ�ļ�)
+ * INCLUDES (包含头文件)
  */
 #include <stdio.h>
 #include <string.h>
@@ -20,7 +20,7 @@
 
 
 /*
- * MACROS (�궨��)
+ * MACROS (宏定义)
  */
 /// Keyboard Device
 #define HID_DEV_KEYBOARD    0x01
@@ -32,16 +32,15 @@
 #define HID_DEV_MAP_EXT_REF 0x08
 
 
-/*
-*NOTICE: User shold define hid device and report information array number. 
-*        Current only support keyboard device.
-*/
+/* HID_DEV 仅控制 Boot/可选属性是否编入；Report Map 仍同时定义鼠标、消费、
+ * 键盘及系统输入。五个 Report 特征包含四个输入与一个键盘 LED 输出，
+ * 不能把 HID_NUM_REPORTS 当作 Report ID 最大值或仅键盘报表数量。 */
 #define HID_DEV (HID_DEV_KEYBOARD)
 // Number of HID reports defined in the service
-#define HID_NUM_REPORTS          4      
+#define HID_NUM_REPORTS          5
 
 /*
- * CONSTANTS (��������)
+ * CONSTANTS (常量定义)
  */
 
 /* HID information flags */
@@ -59,8 +58,10 @@
 #define HID_REPORT_TYPE_WR          0x10    /// Input report with Write capabilities
 
 
-// HID service attributes index.
-// Attribute index enumeration-- these indexes match array elements above
+/* 本地服务属性下标，与实现中的指定初始化数组一致，不是远端 ATT 句柄。
+ * 公共/Boot 属性之后，每个 Report 槽固定占 4 项：声明、值、Report Reference、CCCD。
+ * FEATURE 命名沿用 SDK 模板；实际类型由 Reference 的 report_type 决定，不全是 Feature。
+ * 槽 0/1/2/3/4 对应 ID 1鼠标输入/2消费输入/3键盘输入/3键盘输出/4系统输入。 */
 enum
 {
     HID_SERVICE_IDX,                // HID Service
@@ -111,50 +112,62 @@ enum
     HID_ATT_NB = HID_IDX_ATT_UNIQ_NB + (4* (HID_NUM_REPORTS)),
 };
 /*
- * TYPEDEFS (���Ͷ���)
+ * TYPEDEFS (类型定义)
  */
 
-// HID report mapping table
+/* Report Reference 的两字节布局：[Report ID, Report Type]。
+ * GATT Report 值不附加 ID，主机凭此描述符与 Report Map 匹配。 */
 typedef struct
 {
-    ///Report ID, refer to report map.
+    /* Report Map 中的 ID，键盘输入/输出都为 3。 */
     uint8_t report_id;
-    ///Report Type, define report id type, see HID Report type
+    /* HID_REPORT_TYPE_*：输入 1、输出 2、特征 3。 */
     uint8_t report_type;
 } hid_report_ref_t;
 
 /*
- * GLOBAL VARIABLES (ȫ�ֱ���)
+ * GLOBAL VARIABLES (全局变量)
  */
+/* SDK 注册服务 ID，不是 ATT 句柄；GATT_SVC_ID_FAIL 表示注册失败。 */
 extern uint8_t hid_svc_id;
 /*
- * LOCAL VARIABLES (���ر���)
+ * LOCAL VARIABLES (本地变量)
  */
 
 
 /*
- * PUBLIC FUNCTIONS (ȫ�ֺ���)
+ * PUBLIC FUNCTIONS (全局函数)
  */
  
 /*********************************************************************
  * @fn      hid_gatt_add_service
  *
- * @brief   Create hid server.
+ * @brief   栈就绪后设置五个 Report Reference 并注册 HOGP 本地服务。
  *
  * @param   None.
  * 
  * @return  None.
  */
 void hid_gatt_add_service(void);
+/* 返回最近注册的 SDK 服务 ID（初始 FF，失败为 GATT_SVC_ID_FAIL），不是 ATT 句柄。 */
+uint8_t hid_gatt_registration_result(void);
+/* 返回发送前置检查失败累计次数（uint32 可回绕），不包含 SDK 未公开的空中失败。 */
+uint32_t hid_gatt_notify_failures(void);
+/* conidx 为 SDK 连接索引（<20），rpt_info_id 为 0~4 的表槽而非 Report ID，
+ * p_data 为不含 ID 的报表值，len 为字节数；本函数不校验与 Report Map 的长度一致性。
+ * 返回 STATE（参数/注册/订阅前置条件不满足）或 OK（仅向 void SDK 通知接口提交）。
+ * 每条连接、每个 Report 的 CCCD 独立；LED 输出写不能开启输入订阅。 */
+int hid_gatt_report_send(uint8_t conidx, uint8_t rpt_info_id, uint8_t *p_data, uint16_t len);
 /*********************************************************************
  * @fn      hid_gatt_report_notify
  *
- * @brief   Send HID notification, keys, mouse values, etc.
+ * @brief   兼容无返回值的通知入口，调用 report_send 并丢弃其状态。
  *
  *
- * @param   rpt_info_id - report idx, see hid_report_ref_t hid_rpt_info[HID_NUM_REPORTS].
- *          len         - length of the HID information data.
- *          p_data      - data of the HID information to be sent.
+ * @param   conidx      - SDK 连接索引（<20）。
+ *          rpt_info_id - Report 表槽 0~4，非 Report ID。
+ *          len         - p_data 的字节数。
+ *          p_data      - 不含 Report ID 的报表值。
  *
  * @return  none.
  */
@@ -162,10 +175,9 @@ void hid_gatt_report_notify(uint8_t conidx, uint8_t rpt_info_id, uint8_t *p_data
 /*********************************************************************
  * @fn      hid_service_enable
  *
- * @brief   hid service is valid only after link is encrypted, so need to call this function
- *			after link is encrypted.
+ * @brief   SDK 兼容占位入口，当前实现无操作；不能用它开启通知或证明链路已加密。
  *
- * @param   conidx - link index.
+ * @param   conidx - SDK 连接索引，当前实现不使用。
  *
  * @return  none.
  */

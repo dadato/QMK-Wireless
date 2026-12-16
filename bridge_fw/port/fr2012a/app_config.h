@@ -20,17 +20,22 @@
 #define LOG_OUTPUT_UART1                2
 #define LOG_OUTPUT_SEL                  LOG_OUTPUT_UART1
 #define LOG_USE_SIMPLIFIED_PRINTF
+/* 厂商波特率单位为 100bps：9216 对应 921600bps，与 bridge_log 配置独立。 */
 #define LOG_UART_BAUDRATE_CFG           9216
 #define LOG_UART_RX_PORT_SEL            2       /* PA2 */
 #define LOG_UART_TX_PORT_SEL            3       /* PA3 */
 
-/* 512KB Flash 分区：BLE 绑定信息 / 对端服务表 / 密钥存储 */
+/* 512KB Flash 分区：以下地址均为相对 0x10000000 的偏移，不是绝对地址。
+ * 由 SDK 管理绑定、对端服务与密钥，不能用桥 NV 的扇区擦写覆盖它们。 */
 #define FLASH_CAPACITY                  0x00080000
 #define BLE_STACK_KEY_STORAGE_OFFSET    0x7F000
 #define BLE_BONDING_INFO_SAVE_ADDR      0x7D000
 #define BLE_REMOTE_SERVICE_SAVE_ADDR    0x7E000
 
-/* 协议栈能力：模组/接收器都只需要 1 条链，这里留 2 条余量 */
+/* 协议栈资源预算：业务只维护一个活动对端，connections=2 是分配上限，
+ * 并不代表两个主机可同时收报。RX/TX buffer size、adv size 均以字节计；
+ * retention 是传给闭源栈的配置值，不是应用可占用 RAM 的大小。
+ * 四个 BLE 主机槽只存身份/绑定索引，切换时先断开旧链再连接新链。 */
 #define BLE_STACK_ENABLE_MESH           0
 #define BLE_STACK_ENABLE_CONNECTIONS    2
 #define BLE_STACK_RX_BUFFER_CNT         8

@@ -35,6 +35,7 @@
   *    }
   ******************************************************************************
 */
+#include "plf.h"
 #include "usb_hid_user.h"
 #include "usb_hid_ota.h"
 #include "driver_uart.h"
@@ -43,6 +44,8 @@
 #include "os_task.h"
 
 
+/* 厂商兼容接口的暂存区：鼠标 4B，键盘为旧式 8B 6KRO；
+ * 桥应用走自有队列和 RID8 NKRO，不会自动把此处旧键盘暂存区转换成 NKRO。 */
 uint8_t HID_Mouse_Report[REPORT0_LENGTH];
 uint8_t HID_Keyboard_Report[REPORT1_LENGTH];
 
@@ -51,11 +54,13 @@ uint8_t HID_Keyboard_Report[REPORT1_LENGTH];
 static volatile uint8_t s_led_state;
 static volatile uint8_t s_led_changed;
 
+/* 无参数；返回最近一次 SET_REPORT 数据首字节（LED 位掩码），不清变更标志。 */
 uint8_t usb_hid_led_state(void)
 {
     return s_led_state;
 }
 
+/* 无参数；读取并清零变更标志，返回 0/1；读取与清零并非关中断原子交换。 */
 uint8_t usb_hid_take_led_change(void)
 {
     uint8_t changed = s_led_changed;
@@ -64,7 +69,9 @@ uint8_t usb_hid_take_led_change(void)
     return changed;
 }
 
-/* USB Standard Device Descriptor */
+/* USB 设备描述符 18B：USB2.0，EP0 最大包 64B；[8..9]=VID 0x2F81，
+ * [10..11]=PID 0x2108（小端），[14/15/16]=厂商/产品/序列号索引 1/2/0。
+ * 序列号索引为 0，即使下方注册了序列号字符串，设备描述符也未引用它。 */
 const uint8_t USB_HID_DeviceDesc[] =
 {
     0x12,    /* bLength */
@@ -79,7 +86,7 @@ const uint8_t USB_HID_DeviceDesc[] =
     0x2F,    /* idVendor */
     0x08,    /* idProduct */
     0x21,    /* idProduct */
-    0x00,    /* bcdDevice rel. 2.00 */
+    0x00,    /* bcdDevice 低字节：与下一字节组成0x2000 */
     0x20,
     0x01,    /* Index of manufacturer string */
     0x02,    /* Index of product string */
@@ -89,222 +96,42 @@ const uint8_t USB_HID_DeviceDesc[] =
 
 
 /* HID device report Descriptor */
-uint8_t USB_HID_Mouse_ReportDesc[] = 
-{
-//  36*2-1,          /* Length */
-//	0x05,0x01,			// Usage Page (Generic Desktop Control)
-//	0x09,0x02,			// Usage (Mouse)
-//	0xA1,0x01,			// Collection (Application)
-//	0x09,0x01,			// Usage (Pointer)
-//	0xA1,0x00,			// Collection (Physical)
-//	0x05,0x09,			// Usage Page (Button)
-//	0x15,0x00,			// Logical Minimum (0)
-//	0x25,0x01,			// Logical Maximum (1)
-//	0x19,0x01,			// Usage Minimum (1)
-//	0x29,0x05,			// Usage Maximum (5)
-//	0x75,0x01,			// Report Size (1)
-//	0x95,0x05,			// Report Count (5)
-//	0x81,0x02,			// Input (Data, Variable, Absolute)
-//	0x95,0x03,			// Report Count (3)
-//	0x81,0x01,			// Input (Constant)
-//	0x05,0x01,			// Usage Page (Generic Desktop Control)
-//	0x16,0x00,0x81,		// Logical Minimum (-32768) LSB first
-//	0x26,0xff,0x7f,		// Logical Maximum (32767)
-//	0x09,0x30,			// Usage (X)
-//	0x09,0x31,			// Usage (Y)
-//	0x75,0x10,			// Report Size (16)	//4BYTE
-//	0x95,0x02,			// Report Count (2)
-//	0x81,0x06,			// Input (Data, Variable, Relative)
-//	0x15,0x80,			// Logical Minimum (-128)
-//	0x25,0x7F,			// Logical Maximum (127)
-//	0x09,0x38,			// Usage (Wheel)
-//	0x75,0x08,			// Report Size (8)
-//	0x95,0x01,			// Report Count (1)
-//	0x81,0x06,			// Input (Data, Variable, Relative)
-//	//--------------------Horizontal wheel-----------------------//
-//	0x05,0x0c,			// Usage Page (Consumer Devices)
-//	0x0a,0x38,0x02,		// Usage (AC Pan)
-//	0x95,0x01,			// Report Count (1)
-//	0x81,0x06,			// Input (Data, Variable, Relative)
-//	//--------------------Horizontal wheel-----------------------//	
-//	0xC0,				// End Collection
-//	0xC0,				// End Collection
-	//	KEYBORAD REPORT DESCRIPTOR
-	34*2-1,          /* Length */
-		 0x05, 0x01, 		// USAGE_PAGE (Generic Desktop)
-		 0x09, 0x06, 		// USAGE (Keyboard)
-		 0xa1, 0x01, 		// COLLECTION (Application)
-		 0x05, 0x07, 		//     USAGE_PAGE (Keyboard/Keypad)
-		 0x19, 0xe0, 		//     USAGE_MINIMUM (L_Ctrl,L_Shift,L_Alt,L_Gui,R_Ctrl,R_Shift,R_Alt,R_Gui)
-		 0x29, 0xe7, 		//     USAGE_MAXIMUM (Keyboard Right GUI)
-		 0x15, 0x00, 		//     LOGICAL_MINIMUM (0)
-		 0x25, 0x01, 		//     LOGICAL_MAXIMUM (1)
-		 0x95, 0x08, 		//     REPORT_COUNT (8)
-		 0x75, 0x01, 		//     REPORT_SIZE (1)
-		 0x81, 0x02, 		//     INPUT (Data,Var,Abs)
-		
-		 0x95, 0x01, 		//     REPORT_COUNT (1)
-		 0x75, 0x08, 		//     REPORT_SIZE (8)
-		 0x81, 0x03, 		//     INPUT (Cnst,Var,Abs)
-		 	 
-		 0x95, 0x06, 		//   REPORT_COUNT (6)
-		 0x75, 0x08, 		//   REPORT_SIZE (8)
-		 0x15, 0x00, 		//   LOGICAL_MINIMUM (0)
-		 0x26, 0xff, 0x00, 	//   LOGICAL_MAXIMUM (255)
-		 0x05, 0x07, 		//   USAGE_PAGE (Keyboard/Keypad)
-		 0x19, 0x00, 		//   USAGE_MINIMUM (Reserved (no event indicated))
-		 0x2a, 0xff, 0x00, 	//   USAGE_MAXIMUM (Keyboard Application)
-		 0x81, 0x00, 		//     INPUT (Data,Ary,Abs)
-		 
-		 0x25, 0x01, 		//   LOGICAL_MAXIMUM (1)
-		 0x95, 0x05, 		//   REPORT_COUNT (5)
-		 0x75, 0x01, 		//   REPORT_SIZE (1)
-		 0x05, 0x08, 		//   USAGE_PAGE (LEDs)
-		 0x19, 0x01,		//   USAGE_MINIMUM (Num Lock)
-		 0x29, 0x05,		//   USAGE_MAXIMUM (Kana)
-		 0x91, 0x02, 		//   OUTPUT (Data,Var,Abs)
-		 0x95, 0x01, 		//   REPORT_COUNT (1)
-		 0x75, 0x03, 		//   REPORT_SIZE (3)
-		 0x91, 0x03, 		//   OUTPUT (Cnst,Var,Abs)
-		         
-		 0xc0        		//   END_COLLECTION	
+
+/* 各报表描述符数组 [0] 是本地长度前缀，不属于发给主机的 HID 描述符。
+ * 接口0/EP1 IN：无 RID，4B=[8 个按钮位, X, Y, 滚轮]；后三字节为
+ * 有符号相对量（-128..127），按钮为绝对位；MOUSE_RID 宏并未用于此描述符。 */
+uint8_t USB_HID_Mouse_ReportDesc[] = {
+    46,
+    0x05,0x01, 0x09,0x02, 0xA1,0x01, 0x09,0x01, 0xA1,0x00,
+    0x05,0x09, 0x19,0x01, 0x29,0x08, 0x15,0x00, 0x25,0x01,
+    0x75,0x01, 0x95,0x08, 0x81,0x02,
+    0x05,0x01, 0x09,0x30, 0x09,0x31, 0x09,0x38,
+    0x15,0x80, 0x25,0x7F, 0x75,0x08, 0x95,0x03, 0x81,0x06,
+    0xC0,0xC0
 };
 
-/* HID device report Descriptor */
-uint8_t USB_HID_Keyboard_ReportDesc[] = 
-{
-  88*2-1,          /* Length */
-	
-	0x05,0x01,			// Usage Page (Generic Desktop Control)
-	0x09,0x02,			// Usage (Mouse)
-	0xA1,0x01,			// Collection (Application)
-  0x85,MOUSE_RID,     //DW
-	0x09,0x01,			// Usage (Pointer)
-	0xA1,0x00,			// Collection (Physical)
-	0x05,0x09,			// Usage Page (Button)
-	0x15,0x00,			// Logical Minimum (0)
-	0x25,0x01,			// Logical Maximum (1)
-	0x19,0x01,			// Usage Minimum (1)
-	0x29,0x05,			// Usage Maximum (5)
-	0x75,0x01,			// Report Size (1)
-	0x95,0x05,			// Report Count (5)
-	0x81,0x02,			// Input (Data, Variable, Absolute)
-	0x95,0x03,			// Report Count (3)
-	0x81,0x01,			// Input (Constant)
-	0x05,0x01,			// Usage Page (Generic Desktop Control)
-	0x16,0x00,0x81,		// Logical Minimum (-32768) LSB first
-	0x26,0xff,0x7f,		// Logical Maximum (32767)
-	0x09,0x30,			// Usage (X)
-	0x09,0x31,			// Usage (Y)
-	0x75,0x10,			// Report Size (16)	//4BYTE
-	0x95,0x02,			// Report Count (2)
-	0x81,0x06,			// Input (Data, Variable, Relative)
-
-	0x15,0x80,			// Logical Minimum (-128)
-	0x25,0x7F,			// Logical Maximum (127)
-	0x09,0x38,			// Usage (Wheel)
-	0x75,0x08,			// Report Size (8)
-	0x95,0x01,			// Report Count (1)
-	0x81,0x06,			// Input (Data, Variable, Relative)
-//	
-//	//--------------------Horizontal wheel-----------------------//
-//	0x05,0x0c,			// Usage Page (Consumer Devices)
-//	0x0a,0x38,0x02,		// Usage (AC Pan)
-//	0x95,0x01,			// Report Count (1)
-//	0x81,0x06,			// Input (Data, Variable, Relative)
-
-	//--------------------Horizontal wheel-----------------------//	
-	0xC0,				// End Collection
-	0xC0,				// End Collection
-
-//ȫ���޳�ͻ����
-		0x05, 0x01, 
-		0x09, 0x06,  	
-		0xa1, 0x01, 
-		0x85, KB_RID,  	 //ID        
-		0x15,0x00,					//Log Min (0)
-		0x25,0x01,					//Log Max (1)
-		0x75,0x01,					//Report Size (1)
-		0x95,0x70,					//Report Count (112) 
-		0x05,0x07,					//Usage Pg (Key Codes)
-		0x19,0xe0,					//Usage Minimum(0xE0 )
-		0x29,0xe7,					//Usage Max (0xE7) 
-		0x19,0x00,					//Usage Minimum(0x0 )
-		0x29,0x67,					//Usage Maximum(0x67 ) 
-		0x81,0x02,					//Input(Data, Variable, Absolute)  
-		0x95,0x08,					//Report Count(0x08 ) 
-		0x81,0x01,					//Input: (Data, Variable, Absolute)
-		0xc0,
-//   0x05,0x01,       //DW        00105H                 ;Usage Page (Generic Desktop)=05 01
-//   0x09,0x06,       //DW				00609H                 ;Usage (Keyboard)=09 06
-//   0xA1,0x01,       //DW        001A1H                 ;Collection (Application)=A1 01
-//   0x85,KB_RID,     //DW        (KEYB_REPORT_ID SHL 8) + 85H     ;Report ID=85 01
-//   //;-------- modify key
-//   0x05,0x07,       //DW        00705H                 ;Usage Page (Key Codes)=05 07
-//   0x19,0xE0,       //DW        0E019H                 ;Usage Minimum (224)=19 E0
-//   0x29,0xE7,       //DW        0E729H                 ;Usage Maximum (231)=29 E7
-//   0x15,0x00,       //DW        00015H                 ;Logical Minimum (0)=15 00
-//   0x25,0x01,       //DW        00125H                 ;Logical Maximum (1)=25 01
-//   0x75,0x01,       //DW        00175H                 ;Report Size (1)=75 01
-//   0x95,0x08,       //DW        00895H                 ;Report Count (8)=95 08
-//   0x81,0x02,       //DW        00281H                 ;Input (Data, Variable, Absolute)=81 02
-//   //;-------- normal key 
-//   0x19,0x00,       //DW        00019H                 ;Usage Minimum (0)=19 00
-//   0x2A,0xFF,0x00,  //DW        H_INVALID+2AH,000FFH   ;Usage Maximum (255)=2A FF 00
-//   0x15,0x00,       //DW        00015H                 ;Logical Minimum (0)=15 00
-//   0x26,0xFF,0x00,  //DW        H_INVALID+26H,000FFH   ;Logical Maximum (255)=26 FF 00
-//   0x75,0x08,       //DW        00875H                 ;Report Size (8)=75 08
-//   0x95,0x06,       //DW        00E95H                 ;Report Count (D)=95 0D
-//   0x81,0x00,       //DW        00081H                 ;Input (Data, Array)=81 00
-//   0xC0,            //DW        H_INVALID+0C0H         ;End Collection
-	
-// *****************************************************
-// ACPI REPORT DESCRIPTOR, bit0/bit1/bit2 correspond KeyCode 0x81/0x82/0x83.
-// *****************************************************
-	  0x06, 0x01, 0x00,  	//Usage Page (Generic Desktop)
-		0x09, 0x80,  		//Usage (System control)
-		0xa1, 0x01,  		//Collection (Application)
-		0x85, ACPI_RID,  		//Report ID (1)
-		0x19, 0x81,  		//Usage Min (Power\Sleep\Wakeup)
-		0x29, 0x83,  		//Usage Max (WakeUp)
-		0x15, 0x00,  		//Logical Minimum (0)
-		0x25, 0x01,  		//Logical Maximum (1)
-		0x95, 0x03,  		//Report Count (3)
-		0x75, 0x01,  		//Report Size (1)
-		0x81, 0x02,  		//Input (Dat, Var, Abs)	
-		0x95, 0x01,  		//Report Count (1)
-		0x75, 0x05,  		//Report Size (5)
-		0x81, 0x01,  		//Input (constant)
-		0xc0,  				//End Collection
-// *****************************************************
-// CONSUMER REPORT DESCRIPTOR, Report original code.
-// *****************************************************
-		0x05, 0x0c,  		//usage_page (Consumer Devices)
-		0x09, 0x01,  		//Usage (Consumer Control)
-		0xa1, 0x01, 		//Collection (Application)
-		0x85, CONSUMER_RID, 		//Report_ID (2)		
-		0x19, 0x00,  		// Logical_minimum (0)
-		0x2a, 0xff,  		// Logical Maximun (1)		
-		0x02, 0x15,  		// usage minimun (next track, prev track, cd_stop, eject)
-		0x00, 0x26,  		// Usage_Maximun
-		0xff, 0x7f,  		// Usage (play/pause)
-		0x95, 0x01,  		// Usage (Mute)
-		0x75, 0x10,  		// Usage (V+)		
-		0x81, 0x00,  		// Usage (V-)
-		0xc0,		  	   // End Collection
-// Function VENDOR_Code
-    0x06,00,0xff, //  ;Usage Page(Undefined )
-    0x09,0x01,//;Usage(1)
-    0xa1,0x01,// ;Collection(Application )
-    0x85,VENDOR_RID,//;Report ID(0x3 )
-    0x15,0x00,//;Logical Minimum(0x0 )
-    0x26,0xff,0x00,//;Logical Maximum(0xFF )
-    0x09,0x2f,// ;Usage(47)
-    0x75,0x08,// ;Report Size(0x8)
-    0x95,0x03,//	;Report Count(0x3)
-    0x81,0x02,//	;Input(Data, Variable, Absolute)
-    0xc0
+/* 接口1/EP2 IN 按 RID 复用：RID8 的 17B=[8, 修饰键, usage4..123 位图15B]；
+ * RID1 的 2B=[1, bit0电源/bit1休眠/bit2唤醒，其余填充]；
+ * RID2 的 3B=[2, 消费者 usage 低字节, 高字节]（范围 0..0x7FFF）。
+ * RID8 输出定义 1B：Num/Caps/Scroll/Compose/Kana 占 bit0..4，bit5..7 填充。
+ * 虽接口宣称 Boot，SET_PROTOCOL 仅记录值，不会切换成 Boot 6KRO 报表格式。 */
+uint8_t USB_HID_Keyboard_ReportDesc[] = {
+    101,
+    0x05,0x01, 0x09,0x06, 0xA1,0x01, 0x85,KB_RID,
+    0x05,0x07, 0x19,0xE0, 0x29,0xE7, 0x15,0x00, 0x25,0x01,
+    0x75,0x01, 0x95,0x08, 0x81,0x02,
+    0x19,0x04, 0x29,0x7B, 0x95,0x78, 0x81,0x02,
+    0x05,0x08, 0x19,0x01, 0x29,0x05, 0x95,0x05, 0x91,0x02,
+    0x95,0x03, 0x91,0x03, 0xC0,
+    0x05,0x01, 0x09,0x80, 0xA1,0x01, 0x85,ACPI_RID,
+    0x19,0x81, 0x29,0x83, 0x15,0x00, 0x25,0x01,
+    0x75,0x01, 0x95,0x03, 0x81,0x02,
+    0x75,0x05, 0x95,0x01, 0x81,0x01, 0xC0,
+    0x05,0x0C, 0x09,0x01, 0xA1,0x01, 0x85,CONSUMER_RID,
+    0x19,0x00, 0x2A,0xFF,0x7F, 0x15,0x00, 0x26,0xFF,0x7F,
+    0x75,0x10, 0x95,0x01, 0x81,0x00, 0xC0
 };
+
 /* HID device report Descriptor */
 //uint8_t USB_HID_Custom_ReportDesc[] = 
 //{
@@ -342,6 +169,9 @@ uint8_t USB_HID_Keyboard_ReportDesc[] =
 //    0xC0                // End Collection	
 //};
 /* HID device report Descriptor */
+/* 接口2/EP3：无 RID，IN/OUT 均为 64 个 8bit 字节；此处沿用通用桌面
+ * Usage Page 0x01/Usage 0 的自定义布局，不是下方 EP4 的厂商页描述符。
+ * OUT 在应用中分类 bridge raw/VIA，IN 用于无线 VIA/raw 回传（尾部补零）。 */
 uint8_t USB_HID_custom_ReportDesc[] = 
 {
     0x1D,          /* Length */
@@ -382,6 +212,8 @@ uint8_t USB_HID_custom_ReportDesc[] =
 //    0xC0                // End Collection		
 };
 
+/* 接口3/EP4：厂商 Usage Page 实际为 0xFF01，无 RID，IN/OUT 各64B，Feature 8B。
+ * 应用桥响应使用 IN；本文件未处理 EP4 OUT，也未实现 Feature GET/SET 数据通道。 */
 uint8_t HIDReportDesc3 [] = 
 {
 	33,
@@ -446,13 +278,18 @@ uint8_t HIDReportDesc3 [] =
 								sizeof(HIDReportDesc3)-1,    /* wDescriptorLength */\
 								0x00
 
-/* USB Standard Configuration Descriptor */
+/* 配置描述符 130B：9B 配置头 + 四个接口（接口9B/HID9B/每端点7B）。
+ * 接口0=0x81鼠标；接口1=0x82键盘等 IN/0x02 OUT；
+ * 接口2=0x83/0x03 raw/VIA；接口3=0x84/0x04桥响应通道。
+ * 所有端点声明最大包64B；IN/EP3/EP4 OUT 间隔1ms，EP2 OUT间隔10ms。
+ * bmAttributes=0xA0（总线供电并声明远程唤醒），bMaxPower=50*2=100mA；
+ * 声明远程唤醒不等于本文件实现了主动唤醒主机。 */
 const uint8_t USB_HID_ConfigurationDesc[] =
 {
     /* Configuration Descriptor 9*/
     0x09,    /* bLength */             
     0x02,    /* bDescriptorType */     
-    0x62+9+9+7+7,    /* 0x42,//wTotalLength �����������ܳ��� 9+ 9+9+7 +9+9+7+7 +9+9+7+7 +9+9+7+7*/        
+    0x62+9+9+7+7,    /* wTotalLength 低字节：130B，含全部接口/HID/端点描述符 */
     0x00,                              
     0x04,    /* bNumInterfaces */      
     0x01,    /* bConfigurationValue */ 
@@ -596,7 +433,7 @@ HID_DESCRIPTOR_1,
 //    sizeof(HIDReportDesc3)-1,//0x1c,    /* wDescriptorLength */
 //    0x00,
 HID_DESCRIPTOR_3,
-    /* Endpoint 3 IN Descriptor 7*/
+    /* EP4 IN：桥响应，7B端点描述符 */
     0x07,    /* bLength */
     0x05,    /* bDescriptorType */
     0x84,    /* bEndpointAddress */
@@ -605,7 +442,7 @@ HID_DESCRIPTOR_3,
     0x00,
     0x01,    /* bInterval */
     
-    /* Endpoint 3 OUT Descriptor 7*/
+    /* EP4 OUT：仅描述，当前接收回调未消费此端点 */
     0x07,    /* bLength */
     0x05,    /* bDescriptorType */
     0x04,    /* bEndpointAddress */
@@ -617,7 +454,7 @@ HID_DESCRIPTOR_3,
     #endif
 };
 
-/* USB Standard Manufacture Descriptor */
+/* 厂商字符串：长度/类型2B + UTF-16LE 文本12B，索引1。 */
 const uint8_t USB_HID_ManufactureDesc[] =
 {
     14,        /* bLength */    
@@ -631,7 +468,7 @@ const uint8_t USB_HID_ManufactureDesc[] =
 
 };
 
-/* USB Standard Configuration Descriptor */
+/* 默认产品字符串：UTF-16LE “Wireless Receiver”，36B，索引2。 */
 const uint8_t USB_HID_ProductDesc[] =
 {
     36,         /* bLength */
@@ -655,7 +492,7 @@ const uint8_t USB_HID_ProductDesc[] =
     'r', 0x00, 	
 };
 
-/* USB Standard Configuration Descriptor */
+/* 预留序列号字符串：30B UTF-16LE；设备描述符序列号索引0，未对外引用。 */
 const uint8_t USB_HID_SerialNumberDesc[] =
 {
     0x1E,         /* bLength */
@@ -676,7 +513,7 @@ const uint8_t USB_HID_SerialNumberDesc[] =
     '5', 0x00,
 };
 
-/* USB Standard Configuration Descriptor */
+/* 字符串索引0的语言列表：4B，LANGID=0x0409（美式英语，小端）。 */
 const uint8_t USB_HID_LanuageIDDesc[] =
 {
     0x04,    /* bLength */
@@ -686,6 +523,8 @@ const uint8_t USB_HID_LanuageIDDesc[] =
 };
 
 
+/* 四份独立9B HID描述符供 GET_DESCRIPTOR(HID) 按接口返回；
+ * wDescriptorLength 排除各报表数组自用的第0字节长度前缀。 */
 const uint8_t USB_HID_Desc_0[] =
 {
     HID_DESCRIPTOR_0,
@@ -706,11 +545,9 @@ const uint8_t USB_HID_Desc_3[] =
 };
 /*********************************************************************
  * @fn      usb_hid_set_mouse_report
- *
- * @brief   set report
- *
- * @param   None.
- * @return  None.
+ * @brief   修改旧鼠标暂存区一个字节，不发送。
+ * @param   fu8_Index：字节下标0..3（调用方保证）；fu8_Value：该字节原始值。
+ * @return  无。
  */
 void usb_hid_set_mouse_report(uint8_t fu8_Index, uint8_t fu8_Value)
 {
@@ -719,19 +556,17 @@ void usb_hid_set_mouse_report(uint8_t fu8_Index, uint8_t fu8_Value)
         HID_Report[0]: 0000 0001  left   button
                        0000 0010  right  button
                        0000 0100  middle button
-        HID_Report[1]: X (-127 ~ +127)
-        HID_Report[2]: Y (-127 ~ +127)
-        HID_Report[3]: wheel (-127 ~ +127)
+        HID_Report[1]: X (-128 ~ +127)
+        HID_Report[2]: Y (-128 ~ +127)
+        HID_Report[3]: wheel (-128 ~ +127)
     */
 }
 
 /*********************************************************************
  * @fn      usb_hid_set_keyboard_report
- *
- * @brief   set report
- *
- * @param   None.
- * @return  None.
+ * @brief   向旧8B 6KRO暂存区加入按键；重复键不再加入，6槽满则忽略。
+ * @param   fu16_Key：KEY_*修饰键常量或单字节HID usage；不接受任意16位usage。
+ * @return  无，不发送，也不自动转换为当前RID8 NKRO格式。
  */
 void usb_hid_set_keyboard_report(uint16_t fu16_Key)
 {
@@ -770,11 +605,9 @@ void usb_hid_set_keyboard_report(uint16_t fu16_Key)
 
 /*********************************************************************
  * @fn      usb_hid_clear_keyboard_report
- *
- * @brief   set report
- *
- * @param   None.
- * @return  None.
+ * @brief   清除旧6KRO暂存区修饰位或普通键，并前移后续普通键。
+ * @param   fu16_Key：KEY_*修饰键常量或待释放的单字节usage。
+ * @return  无；键不存在不改状态，不发送报告。
  */
 void usb_hid_clear_keyboard_report(uint16_t fu16_Key)
 {
@@ -821,11 +654,9 @@ void usb_hid_clear_keyboard_report(uint16_t fu16_Key)
 
 /*********************************************************************
  * @fn      usb_hid_send_mouse_report
- *
- * @brief   send report to host
- *
- * @param   None.
- * @return  None.
+ * @brief   将鼠标暂存区4B尝试写EP1 FIFO；忙时静默跳过，不排队。
+ * @param   无；旧接口不保护端点选择，也不检查枚举/挂起状态。
+ * @return  无，不代表主机已收到；桥应用应走try_send及持久队列。
  */
 void usb_hid_send_mouse_report(void)
 {
@@ -841,6 +672,8 @@ void usb_hid_send_mouse_report(void)
     //memset(HID_Mouse_Report,0,REPORT0_LENGTH);
 }
 
+/* RAM旧接口：report至少4B，尝试写EP1；忙则跳过，无返回值。
+ * 不排队、不保护端点选择、不检查USB状态，调用者自行保证上下文。 */
 __attribute__((section("ram_code")))void usb_hid_send_mouse_report1(uint8_t *report)
 {
     usb_selecet_endpoint(ENDPOINT_1);
@@ -856,11 +689,9 @@ __attribute__((section("ram_code")))void usb_hid_send_mouse_report1(uint8_t *rep
 }
 /*********************************************************************
  * @fn      usb_hid_send_keyboard_report
- *
- * @brief   send report to host
- *
- * @param   None.
- * @return  None.
+ * @brief   旧兼容接口尝试将8B 6KRO暂存区原样写EP2；不是当前RID8报表编码。
+ * @param   无；不检查配置/挂起，不保护端点选择，端点忙则静默跳过。
+ * @return  无，不排队、不转换报表，不保证交付。
  */
 void usb_hid_send_keyboard_report(void)
 {
@@ -874,6 +705,8 @@ void usb_hid_send_keyboard_report(void)
         usb_Endpoints_SET_TxPktRdy();
     }
 }
+/* RAM旧接口：report至少len字节，len单位B，由调用方保证FIFO/报表长度有效；
+ * 尝试原样写EP2，忙时丢本次提交，无返回值，不保护端点选择或排队。 */
 __attribute__((section("ram_code")))void usb_hid_send_keyboard_report1(uint8_t *report,uint8_t len)
 {
     usb_selecet_endpoint(ENDPOINT_2);
@@ -888,6 +721,8 @@ __attribute__((section("ram_code")))void usb_hid_send_keyboard_report1(uint8_t *
     //memset(HID_Mouse_Report,0,REPORT0_LENGTH);
 }
 
+/* RAM旧接口：report至少64B，尝试写EP3；忙时跳过，无返回值。
+ * 厂商OTA例程使用此接口，不具备桥应用4槽异步队列的重试语义。 */
 __attribute__((section("ram_code")))void usb_hid_send_custom_report1(uint8_t *report)
 {
     usb_selecet_endpoint(ENDPOINT_3);
@@ -902,23 +737,61 @@ __attribute__((section("ram_code")))void usb_hid_send_custom_report1(uint8_t *re
     //memset(HID_Mouse_Report,0,REPORT0_LENGTH);
 }
 
+/* endpoint为调用方保证有效的数据端点号（非0x80方向地址）；返回TxPktRdy。
+ * 关中断保护端点选择并恢复原端点/PRIMASK；不判断是否枚举或挂起。 */
+bool usb_hid_tx_busy(uint8_t endpoint)
+{
+    uint32_t primask = __get_PRIMASK();
+    uint8_t saved;
+    bool busy;
+
+    __disable_irq();
+    saved = usb_get_endpoint();
+    usb_selecet_endpoint((enum_Endpoint_t)endpoint);
+    busy = usb_Endpoints_GET_TxPkrRdy();
+    usb_selecet_endpoint((enum_Endpoint_t)saved);
+    __set_PRIMASK(primask);
+    return busy;
+}
+
+/* endpoint=EP1..EP4，data至少len字节，len=1..64B；关中断原子检查忙/复制FIFO。
+ * 恢复原端点和原PRIMASK，true仅表示FIFO已接收；false为参数非法或端点忙。
+ * 不保存data指针、不等待主机、不检查USB配置/挂起，调用方负责持久队列和状态。 */
+bool usb_hid_try_send(uint8_t endpoint, const uint8_t *data, uint8_t len)
+{
+    uint32_t primask = __get_PRIMASK();
+    uint8_t saved;
+    bool sent = false;
+
+    if (data == NULL || len == 0u || len > 64u ||
+        endpoint < ENDPOINT_1 || endpoint > ENDPOINT_4) {
+        return false;
+    }
+    __disable_irq();
+    saved = usb_get_endpoint();
+    usb_selecet_endpoint((enum_Endpoint_t)endpoint);
+    if (!usb_Endpoints_GET_TxPkrRdy()) {
+        usb_write_fifo((enum_Endpoint_t)endpoint, (uint8_t *)data, len);
+        usb_Endpoints_SET_TxPktRdy();
+        sent = true;
+    }
+    usb_selecet_endpoint((enum_Endpoint_t)saved);
+    __set_PRIMASK(primask);
+    return sent;
+}
+
+/* EP4旧兼容包装：report至少len字节，len=1..64B；无返回值。
+ * 直接丢弃try_send结果，忙时不重试；BOOT发送方需自行等待端点空闲。 */
 __attribute__((section("ram_code")))void usb_hid_send_QuDongData_report(uint8_t *report,uint8_t len)
 {
-    usb_selecet_endpoint(ENDPOINT_4);
-
-    /* FIFO empty */
-    if (usb_Endpoints_GET_TxPkrRdy() == false) 
-    {
-        usb_write_fifo(ENDPOINT_4, report, len);
-
-        usb_Endpoints_SET_TxPktRdy();
-    }
-    //memset(HID_Mouse_Report,0,REPORT0_LENGTH);
+    (void)usb_hid_try_send(ENDPOINT_4, report, len);
 }
 /*********************************************************************
  * @fn      usb_hid_SetReport_Out
  *
- * @brief   HID SET_REPORT 的数据阶段：读取主机下发的 LED 字节
+ * @brief   EP0 SET_REPORT数据阶段回调；无参数/返回。最多读8B并flush，
+ *          有数据即把首字节存为LED并置变更；不剥离RID、不验证接口/报表类型。
+ *          清数据阶段回调，防止后续OUT误复用；无线转发留给主循环。
  *********************************************************************/
 static void usb_hid_SetReport_Out(void)
 {
@@ -942,10 +815,10 @@ static void usb_hid_SetReport_Out(void)
 /*********************************************************************
  * @fn      usb_hid_ClassRequest_Handler
  *
- * @brief   HID Class Request Handler
- *
- * @param   None.
- * @return  None.
+ * @brief   EP0 HID类请求：保存/读取协议值，SET_REPORT安装LED数据回调，
+ *          GET/SET_IDLE回STALL；GET_REPORT及其他请求在此未实现。
+ * @param   pStandardRequest：SETUP字段；pReturnData：输出数据指针/字节数。
+ * @return  无；静态HID_Protocol为全接口共用，初始Report=1，非实际编码切换。
  */
 static void usb_hid_ClassRequest_Handler(usb_StandardRequest_t* pStandardRequest, usb_ReturnData_t* pReturnData)
 {
@@ -990,10 +863,9 @@ static void usb_hid_ClassRequest_Handler(usb_StandardRequest_t* pStandardRequest
 /*********************************************************************
  * @fn      usb_hid_StandardClassRequest_Handler
  *
- * @brief   HID Standard Class Request Handler
- *
- * @param   None.
- * @return  None.
+ * @brief   按wIndex低字节接口0..3返回报表描述符或9B HID描述符。
+ * @param   pStandardRequest：SETUP请求；pReturnData：描述符指针及长度（B）。
+ * @return  无；报表数组跳过本地长度前缀；不支持的类型/接口不填返回数据。
  */
 static void usb_hid_StandardClassRequest_Handler(usb_StandardRequest_t* pStandardRequest, usb_ReturnData_t* pReturnData)
 {
@@ -1045,11 +917,12 @@ static void usb_hid_StandardClassRequest_Handler(usb_StandardRequest_t* pStandar
 /*********************************************************************
  * @fn      usb_hid_Endpoints_Handler
  *
- * @brief   hid Endpoints Handler
- *
- * @param   None.
- * @return  None.
+ * @brief   USB ISR数据端点回调：EP2 OUT只读出并丢弃，不用于LED；
+ *          EP3 OUT读最多64B后送应用分类器或BOOT接收环，EP4 OUT未处理。
+ * @param   RxStatus/TxStatus：按端点号置位的中断掩码；本实现忽略TxStatus。
+ * @return  无；栈上包缓冲只在回调有效，接收方必须当场复制，不在此写Flash。
  */
+/* 厂商遗留十六进制字符表；接收回调仅显式引用以消除未使用提示，不输出包内容。 */
 static char fput_c[]="0123456789abcdef";
 void usb_hid_Endpoints_Handler(uint8_t RxStatus, uint8_t TxStatus)
 {
@@ -1062,6 +935,9 @@ void usb_hid_Endpoints_Handler(uint8_t RxStatus, uint8_t TxStatus)
         usb_selecet_endpoint(ENDPOINT_2);
 
         lu8_RxCount = usb_Endpoints_get_RxCount();
+        if (lu8_RxCount > sizeof(lu8_Buffer)) {
+            lu8_RxCount = sizeof(lu8_Buffer);
+        }
         
         usb_read_fifo(ENDPOINT_2, lu8_Buffer, lu8_RxCount);
 
@@ -1071,15 +947,30 @@ void usb_hid_Endpoints_Handler(uint8_t RxStatus, uint8_t TxStatus)
         usb_selecet_endpoint(ENDPOINT_3);
 
         lu8_RxCount = usb_Endpoints_get_RxCount();
+        if (lu8_RxCount > sizeof(lu8_Buffer)) {
+            lu8_RxCount = sizeof(lu8_Buffer);
+        }
         
         usb_read_fifo(ENDPOINT_3, lu8_Buffer, lu8_RxCount);
         
 
         usb_Endpoints_FlushRxFIFO();
 #ifdef BRIDGE_FR_BOOT_BUILD
+        /* 独立桥BOOT路径：ISR只复制至BOOT字节环；主循环解析AA55命令并执行
+         * FW_BEGIN/DATA/END擦写校验，经EP4应答后按BOOT逻辑复位。
+         * 这不是usb_hid_ota.c的厂商OS任务OTA协议，二者不可混用。 */
         {
             extern void fr_boot_usb_receive(const uint8_t *data, uint16_t len);
             fr_boot_usb_receive(lu8_Buffer, lu8_RxCount);
+        }
+#else
+        /* ISR仅分类raw/VIA并入队，主循环才dispatch或发送无线，不能在此写flash。
+         * core最大LEN=64、RX ring=300B；64B单包FW_DATA为4B偏移+52B数据。
+         * 允许72B帧跨包，包间不能插入padding；仅末包补零，core在帧间忽略。
+         * 跨包需及时轮询core，避免5ms半帧超时。 */
+        {
+            extern void bridge_usb_fr2012a_receive(const uint8_t *data, uint16_t len);
+            bridge_usb_fr2012a_receive(lu8_Buffer, lu8_RxCount);
         }
 #endif
     }
@@ -1089,13 +980,17 @@ void usb_hid_Endpoints_Handler(uint8_t RxStatus, uint8_t TxStatus)
 /*********************************************************************
  * @fn      usb_hid_init
  *
- * @brief   hid device parameter initialization 
- *
- * @param   None.
- * @return  None.
+ * @brief   初次初始化及USB总线复位回调：清配置、注册默认描述符/回调，
+ *          配置EP1..4 FIFO并启用EP2/3接收与挂起/恢复中断。
+ * @param   无；注册的是描述符指针，不复制，也不在这里启用D+上拉。
+ * @return  无；重置会重新注册默认VID/PID/产品名，不保留外层替换的描述符指针。
  */
 void usb_hid_init(void)
 {
+    /* 总线复位必须清掉旧配置，未重新枚举不能提交发送。 */
+    extern uint8_t USB_Configuration;
+    USB_Configuration = 0u;
+
     /* Initialize the relevant pointer  */
     usbdev_get_dev_desc((uint8_t *)USB_HID_DeviceDesc);
     usbdev_get_config_desc((uint8_t *)USB_HID_ConfigurationDesc);
@@ -1116,7 +1011,9 @@ void usb_hid_init(void)
     USB_Reset_Handler = usb_hid_init;
 
     /* 新 SDK 的 usb_device_init() 只开时钟/PHY，不配置数据端点 FIFO，
-     * 这里沿用厂商 Dongle 例程的 FIFO 布局。 */
+     * 这里沿用厂商 Dongle 例程的 FIFO 布局：地址参数按8B单元，大小编码3；
+     * Tx/RxMaxP的8同样按8B单元配置成64B，不是只允许8B USB包。
+     * EP1仅TX；EP2/3/4有TX/RX区域，但这里只为EP2/3开启RX中断。 */
     usb_selecet_endpoint(ENDPOINT_1);
     usb_endpoint_Txfifo_config(0x08, 3);
     usb_TxMaxP_set(8);
@@ -1135,6 +1032,12 @@ void usb_hid_init(void)
     usb_TxMaxP_set(8);
     usb_RxMaxP_set(8);
     usb_RxInt_Enable(ENDPOINT_3);
+
+    usb_selecet_endpoint(ENDPOINT_4);
+    usb_endpoint_Txfifo_config(0x38, 3);
+    usb_endpoint_Rxfifo_config(0x40, 3);
+    usb_TxMaxP_set(8);
+    usb_RxMaxP_set(8);
 
     usb_SuspendDetectEn();
     usb_SingleInt_Enable(USB_INT_STATUS_SUSPEND);

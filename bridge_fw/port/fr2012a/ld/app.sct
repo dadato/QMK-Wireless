@@ -1,3 +1,5 @@
+; ARM/Keil APP 散装布局：运行区偏移 0x20000、容量 176KB，与 layout.h 对齐。
+; ROM 加载地址是 Flash 绝对地址；RAM 执行区由 SDK 启动代码搬运/清零。
 ROM 0x10020000 0x2C000
 {
     ER_TABLE 0x10020000
@@ -8,10 +10,12 @@ ROM 0x10020000 0x2C000
         *(jump_table_3)
         *(jump_table_4)
     }
+    ; jump_table 放 APP 起始位置，普通只读代码固定从下一 8KB 边界执行。
     ER_RO 0x10022000 FIXED
     {
         *(+RO)
     }
+    ; 中断向量执行地址在 RAM 首 256B，不与用户 RAM/独立 BOOT Flash 区混淆。
     ER_BOOT 0x11000000 0x100
     {
         boot_vectors.o (RESET, +FIRST)
@@ -33,6 +37,7 @@ ROM 0x10020000 0x2C000
     {
         *(heap_ke)
     }
+    ; 独占 RAM 顶端 2KB，向下增长；0x1100C000 以上留给 SDK。
     ER_STACK 0x1100B800 UNINIT 0x800
     {
         *(stack_section)

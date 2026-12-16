@@ -373,20 +373,16 @@ static void handle_unpair(const bridge_frame_t *f)
             break;
     }
 
-    if (profile == 0xFFu) {
-        /* 全清必须把 0xFF 透传到 port 层：BLE 侧只有 sdk_ble_unpair(0xFF) 才会调
-         * GAPBOND_ERASE_ALLBONDS 清库内 LTK 绑定记录；2G4 侧忽略 profile 直接清。
-         * 旧实现循环 1..4 只清本工程多主机槽（bridge_mh_erase），库内绑定残留，
-         * 导致主机解绑后重连加密失败 → 反复建链/断链（真机实测）。 */
-        (void)port_radio_unpair(radio, 0xFFu);
-        n = 1u;
-    } else if (profile >= 1u && profile <= (uint8_t)BRIDGE_MAX_BLE_PROFILE) {
-        (void)port_radio_unpair(radio, profile);
-        n++;
-    } else {
+    if (profile != 0xFFu && (profile < 1u || profile > (uint8_t)BRIDGE_MAX_BLE_PROFILE)) {
         bridge_proto_error(f->seq, f->cmd, BRIDGE_ECODE_PARAM);
         return;
     }
+    int rc = port_radio_unpair(radio, profile);
+    if (rc != BRIDGE_OK) {
+        bridge_proto_error(f->seq, f->cmd, BRIDGE_ECODE_STATE);
+        return;
+    }
+    n = 1u;
 
     LOG_I(BRIDGE_MOD_PROTO, "unpair profile=0x%02X count=%u", profile, n);
     bridge_proto_ack(f->seq, f->cmd);
@@ -490,8 +486,12 @@ static void handle_tunnel(const bridge_frame_t *f)
         bridge_proto_error(f->seq, f->cmd, BRIDGE_ECODE_PARAM);
         return;
     }
-    (void)port_tunnel_send((f->cmd == CMD_TUNNEL_BLE) ? BRIDGE_TUNNEL_BLE : BRIDGE_TUNNEL_USB,
-                           f->payload, f->len);
+    int rc = port_tunnel_send((f->cmd == CMD_TUNNEL_BLE) ? BRIDGE_TUNNEL_BLE : BRIDGE_TUNNEL_USB,
+                              f->payload, f->len);
+    if (rc != BRIDGE_OK) {
+        bridge_proto_error(f->seq, f->cmd,
+                           rc == BRIDGE_ERR_PARAM ? BRIDGE_ECODE_PARAM : BRIDGE_ECODE_STATE);
+    }
 }
 
 /* 用户 NV 寻址：单元号 → (NV 槽 id, 槽内偏移)。
@@ -645,18 +645,18 @@ static int parse_name_req(const uint8_t *p, uint8_t len, uint8_t *target, uint8_
     return BRIDGE_OK;
 }
 
-static void relay_cfg(uint8_t cmd, const uint8_t *payload, uint8_t len)
+static int relay_cfg(uint8_t cmd, const uint8_t *payload, uint8_t len)
 {
     uint8_t pkt[BRIDGE_MAX_PAYLOAD + 1u];
 
     if (port_is_dongle() || len > BRIDGE_MAX_PAYLOAD) {
-        return;                 /* Dongle 无下游接收方 */
+        return BRIDGE_ERR_UNSUPPORTED; /* Dongle 无下游接收方 */
     }
     pkt[0] = cmd;
     if (len > 0u && payload != 0) {
         memcpy(&pkt[1], payload, len);
     }
-    (void)port_radio_cfg_send(pkt, (uint8_t)(len + 1u));
+    return port_radio_cfg_send(pkt, (uint8_t)(len + 1u));
 }
 
 static void handle_set_name(const bridge_frame_t *f)
@@ -672,8 +672,17 @@ static void handle_set_name(const bridge_frame_t *f)
         bridge_proto_error(f->seq, f->cmd, BRIDGE_ECODE_STATE);
         return;
     }
-    if (port_set_name(target, &f->payload[1], nlen) == BRIDGE_ERR_UNSUPPORTED) {
-        relay_cfg(f->cmd, f->payload, f->len);
+    int rc = port_set_name(target, &f->payload[1], nlen);
+    if (rc == BRIDGE_ERR_UNSUPPORTED) {
+        if (port_is_dongle() && target == BRIDGE_NAME_TARGET_BLE) {
+            rc = BRIDGE_OK; /* 接收器仅保存 BLE 名称，不存在本地 HOGP 名称。 */
+        } else {
+            rc = relay_cfg(f->cmd, f->payload, f->len);
+        }
+    }
+    if (rc != BRIDGE_OK) {
+        bridge_proto_error(f->seq, f->cmd, BRIDGE_ECODE_STATE);
+        return;
     }
     bridge_proto_ack(f->seq, f->cmd);
 }
@@ -693,8 +702,13 @@ static void handle_set_usb_id(const bridge_frame_t *f)
         bridge_proto_error(f->seq, f->cmd, BRIDGE_ECODE_PARAM);
         return;
     }
-    if (port_set_usb_ids(vid, pid) == BRIDGE_ERR_UNSUPPORTED) {
-        relay_cfg(f->cmd, f->payload, f->len);
+    int rc = port_set_usb_ids(vid, pid);
+    if (rc == BRIDGE_ERR_UNSUPPORTED) {
+        rc = relay_cfg(f->cmd, f->payload, f->len);
+    }
+    if (rc != BRIDGE_OK) {
+        bridge_proto_error(f->seq, f->cmd, BRIDGE_ECODE_STATE);
+        return;
     }
     bridge_proto_ack(f->seq, f->cmd);
 }

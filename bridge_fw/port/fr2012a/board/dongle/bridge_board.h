@@ -14,6 +14,7 @@
 #define BRIDGE_BOARD_HAS_USB         1
 #define BRIDGE_BOARD_HAS_PAIR_KEY    1
 
+/* 默认 DEBUG 级日志，可由构建参数覆盖；日志 UART0 只发不收，不是桥数据口。 */
 #ifndef BRIDGE_BOARD_LOG_ENABLE
 #define BRIDGE_BOARD_LOG_ENABLE      1
 #endif
@@ -27,7 +28,9 @@
 #define BRIDGE_PIN_UART_TX_PORT      'A'
 #define BRIDGE_PIN_UART_TX_NUM       3
 
-/* ---- 状态指示 / 配对按键 ---- */
+/* ---- 状态指示 / 配对按键 ----
+ * LED 高电平表示链路有效；PAIR_KEY 内部上拉，按下读为低，消抖由上层处理。
+ * 接收器仅让 CPU WFI，不使用模组的 PA0/PB3 深睡唤醒通路。 */
 #define BRIDGE_PIN_LED_STAT_PORT     'B'
 #define BRIDGE_PIN_LED_STAT_NUM      1
 #define BRIDGE_PIN_PAIR_KEY_PORT     'B'
