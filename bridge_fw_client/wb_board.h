@@ -28,12 +28,15 @@
 typedef struct wb_state_s {
     uint8_t  mode;      /* WB_MODE_* effective host-path mode */
     uint8_t  link;      /* 0 disconnected / 1 linked */
-    uint8_t  profile;   /* active BLE host slot (1..4) */
-    uint8_t  wl;        /* WB_WL_* aggregate wireless state */
-    uint8_t  led;       /* last EVT_LEDS keyboard-LED bitmap */
+    uint8_t  profile;   /* 当前BLE槽1..3 */
+    uint8_t  wl;        /* WB_WL_*无线状态 */
+    uint8_t  led;       /* STATUS/TYPE_LED键盘LED位图 */
     uint16_t batt_mv;   /* last battery voltage reading (0 = unknown) */
     uint8_t  batt_pct;  /* last battery percentage */
-    bool     charging;  /* battery is charging (reported to module via SET_BATTERY flags) */
+    bool     charging;  /* 本地充电状态；BATTERY发送百分比与状态两字节 */
+    uint8_t  state;     /* STATUS原始state */
+    uint8_t  intent;    /* STATUS原始intent */
+    uint8_t  tag;       /* STATUS原始tag */
 } wb_state_t;
 
 /* Board wiring + fixed parameters.  Zeroed / PAL_NOLINE fields fall back to
@@ -46,10 +49,9 @@ typedef struct wb_board_config_s {
     ioline_t nreset_line;  /* output active-low module reset, or PAL_NOLINE */
     uint32_t uart_pal_mode; /* USART TX/RX pin alternate-function PAL mode; 0 -> default */
     uint32_t baud;         /* USART baud; 0 -> WB_BAUD default */
-    uint16_t usb_vid;      /* wired VID pushed to the module / dongle */
-    uint16_t usb_pid;      /* wired PID pushed to the module / dongle */
-    uint16_t hid_gap_ms;   /* min inter-frame gap; 0 -> WB_HID_GAP_MS default */
-    uint8_t  max_ble_profile; /* BLE host-slot ceiling (1..4); 0 -> 4 */
+    uint16_t usb_vid;      /* 保留板级字段；v3不发送USB身份 */
+    uint16_t usb_pid;      /* 保留板级字段；USB直接连接QMK主控 */
+    uint8_t  max_ble_profile; /* BLE槽上限1..3；其他值默认3 */
     uint8_t  batt_low_pct;    /* SK32-side low threshold; 0 -> WB_BATT_LOW_PCT */
     uint8_t  batt_crit_pct;   /* SK32-side crit threshold; 0 -> WB_BATT_CRIT_PCT */
 } wb_board_config_t;
@@ -60,12 +62,9 @@ typedef struct wb_board_config_s {
 typedef struct wb_board_ops_s {
     /* Delivers a full cached-state snapshot on every meaningful change. */
     void (*on_state)(const wb_state_t *st);
-    /* Reports the last EVT_ERROR code (WB_ECODE_*). */
+    /* 保留板级钩子，不将v3 EVENT解释为旧EVT_ERROR。 */
     void (*on_error)(uint8_t code);
-    /* Enter the board's own deep sleep (e.g. SK32 STOP) once the module has
-     * been commanded to MODE_SLEEP.  Returns true if a real (non-tick) wake
-     * occurred (a key), on which the session resyncs the module.  NULL skips
-     * board deep sleep (the module still sleeps on CMD_SLEEP). */
+    /* 保留板级回调声明但会话不调用；OFFLINE可由UART恢复，不是深睡。 */
     bool (*deep_sleep)(void);
     /* True while a USB host is enumerated (drives wired-vs-wireless and the
      * sleep-permit policy).  NULL => USB treated as never present. */

@@ -16,18 +16,21 @@
 /* Bring the transport up (pins + receiver + serial).  Idempotent. */
 void wb_uart_start(void);
 
-/* Re-bring-up after STOP (peripheral clocks were torn down; PAL AF is re-armed
- * and the serial driver restarted). */
+/* 重启本地串口并等待25ms半帧清理窗口；会话保留未确认帧和序号。 */
 void wb_uart_restart(void);
+
+/* Discard a pending software frame without disturbing RX.  If one existed,
+ * defer new frames for 25 ms so the peer's partial-frame parser times out. */
+void wb_uart_cancel_pending(void);
 
 /* Drain RX and feed bytes into the frame state machine.  Returns true when a
  * complete CRC-valid frame was produced (copied to *out). */
 bool wb_uart_poll(wb_frame_t *out);
 
-/* Enqueue one frame, honouring the minimum inter-frame gap.  Returns the
- * number of frame bytes written, or 0 if the gap has not elapsed (caller
- * retries next tick). */
-uint16_t wb_uart_send(uint8_t cmd, uint8_t seq, uint8_t flags,
+/* Write one frame, retaining an unwritten suffix for the next call. Returns
+ * the full byte count only after acceptance by the UART driver; the session
+ * must still wait for the peer's ACK before advancing its queue. */
+uint16_t wb_uart_send(uint8_t type, uint8_t seq,
                       const uint8_t payload[], uint8_t len);
 
 /* Refresh link liveness: call once per received valid frame. */

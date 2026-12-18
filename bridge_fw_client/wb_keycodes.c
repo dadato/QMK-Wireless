@@ -5,7 +5,10 @@
 
 #include "quantum.h"
 
-bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
+bool wb_process_record(uint16_t keycode, keyrecord_t *record) {
+    if (keycode < WB_MODE_NEXT || keycode > WB_UNPAIR_ALL) {
+        return true;
+    }
     if (record->event.pressed) {
         switch (keycode) {
             case WB_MODE_NEXT: {
@@ -40,16 +43,9 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             case WB_PAIR:
                 wb_pair();
                 return false;
-            case WB_UNPAIR: {
-                /* Unpair the active profile slot: protocol wants [profile]
-                 * (1..4), 0xFF = all.  Unknown slot (no EVT_STATE yet) falls
-                 * back to slot 1 rather than accidentally clearing everything. */
-                uint8_t p = wb_profile();
-                uint8_t pl[1];
-                pl[0] = (p >= 1u && p <= 4u) ? p : 1u;
-                wb_cmd(WB_CMD_UNPAIR, pl, 1u);
+            case WB_UNPAIR:
+                wb_cmd(WB_CMD_CLEAR, NULL, 0u);
                 return false;
-            }
             case WB_RESET:
                 wb_cmd(WB_CMD_RESET, NULL, 0u);
                 return false;
@@ -69,9 +65,6 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
             case WB_PROFILE_3:
                 wb_profile_request(3u);
                 return false;
-            case WB_PROFILE_4:
-                wb_profile_request(4u);
-                return false;
             case WB_UNPAIR_ALL:
                 wb_profile_unpair();
                 return false;
@@ -79,5 +72,5 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
                 break;
         }
     }
-    return process_record_user(keycode, record);
+    return false;
 }

@@ -33,8 +33,6 @@ bool     wb_batt_crit(void);
 bool     wb_host_awake(void);
 bool     wb_usb_wireless(void);
 uint8_t  wb_profile(void);
-bool     wb_ecode(uint8_t *code);
-bool     wb_pair_result(uint8_t *result, uint8_t *profile);
 bool     wb_sleep_countdown(uint32_t *remaining_ms);
 
 /* ---- controls ---- */

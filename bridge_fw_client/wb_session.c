@@ -1,364 +1,402 @@
-/* Wireless bridge client - L2 session engine.
- *
- * Owns boot init, the periodic housekeeping task (RX drain, module recovery,
- * USB/wireless switch, idle sleep) and the mode/EVT handling.  Board hardware
- * (USB presence, battery sampling, OLED, deep sleep) is reached exclusively
- * through wb_board_ops / wb_board_config, never directly.
- */
-
+/* 桌面基础固件UART v3的QMK客户端会话。 */
 #include <string.h>
-
 #include "wb_session.h"
 #include "wb_host.h"
-#include "wb_proto.h"
 #include "wb_transport.h"
+#include "action.h"
 
-#include "action.h"          /* clear_keyboard() */
-#include "host.h"
-
-#ifdef RGB_MATRIX_ENABLE
-#    include "rgb_matrix.h"  /* rgb_matrix_set_suspend_state() */
-#endif
-
-#ifdef RAW_ENABLE
-#    include "raw_hid.h"     /* raw_hid_receive() - VIA tunnel endpoint */
-#endif
-
-/* ---- SK32-side tuning (library defaults; a keyboard may predefine any of
- *      these or override them through wb_board_config). ---- */
-
-#ifndef WB_MODE_TIMEOUT_MS
-#define WB_MODE_TIMEOUT_MS 300u
+#ifndef WB_TX_QUEUE_SIZE
+#    define WB_TX_QUEUE_SIZE 32u
 #endif
 #ifndef WB_WL_POLL_MS
-#define WB_WL_POLL_MS     1000u
-#endif
-#ifndef WB_WL_POLL_FAST_MS
-#define WB_WL_POLL_FAST_MS 150u
+#    define WB_WL_POLL_MS 1000u
 #endif
 #ifndef WB_IDLE_SLEEP_MS
-#define WB_IDLE_SLEEP_MS  300000u /* 5 min idle -> deep sleep */
+#    define WB_IDLE_SLEEP_MS 300000u
 #endif
 #ifndef WB_BATT_PERIOD_MS
-#define WB_BATT_PERIOD_MS 1000u   /* battery report while working */
+#    define WB_BATT_PERIOD_MS 1000u
 #endif
-#ifndef WB_MODULE_RECOVER_MS
-#define WB_MODULE_RECOVER_MS 5000u /* no module reply -> reset + re-handshake */
-#endif
-#ifndef WB_CRIT_SLEEP_MS
-#define WB_CRIT_SLEEP_MS  10000u  /* crit battery: deep sleep after 10 s */
-#endif
-#ifndef WB_HOST_SUSPEND_SLEEP_MS
-#define WB_HOST_SUSPEND_SLEEP_MS 30000u /* host suspended: 30 s idle */
-#endif
-#ifndef WB_ERR_SHOW_MS
-#define WB_ERR_SHOW_MS    10000u  /* EVT_ERROR shown on the OLED */
-#endif
-#ifndef WB_PAIR_SHOW_MS
-#define WB_PAIR_SHOW_MS   5000u   /* EVT_PAIR_RESULT shown on the OLED */
-#endif
-#ifndef WB_IDENT_SETTLE_MS
-#define WB_IDENT_SETTLE_MS 150u  /* give the 2.4G relay link time to settle */
-#endif
-#ifndef WB_DONGLE_NAME_MAX
-#define WB_DONGLE_NAME_MAX 21u   /* module BRIDGE_NAME_MAX */
-#endif
-/* USB product name pushed to the receiver; defaults to the wired product name
- * (QMK PRODUCT == keyboard_name) so both paths enumerate identically. */
-#ifndef WB_DONGLE_NAME
-#define WB_DONGLE_NAME PRODUCT
-#endif
-
-/* battery thresholds: wb_board_config overrides when non-zero */
-#define BATT_LOW_PCT()  (wb_board_config.batt_low_pct  ? wb_board_config.batt_low_pct  : WB_BATT_LOW_PCT)
-#define BATT_CRIT_PCT() (wb_board_config.batt_crit_pct ? wb_board_config.batt_crit_pct : WB_BATT_CRIT_PCT)
-
-/* ---------------- cached state ---------------- */
-static uint8_t  s_mode      = WB_MODE_BLE; /* effective host path mode */
-static uint8_t  s_link      = 0u;          /* 0 disconnected / 1 linked */
-static uint8_t  s_profile   = 0u;
-static uint8_t  s_batt_pct  = 0u;
-static uint16_t s_batt_mv   = 0u;
-static bool     s_batt_charging = false;
-static uint8_t  s_led       = 0u;
-
-static uint32_t s_last_key_ms  = 0u; /* last key activity (wired+wifi) */
-
-static bool s_wireless_path = false; /* true when wireless host driver active */
-static bool s_link_lost     = false; /* kept false: no link-loss judgement */
-static bool s_inited        = false;
-
-/* wireless aggregate state + host power, refreshed by CMD_GET_WIRELESS_STATE
- * ACK replies and EVT_HOST_POWER events. */
-static uint8_t  s_wl           = WB_WL_UNKNOWN;
-static bool     s_host_awake   = true;
-static uint32_t s_last_wl_q_ms = 0u;
-static uint8_t  s_sleep_lvl    = 0u; /* last sleep level commanded to the module */
-/* Idle-to-deep-sleep countdown for the OLED: current (dynamic) threshold and
- * whether the countdown is running (wireless, no USB, not yet asleep). */
-static uint32_t s_sleep_thresh_ms = WB_IDLE_SLEEP_MS;
-static bool     s_sleep_counting  = false;
-
-/* RGB suspend state while the SK32 is in wireless deep sleep (edge-triggered). */
-static bool     s_rgb_suspended = false;
-
-/* hardware-driven mode tracking + pairing button edge tracking */
-static uint8_t  s_hw_last      = 0xFFu; /* last hardware-derived mode sent */
-static uint8_t  s_mode_want    = WB_MODE_BLE; /* desired mode: hw default or keycode */
-static bool     s_usb_prev     = false;
-static bool     s_pair_prev    = false;
-static uint32_t s_last_batt_ms = 0u;  /* last SET_BATTERY report time */
-
-/* EVT_ERROR / battery low-crit state (SK32-side) */
-static uint8_t  s_ecode      = 0u;
-static uint32_t s_ecode_ms   = 0u;
-static bool     s_batt_low   = false;
-static bool     s_batt_crit  = false;
-
-/* Last EVT_PAIR_RESULT: [result u8][profile u8].  result 0 = paired, 1 = failed
- * or pairing-window timeout.  Kept with a short display window for the OLED. */
-static uint8_t  s_pair_result  = 0xFFu;
-static uint8_t  s_pair_profile = 0u;
-static uint32_t s_pair_ms      = 0u;
-
-/* Pending receiver-identity push after a successful 2.4G pairing:
- * 0 = idle, 1 = send SET_USB_ID, 2 = send SET_NAME.  s_ident_ms is the earliest
- * time the current stage may go out (settle delay / UART gap). */
-static uint8_t  s_ident_step = 0u;
-static uint32_t s_ident_ms   = 0u;
-
-/* latest-only tx slot (only one frame in flight between ticks) */
-static uint8_t  s_tx_payload[WB_MAX_PAYLOAD];
-static uint8_t  s_tx_len;
-static uint8_t  s_tx_cmd;
-static bool     s_tx_pending = false;
-
-/* Bench diagnostics (readable over SWD): last decoded frame + recovery count. */
-volatile uint32_t wb_dbg_frames     = 0u;
-volatile uint8_t  wb_dbg_last_cmd   = 0u;
-volatile uint8_t  wb_dbg_last_flags = 0u;
-volatile uint8_t  wb_dbg_last_len   = 0u;
-volatile uint8_t  wb_dbg_last_seq   = 0u;
-volatile uint8_t  wb_dbg_last_pl0   = 0u;
-volatile uint32_t wb_dbg_recover    = 0u;
-
-/* ---- battery threshold defaults (overridable by wb_board_config) ---- */
 #ifndef WB_BATT_LOW_PCT
-#define WB_BATT_LOW_PCT 20u
+#    define WB_BATT_LOW_PCT 20u
 #endif
 #ifndef WB_BATT_CRIT_PCT
-#define WB_BATT_CRIT_PCT 5u
+#    define WB_BATT_CRIT_PCT 5u
 #endif
+_Static_assert(WB_TX_QUEUE_SIZE >= 7u && WB_TX_QUEUE_SIZE <= 255u, "TX queue size");
 
-/* ---------------- wiring helpers (board pins from wb_board_config) ---- */
+/* 小板常见报告最多34字节；长命令共享扩展尾部，保留64字节帧支持。 */
+#if WB_TX_QUEUE_SIZE <= 8u
+#    define WB_TX_INLINE_LEN (WB_REPORT_NKRO_LEN + 3u)
+#    define WB_TX_LONG_SLOTS 2u
+#else
+#    define WB_TX_INLINE_LEN WB_MAX_PAYLOAD
+#    define WB_TX_LONG_SLOTS 0u
+#endif
+typedef struct {
+    uint8_t type, seq, len;
+    uint8_t slot; /* 长帧占用的尾部槽号，仅在WB_TX_LONG_SLOTS>0时有效 */
+    uint8_t payload[WB_TX_INLINE_LEN];
+} wb_tx_frame_t;
+static wb_tx_frame_t s_tx[WB_TX_QUEUE_SIZE];
+#if WB_TX_LONG_SLOTS
+static uint8_t s_tx_tail[WB_TX_LONG_SLOTS][WB_MAX_PAYLOAD - WB_TX_INLINE_LEN];
+static uint8_t s_tx_slots; /* 已占用槽位图 */
+#endif
+static uint8_t s_tx_count;
+static bool s_tx_waiting_ack;
+static uint32_t s_tx_sent_ms;
+static bool s_tx_active;
+static uint32_t s_tx_recovery_ms;
+/* 永久拒绝后的探测恢复：直接发GET_STATUS，不占队首也不参与ACK匹配。 */
+static uint32_t s_probe_ms;
+static uint8_t s_err_repeat, s_err_seq;
+static bool s_blocked;
+/* SET_MODE在ACK确认后才切换主机驱动，避免模块拒绝时状态错位。 */
+static bool s_mode_pending;
+static uint8_t s_pending_wire;
+static uint32_t s_mode_fail_ms; /* 切换被拒后的重试冷却，防止每tick重发 */
+/* 失联判定与模块硬复位(仅板级接了nreset_line时生效)。 */
+static bool s_comm_lost;
+static uint8_t s_hw_reset_stage;
+static uint32_t s_hw_reset_ms;
+volatile uint8_t wb_tx_error;
+volatile uint8_t wb_tx_blocked, wb_comm_lost;
+volatile uint32_t wb_tx_recoveries, wb_tx_busy, wb_tx_rejected;
+volatile uint16_t wb_hw_resets;
+#define WB_ACK_TIMEOUT_MS 120u
+#define WB_UART_RECOVERY_MS 1000u
+#define WB_PROBE_MS 2000u
+#define WB_LINK_TIMEOUT_MS 1000u
+#define WB_ERR_MAX_REPEAT 3u
+#define WB_HW_RESET_LOW_MS 10u
+#define WB_HW_RESET_SETTLE_MS 100u
+#define WB_HW_RESET_COOLDOWN_MS 10000u
+static bool s_inited, s_wireless_path, s_offline;
+static bool s_raw_rx_guard;
+static uint32_t s_raw_rx_guard_ms;
+static bool s_pending_pair, s_pair_mode_sent;
+static uint8_t s_pair_wire;
+static uint8_t s_mode = WB_MODE_BLE, s_hw_last = 0xFFu;
+static uint8_t s_link, s_profile = 1u, s_led, s_batt_pct;
+static uint8_t s_state, s_intent, s_tag;
+static uint16_t s_batt_mv;
+static bool s_charging, s_batt_known, s_pair_prev;
+static uint32_t s_last_key_ms, s_last_poll_ms, s_last_batt_ms;
+volatile uint32_t wb_tx_overflow;
+volatile uint32_t wb_raw_dropped;
+volatile uint32_t wb_hid_dropped;
+volatile uint32_t wb_command_dropped;
+volatile uint32_t wb_dbg_frames;
 
 static bool board_usb_present(void) {
-    return wb_board_ops.usb_present ? wb_board_ops.usb_present() : false;
+    return wb_board_ops.usb_present && wb_board_ops.usb_present();
+}
+static uint8_t hw_mode(void) {
+    if (board_usb_present()) {
+        return WB_MODE_USB;
+    }
+    return wb_board_config.mode_line != PAL_NOLINE && palReadLine(wb_board_config.mode_line)
+               ? WB_MODE_2G4 : WB_MODE_BLE;
+}
+static uint8_t max_profile(void) {
+    uint8_t n = wb_board_config.max_ble_profile;
+    return n >= 1u && n <= 3u ? n : 3u;
 }
 
-/* PAL_NOLINE = line not wired: high falls back to low (BLE). */
-static bool board_mode_line_high(void) {
-    return wb_board_config.mode_line != PAL_NOLINE && palReadLine(wb_board_config.mode_line);
+static void emit_state(void);
+static void mode_commit(uint8_t wire);
+static void module_reset_poll(uint32_t now);
+
+static bool tx_push(uint8_t type, const uint8_t *payload, uint8_t len) {
+    uint8_t slot = 0xFFu;
+    if (s_tx_count == WB_TX_QUEUE_SIZE) {
+        ++wb_tx_overflow;
+        return false;
+    }
+#if WB_TX_LONG_SLOTS
+    if (len > WB_TX_INLINE_LEN) {
+        /* 每个长帧独占尾部槽；槽满才拒绝，不影响第二个长命令。 */
+        for (uint8_t i = 0u; i < WB_TX_LONG_SLOTS; ++i) {
+            if (!(s_tx_slots & (1u << i))) {
+                slot = i;
+                s_tx_slots |= (uint8_t)(1u << i);
+                break;
+            }
+        }
+        if (slot == 0xFFu) {
+            ++wb_tx_overflow;
+            return false;
+        }
+    }
+#endif
+    wb_tx_frame_t *f = &s_tx[s_tx_count++];
+    f->type = type;
+    f->seq = wb_seq_next();
+    f->len = len;
+    f->slot = slot;
+    if (len) {
+        uint8_t inline_len = len > WB_TX_INLINE_LEN ? WB_TX_INLINE_LEN : len;
+        memcpy(f->payload, payload, inline_len);
+#if WB_TX_LONG_SLOTS
+        if (slot != 0xFFu) {
+            memcpy(s_tx_tail[slot], &payload[WB_TX_INLINE_LEN], len - WB_TX_INLINE_LEN);
+        }
+#endif
+    }
+    return true;
+}
+static void tx_frame_payload(const wb_tx_frame_t *f, uint8_t *out) {
+    uint8_t inline_len = f->len > WB_TX_INLINE_LEN ? WB_TX_INLINE_LEN : f->len;
+    memcpy(out, f->payload, inline_len);
+#if WB_TX_LONG_SLOTS
+    if (f->len > WB_TX_INLINE_LEN && f->slot < WB_TX_LONG_SLOTS) {
+        memcpy(&out[WB_TX_INLINE_LEN], s_tx_tail[f->slot], f->len - WB_TX_INLINE_LEN);
+    }
+#else
+    (void)inline_len;
+#endif
+}
+static void tx_pop_head(void) {
+    if (!s_tx_count) { return; }
+#if WB_TX_LONG_SLOTS
+    if (s_tx[0].len > WB_TX_INLINE_LEN && s_tx[0].slot < WB_TX_LONG_SLOTS) {
+        s_tx_slots &= (uint8_t)~(1u << s_tx[0].slot);
+    }
+#endif
+    --s_tx_count;
+    memmove(&s_tx[0], &s_tx[1], s_tx_count * sizeof(s_tx[0]));
+    if (!s_tx_count) {
+        s_tx_active = false; /* 空队列不保留恢复计时，避免空闲后首帧先重启串口 */
+    }
+}
+static void tx_flush(void) {
+    if (!s_tx_count || wb_tx_error) { return; }
+    uint32_t now = wb_now_ms();
+    if (!s_tx_active) {
+        s_tx_active = true;
+        s_tx_recovery_ms = now;
+    }
+    if ((uint32_t)(now - s_tx_recovery_ms) >= WB_UART_RECOVERY_MS) {
+        /* 只恢复本地 UART，保留原帧与序号，不复位对端去重状态。 */
+        wb_uart_restart();
+        ++wb_tx_recoveries;
+        s_tx_recovery_ms = now;
+        s_tx_sent_ms = now;
+        return;
+    }
+    if (s_tx_waiting_ack &&
+        (uint32_t)(now - s_tx_sent_ms) < WB_ACK_TIMEOUT_MS) { return; }
+    /* 超时只重发同一序号的队首帧，不越过未确认的帧。 */
+    uint8_t payload[WB_MAX_PAYLOAD];
+    tx_frame_payload(&s_tx[0], payload);
+    if (wb_uart_send(s_tx[0].type, s_tx[0].seq, payload, s_tx[0].len)) {
+        s_tx_waiting_ack = true;
+        s_tx_sent_ms = wb_now_ms();
+    }
+}
+static bool tx_keep_on_mode(uint8_t i) {
+    /* 已完整发送的帧必须等ACK，模式切换也不能跳过。 */
+    if (i == 0u && s_tx_waiting_ack) { return true; }
+    const wb_tx_frame_t *f = &s_tx[i];
+    if (f->type == WB_TYPE_HID || f->type == WB_TYPE_RAW) { return false; }
+    if (f->type == WB_TYPE_COMMAND) {
+        switch (f->payload[0]) {
+            case WB_CMD_SET_MODE:
+            case WB_CMD_SET_CHANNEL:
+            case WB_CMD_RECONNECT:
+            case WB_CMD_PAIR:
+            case WB_CMD_CLEAR:
+            case WB_CMD_OFFLINE:
+                return false;
+        }
+    }
+    return true;
+}
+static void tx_clear_old_path(void) {
+    wb_uart_cancel_pending();
+    s_raw_rx_guard_ms = wb_now_ms();
+    s_raw_rx_guard = true;
+    uint8_t keep = 0u;
+    for (uint8_t i = 0u; i < s_tx_count; ++i) {
+        if (tx_keep_on_mode(i)) {
+            s_tx[keep++] = s_tx[i];
+        } else if (s_tx[i].type == WB_TYPE_RAW) {
+            ++wb_raw_dropped;
+        } else if (s_tx[i].type == WB_TYPE_HID) {
+            ++wb_hid_dropped;
+        } else {
+            ++wb_command_dropped;
+        }
+    }
+    s_tx_count = keep;
+#if WB_TX_LONG_SLOTS
+    /* 帧结构随压缩一起搬移，槽位归属不变，只需按剩余帧重建占用图。 */
+    s_tx_slots = 0u;
+    for (uint8_t i = 0u; i < s_tx_count; ++i) {
+        if (s_tx[i].len > WB_TX_INLINE_LEN && s_tx[i].slot < WB_TX_LONG_SLOTS) {
+            s_tx_slots |= (uint8_t)(1u << s_tx[i].slot);
+        }
+    }
+#endif
+    if (!s_tx_waiting_ack) {
+        s_tx_active = false;
+        wb_tx_error = 0u;
+        s_err_repeat = 0u;
+        s_blocked = false;
+        s_probe_ms = 0u;
+    }
+    wb_host_clear_pending();
 }
 
-static bool board_pair_pressed(void) {
-    return wb_board_config.pair_line != PAL_NOLINE && palReadLine(wb_board_config.pair_line);
+bool wb_cmd_enqueue(uint8_t cmd, const uint8_t payload[], uint8_t len) {
+    if (!s_inited || len > WB_MAX_PAYLOAD - 2u || (len && !payload) ||
+        !((cmd >= WB_CMD_SET_MODE && cmd <= WB_CMD_RESET_PIN) || cmd == WB_CMD_GET_PIN)) {
+        ++wb_command_dropped;
+        return false;
+    }
+    uint8_t pl[WB_MAX_PAYLOAD];
+    pl[0] = cmd;
+    pl[1] = len;
+    if (len) {
+        memcpy(&pl[2], payload, len);
+    }
+    if (!tx_push(WB_TYPE_COMMAND, pl, len + 2u)) {
+        ++wb_command_dropped;
+        return false;
+    }
+    return true;
 }
-
-static uint8_t board_max_profile(void) {
-    uint8_t m = wb_board_config.max_ble_profile;
-    return (m >= 1u && m <= 4u) ? m : 4u;
-}
-
-/* ---------------- helpers ---------------- */
-
 void wb_cmd(uint8_t cmd, const uint8_t payload[], uint8_t len) {
+    (void)wb_cmd_enqueue(cmd, payload, len);
+}
+
+static bool set_offline(bool offline) {
+    uint8_t p = offline ? 1u : 0u;
+    if (s_offline == offline) {
+        return true;
+    }
+    if (!wb_cmd_enqueue(WB_CMD_OFFLINE, &p, 1u)) {
+        return false;
+    }
+    s_offline = offline;
+    return true;
+}
+uint16_t wb_tx_raw(const uint8_t *payload, uint8_t len) {
+    if (!s_inited || !s_wireless_path ||
+        len != WB_TUNNEL_MAX_LEN || !payload || !set_offline(false)) {
+        ++wb_raw_dropped;
+        return 0u;
+    }
+    if (!tx_push(WB_TYPE_RAW, payload, len)) {
+        ++wb_raw_dropped;
+        return 0u;
+    }
+    s_last_key_ms = wb_now_ms();
+    return len;
+}
+uint16_t wb_tx_hid(uint8_t cmd, const uint8_t payload[], uint8_t len) {
+    static const uint8_t lengths[] = {0u, WB_REPORT_KBD_LEN, WB_REPORT_NKRO_LEN,
+                                     WB_REPORT_MOUSE_LEN, WB_REPORT_CONSUMER_LEN,
+                                     WB_REPORT_SYSTEM_LEN};
+    if (!s_wireless_path || cmd < 1u || cmd > 5u || len != lengths[cmd] ||
+        !payload || !set_offline(false)) {
+        ++wb_hid_dropped;
+        return 0u;
+    }
+    uint8_t pl[3u + WB_REPORT_NKRO_LEN];
+    pl[0] = cmd;
+    pl[1] = 0u;
+    pl[2] = len;
+    memcpy(&pl[3], payload, len);
+    if (!tx_push(WB_TYPE_HID, pl, len + 3u)) {
+        ++wb_hid_dropped;
+        return 0u;
+    }
+    s_last_key_ms = wb_now_ms();
+    return len;
+}
+
+static void emit_state(void) {
+    if (wb_board_ops.on_state) {
+        wb_state_t st = {.mode = s_mode, .link = s_link, .profile = s_profile,
+                         .wl = wb_wl(), .led = s_led, .batt_mv = s_batt_mv,
+                         .batt_pct = s_batt_pct, .charging = s_charging,
+                         .state = s_state, .intent = s_intent, .tag = s_tag};
+        wb_board_ops.on_state(&st);
+    }
+}
+/* SET_MODE确认后一次性生效：主机驱动切换会释放按键，顺序与旧实现一致。 */
+static void mode_commit(uint8_t wire) {
+    s_mode = wire == WB_WIRE_MODE_USB ? WB_MODE_USB
+             : wire == WB_WIRE_MODE_BLE ? WB_MODE_BLE : WB_MODE_2G4;
+    s_link = 0u;
+    s_wireless_path = false;
+    wb_host_use_wireless(wire != WB_WIRE_MODE_USB);
+    s_wireless_path = wire != WB_WIRE_MODE_USB;
+    s_last_key_ms = wb_now_ms();
+    s_mode_pending = false;
+    s_mode_fail_ms = 0u;
+    emit_state();
+}
+void wb_mode_request(uint8_t mode) {
+    uint8_t wire;
+    bool pair = mode == WB_MODE_BLE_PAIR || mode == WB_MODE_2G4_PAIR;
+    switch (mode) {
+        case WB_MODE_USB: wire = WB_WIRE_MODE_USB; break;
+        case WB_MODE_BLE:
+        case WB_MODE_BLE_PAIR: wire = WB_WIRE_MODE_BLE; break;
+        case WB_MODE_2G4:
+        case WB_MODE_2G4_PAIR: wire = WB_WIRE_MODE_2G4; break;
+        default: return;
+    }
     if (!s_inited) {
         return;
     }
-    wb_uart_send(cmd, wb_seq_next(), 0u, payload, len);
-}
-
-uint16_t wb_tx_hid(uint8_t cmd, const uint8_t payload[], uint8_t len) {
-    if (!s_wireless_path) {
-        return 0u;
-    }
-    if (len > WB_MAX_PAYLOAD) {
-        len = WB_MAX_PAYLOAD;
-    }
-    /* any outbound HID activity counts as keyboard use (idle tracker) */
-    s_last_key_ms = wb_now_ms();
-    /* latest-only: if a previous frame is still waiting on the gap, overwrite. */
-    memcpy(s_tx_payload, payload, len);
-    s_tx_cmd = cmd;
-    s_tx_len = len;
-    s_tx_pending = true;
-    return len; /* enqueued; flush happens in wb_task */
-}
-
-static void wb_set_wireless(bool wireless) {
-    if (wireless == s_wireless_path) {
+    /* 同目标已在途：避免每个tick重复入队SET_MODE。 */
+    if (s_mode_pending && s_pending_wire == wire) {
         return;
     }
-    wb_host_use_wireless(wireless);
-    s_wireless_path = wireless;
-    s_last_key_ms   = wb_now_ms();
-}
-
-static void wb_emit_state(void) {
-    if (!wb_board_ops.on_state) {
+    if (s_mode_fail_ms && (uint32_t)(wb_now_ms() - s_mode_fail_ms) < 1000u) {
+        return; /* 刚被拒绝，1秒内不再重试 */
+    }
+    /* 取消部分帧并清理旧链路HID/RAW及冲突控制。
+     * 旧无线链路的全释放在SET_MODE之前发送，VIA事务不得跨模式。 */
+    uint8_t keep = 0u;
+    for (uint8_t i = 0u; i < s_tx_count; ++i) {
+        keep += tx_keep_on_mode(i);
+    }
+    uint8_t needed = (s_wireless_path ? 5u : 0u) + 1u + (s_offline ? 1u : 0u);
+    if ((uint16_t)keep + needed > WB_TX_QUEUE_SIZE) {
+        ++wb_tx_overflow;
+        ++wb_command_dropped;
         return;
     }
-    wb_state_t st;
-    st.mode     = s_mode;
-    st.link     = s_link;
-    st.profile  = s_profile;
-    st.wl       = s_wl;
-    st.led      = s_led;
-    st.batt_mv  = s_batt_mv;
-    st.batt_pct = s_batt_pct;
-    st.charging = s_batt_charging;
-    wb_board_ops.on_state(&st);
+    tx_clear_old_path();
+    (void)set_offline(false);
+    s_pending_pair = pair;
+    s_pair_mode_sent = false;
+    s_pair_wire = wire;
+    if (s_wireless_path) {
+        const uint8_t zero[WB_REPORT_NKRO_LEN] = {0};
+        wb_tx_hid(WB_CMD_HID_KEYBOARD, zero, WB_REPORT_KBD_LEN);
+        wb_tx_hid(WB_CMD_HID_NKRO, zero, WB_REPORT_NKRO_LEN);
+        wb_tx_hid(WB_CMD_HID_MOUSE, zero, WB_REPORT_MOUSE_LEN);
+        wb_tx_hid(WB_CMD_HID_CONSUMER, zero, WB_REPORT_CONSUMER_LEN);
+        wb_tx_hid(WB_CMD_HID_SYSTEM, zero, WB_REPORT_SYSTEM_LEN);
+    } else {
+        clear_keyboard(); /* 切换前释放直连USB主机 */
+    }
+    wb_cmd(WB_CMD_SET_MODE, &wire, 1u);
+    /* 主机驱动与模式在ACK确认后才切换：模块拒绝或超时不会让键盘误以为已切链路。
+     * 零报告仍走旧链路，因此这里只登记待确认目标。 */
+    s_mode_pending = true;
+    s_pending_wire = wire;
 }
-
-void wb_mode_request(uint8_t mode) {
-    /* Runtime mode switch: tell the bridge via CMD_SET_MODE and repoint the
-     * host path accordingly.  The module mode is fully command-driven now
-     * (the MODE_SEL hardware lines are not connected).  s_mode_want records
-     * the choice so a later recovery-reset (wb_module_setup) re-issues the
-     * same mode instead of the hardware default.  s_hw_last is not touched, so
-     * the hardware-driven state machine only re-issues a mode when the USB
-     * state or the mode-line level actually changes. */
-    s_mode_want = mode;
-    uint8_t persist[2];
-    persist[0] = mode;
-    persist[1] = 1u; /* persist on the module (USB without VBUS won't persist) */
-    wb_cmd(WB_CMD_SET_MODE, persist, 2u);
-    /* repoint host path: only BLE/2G4 use the wireless driver */
-    wb_set_wireless((mode == WB_MODE_BLE || mode == WB_MODE_BLE_PAIR ||
-                     mode == WB_MODE_2G4 || mode == WB_MODE_2G4_PAIR));
-}
-
 void wb_pair(void) {
-    /* 配对统一走 CMD_PAIR_START：模块按当前无线模式自选 BLE/2.4G 配对目标。 */
-    wb_cmd(WB_CMD_PAIR_START, NULL, 0u);
-}
-
-/* ---------------- EVT handling ---------------- */
-
-/* Evaluate low/crit battery from the current cached percentage.  SK32-side
- * thresholds: low <= LOW_PCT, crit <= CRIT_PCT. */
-static void wb_batt_eval(void) {
-    s_batt_low  = (s_batt_pct <= BATT_LOW_PCT()) && (s_batt_pct > BATT_CRIT_PCT());
-    s_batt_crit = (s_batt_pct <= BATT_CRIT_PCT());
-}
-
-static void handle_evt_state(const wb_frame_t *f) {
-    if (f->len >= 4u) {
-        uint8_t mode = f->payload[0];
-        /* MODE_SLEEP is a transient the module reports while it sleeps (and
-         * when commanded DEEP).  Keep the last real mode so the host-path and
-         * mode-cycling logic never mistake the board for being in SLEEP. */
-        if (mode != WB_MODE_SLEEP) {
-            s_mode = mode;
-        }
-        s_link     = f->payload[1];
-        s_profile  = f->payload[2];
-        s_batt_pct = f->payload[3];
-        wb_batt_eval();
-    }
-    s_link_lost = false;
-    wb_emit_state();
-}
-
-static void handle_evt_leds(const wb_frame_t *f) {
-    if (f->len >= 1u) {
-        s_led = f->payload[0];
-        wb_emit_state();
-    }
-}
-
-/* Last EVT_ERROR code, cached with a display window so the OLED can show it
- * without the user catching the frame live, and bubbled to the board op. */
-static void handle_evt_error(const wb_frame_t *f) {
-    if (f->len >= 1u) {
-        s_ecode    = f->payload[0];
-        s_ecode_ms = wb_now_ms();
-        if (wb_board_ops.on_error) {
-            wb_board_ops.on_error(s_ecode);
-        }
-    }
-}
-
-/* EVT_PAIR_RESULT [result][profile]: 0 = pairing succeeded, 1 = failed or the
- * pairing window timed out.  Cached so the OLED can show "PAIR SUCCESS" /
- * "PAIR FAILED" for a few seconds after the fact. */
-static void handle_evt_pair_result(const wb_frame_t *f) {
-    if (f->len >= 1u) {
-        s_pair_result  = f->payload[0];
-        s_pair_profile = (f->len >= 2u) ? f->payload[1] : 0u;
-        s_pair_ms      = wb_now_ms();
-
-        /* On a successful 2.4G pairing, queue the receiver-identity push.  The
-         * pairing radio cannot be told from the event payload (its second byte
-         * is ble_profile, not the radio), so it is read from the session mode:
-         * s_mode still holds the pairing mode here because the 2.4G EVT_STATE
-         * that follows is handled on the next tick.  s_mode_want is a fallback
-         * for a lost EVT_STATE. */
-        bool is_2g4 = (s_mode == WB_MODE_2G4 || s_mode == WB_MODE_2G4_PAIR ||
-                       s_mode_want == WB_MODE_2G4 || s_mode_want == WB_MODE_2G4_PAIR);
-        if (s_pair_result == 0u && is_2g4) {
-            s_ident_step = 1u;
-            s_ident_ms   = wb_now_ms() + WB_IDENT_SETTLE_MS;
-        }
-    }
-}
-
-/* Host power state from the module (USB suspend/resume, or a BLE HID control
- * point change).  On resume it counts as activity: restart the idle tracker and
- * release any sleep permit so the module stays awake with the host. */
-static void handle_evt_host_power(const wb_frame_t *f) {
-    if (f->len < 1u) {
-        return;
-    }
-    s_host_awake = (f->payload[0] != WB_HOST_SUSPEND);
-    if (s_host_awake) {
-        s_last_key_ms = wb_now_ms();
-        if (s_sleep_lvl != 0u) {
-            s_sleep_lvl = 0u;
-            wb_cmd(WB_CMD_SLEEP, (const uint8_t[1]){WB_SLEEP_WAKE}, 1u);
-        }
-    }
-}
-
-#ifdef RAW_ENABLE
-/* discards driven by malformed tunnel reports (length != RAW_EPSIZE); kept for
- * field diagnosis, mirrors the design doc risk table. */
-static uint16_t s_tunnel_drop = 0u;
-
-/* Inbound VIA raw-HID bytes tunnelled from the module must reach the normal
- * QMK raw-HID handler.  VIA's reply is emitted with raw_hid_send(), which the
- * wireless host driver (wb_raw) routes back over the same tunnel.  Both
- * wireless paths carry this: 2.4G terminates at the Dongle's USB raw HID
- * endpoint, and BLE rides the module's HOGP vendor report (RID 0 implicit, QMK Raw HID)
- * layout for usevia.app over WebHID. */
-static void handle_evt_tunnel(const wb_frame_t *f) {
-    /* VIA reports are always RAW_EPSIZE (== 32) bytes; anything else would
-     * over-read the fixed raw-HID buffer, so drop and count it. */
-    if (f->len != WB_TUNNEL_MAX_LEN) {
-        s_tunnel_drop++;
-        return;
-    }
-    raw_hid_receive((uint8_t *)f->payload, WB_TUNNEL_MAX_LEN);
-}
-#endif
-
-/* ACK an event frame that requested acknowledgement (only state/leds/pair/
- * error carry ACK_REQ from the bridge). */
-static void ack_event(const wb_frame_t *f) {
-    if (f->flags & WB_FLAG_ACK_REQ) {
-        /* echo the same (cmd, seq) with the ACK flag set, empty payload */
-        wb_uart_send(f->cmd, f->seq, WB_FLAG_ACK, NULL, 0u);
+    if (s_wireless_path) {
+        wb_mode_request(s_mode == WB_MODE_2G4 || s_mode == WB_MODE_2G4_PAIR
+                            ? WB_MODE_2G4_PAIR : WB_MODE_BLE_PAIR);
     }
 }
 
@@ -366,131 +404,185 @@ void wb_on_frame(const wb_frame_t *f) {
     if (!s_inited) {
         return;
     }
-    /* any valid frame refreshes link liveness */
     wb_uart_note_rx();
-
-    wb_dbg_frames++;
-    wb_dbg_last_cmd   = f->cmd;
-    wb_dbg_last_flags = f->flags;
-    wb_dbg_last_len   = f->len;
-    wb_dbg_last_seq   = f->seq;
-    wb_dbg_last_pl0   = (f->len >= 1u) ? f->payload[0] : 0u;
-
-    switch (f->cmd) {
-        case WB_EVT_STATE:       handle_evt_state(f);   ack_event(f); break;
-        case WB_EVT_LEDS:        handle_evt_leds(f);    ack_event(f); break;
-        case WB_EVT_PAIR_RESULT: handle_evt_pair_result(f); ack_event(f); break;
-        case WB_EVT_ERROR:       handle_evt_error(f); ack_event(f); break;
-        case WB_EVT_HOST_POWER:  handle_evt_host_power(f); ack_event(f); break;
-#ifdef RAW_ENABLE
-        case WB_EVT_TUNNEL_USB:  handle_evt_tunnel(f);  break;
-        case WB_EVT_TUNNEL_BLE:  handle_evt_tunnel(f);  break;
-#endif
-        case WB_CMD_GET_STATUS:
-            /* ACK reply to our own CMD_GET_STATUS (sent at init / on demand):
-             * [mode][connected][profile][battery%][sleep_policy]. 电池电压
-             * 不再由模组上报（模组无 ADC），百分比即本端下发的值。 */
-            if (((f->flags & WB_FLAG_ACK) != 0u) && f->len >= 5u) {
-                if (f->payload[0] != WB_MODE_SLEEP) {
-                    s_mode = f->payload[0];
+    ++wb_dbg_frames;
+    if (f->type == WB_TYPE_ACK) {
+        if (f->len != 3u || !s_tx_waiting_ack || !s_tx_count ||
+            f->payload[0] != s_tx[0].type || f->payload[1] != s_tx[0].seq) { return; }
+        if (f->payload[2] != 0u) {
+            wb_uart_cancel_pending();
+            if (f->payload[2] == WB_ECODE_BUSY || f->payload[2] == WB_ECODE_TIMEOUT) {
+                ++wb_tx_busy;
+                s_tx_sent_ms = wb_now_ms();
+                s_tx_recovery_ms = s_tx_sent_ms;
+            } else {
+                /* 永久拒绝保留队首并停止重发；不能静默跳帧。 */
+                ++wb_tx_rejected;
+                wb_tx_error = f->payload[2];
+                s_tx_waiting_ack = false; /* 已不在此帧的确认窗口内 */
+                if (s_tx[0].type == WB_TYPE_COMMAND && s_tx[0].len >= 3u &&
+                    s_tx[0].payload[0] == WB_CMD_SET_MODE) {
+                    /* 模式切换被拒：撤销待确认目标，不切换主机驱动。 */
+                    s_mode_pending = false;
+                    s_pending_pair = false;
+                    s_pair_mode_sent = false;
+                    s_mode_fail_ms = wb_now_ms() ? wb_now_ms() : 1u;
                 }
-                s_link     = f->payload[1];
-                s_profile  = f->payload[2];
-                s_batt_pct = f->payload[3];
-                s_link_lost = false;
-                wb_emit_state();
+                if (s_err_seq == s_tx[0].seq) {
+                    if (s_err_repeat < 0xFFu) { ++s_err_repeat; }
+                } else {
+                    s_err_seq = s_tx[0].seq;
+                    s_err_repeat = 1u;
+                }
+                s_blocked = s_err_repeat >= WB_ERR_MAX_REPEAT;
+                wb_tx_blocked = s_blocked;
+                s_probe_ms = wb_now_ms(); /* 到点后绕过队首探测模块活性 */
             }
-            break;
-        case WB_CMD_GET_WIRELESS_STATE:
-            /* ACK reply to our own CMD_GET_WIRELESS_STATE query: [wl_state] */
-            if (((f->flags & WB_FLAG_ACK) != 0u) && f->len >= 1u) {
-                s_wl = f->payload[0];
-                wb_emit_state();
+            return;
+        }
+        wb_tx_error = 0u;
+        wb_tx_blocked = 0u;
+        s_err_repeat = 0u;
+        s_blocked = false;
+        s_probe_ms = 0u;
+        s_tx_active = false;
+        wb_uart_cancel_pending(); /* 晚到ACK可能撞上部分重发，取消其后缀。 */
+        if (s_tx[0].type == WB_TYPE_COMMAND && s_tx[0].len >= 3u) {
+            if (s_tx[0].payload[0] == WB_CMD_SET_MODE) {
+                /* 模块已接受模式切换：此刻才切换主机驱动与链路状态。 */
+                mode_commit(s_tx[0].payload[2]);
+                if (s_pending_pair && s_tx[0].payload[2] == s_pair_wire) {
+                    s_pair_mode_sent = true;
+                }
             }
-            break;
-        case WB_EVT_PONG:
-            /* Heartbeat is disabled on the module, so PONG should never arrive
-             * (no PING sent).  Harmless if it does. */
-            s_link_lost = false;
-            break;
-        default:
-            break;
+        }
+        s_tx_waiting_ack = false;
+        tx_pop_head();
+    } else if (f->type == WB_TYPE_STATUS && f->len == WB_STATUS_LEN &&
+        f->payload[0] <= WB_WIRE_MODE_USB && f->payload[1] <= 2u) {
+        /* STATUS依次为模式、通道、连接、LED、电量、state、intent、tag。
+         * 不根据STATUS切换QMK主机驱动，后三字段保持协议原值。 */
+        if (wb_tx_error) {
+            /* 模块能回STATUS说明仍然活着：解除停发，队首以原序号重试一次。
+             * 连续拒绝次数不清零，成功ACK后才归零，避免被周期STATUS掩盖。 */
+            wb_tx_error = 0u;
+            s_probe_ms = 0u;
+            s_tx_recovery_ms = wb_now_ms(); /* 重试窗口重新计时 */
+        }
+        s_mode = f->payload[0] == WB_WIRE_MODE_USB ? WB_MODE_USB
+                 : f->payload[0] == WB_WIRE_MODE_BLE ? WB_MODE_BLE : WB_MODE_2G4;
+        s_link = f->payload[2] == WB_LINK_CONNECTED;
+        s_profile = f->payload[1] + 1u;
+        s_led = f->payload[3];
+        s_batt_pct = f->payload[4];
+        s_batt_known = s_batt_pct <= 100u;
+        s_state = f->payload[5];
+        s_intent = f->payload[6];
+        s_tag = f->payload[7];
+        if (s_mode_pending && f->payload[0] == s_pending_wire) {
+            /* ACK丢失时以STATUS作为模式已生效的兜底证据。 */
+            mode_commit(s_pending_wire);
+            s_link = f->payload[2] == WB_LINK_CONNECTED;
+        }
+        if (s_pending_pair && s_pair_mode_sent && f->payload[0] == s_pair_wire &&
+            wb_cmd_enqueue(WB_CMD_PAIR, NULL, 0u)) {
+            s_pending_pair = false;
+            s_pair_mode_sent = false;
+        }
+        emit_state();
+    } else if (f->type == WB_TYPE_LED && f->len == 1u) {
+        s_led = f->payload[0];
+        emit_state();
+    } else if (f->type == WB_TYPE_RAW) {
+        if (f->len != WB_TUNNEL_MAX_LEN || !s_wireless_path || s_offline ||
+            (s_raw_rx_guard && (uint32_t)(wb_now_ms() - s_raw_rx_guard_ms) < 25u)) {
+            ++wb_raw_dropped;
+            return;
+        }
+        s_raw_rx_guard = false;
+#ifdef RAW_ENABLE
+        wb_host_raw_receive((uint8_t *)f->payload, WB_TUNNEL_MAX_LEN);
+#else
+        ++wb_raw_dropped;
+#endif
     }
+    /* EVENT/GPIO不解释为旧协议命令回复。 */
 }
 
-/* ---------------- init ---------------- */
-
-/* Timestamp of the last module bring-up, used by the recovery watchdog. */
-static uint32_t s_last_recover_ms = 0u;
-
-/* Hardware-derived host mode the SK32 should command the module into. */
-static uint8_t wb_hw_mode(void) {
-    bool usb = board_usb_present();
-    return usb ? WB_MODE_USB
-               : (board_mode_line_high() ? WB_MODE_2G4 : WB_MODE_BLE);
-}
-
-/* Module bring-up: hard-reset, then push the full configuration.
- *
- * Heartbeat OFF (SK32 owns sleep/link judgement, so the module must not PING or
- * fall into MODE_SLEEP on its own), MANUAL sleep policy (only the SLEEP command
- * may put the module to sleep), battery reported by SK32 (EXTERNAL source), and
- * the module USB identity forced to the wired VID/PID so the 2.4G dongle
- * enumerates exactly like the wired board.  The module persists the identity in
- * NV and relays it to the dongle, so re-sending it is harmless / idempotent.
- * The UART honours the inter-frame gap and wb_cmd() is fire-and-forget, so
- * every command is paced.
- *
- * Called once from wb_init() and again by the recovery watchdog in wb_task()
- * when the module stays silent: a module that booted into sleep (AUTO policy
- * left in NV) or dropped the first handshake only recovers after a fresh reset
- * + handshake. */
-static void wb_module_setup(void) {
-    if (wb_board_config.nreset_line != PAL_NOLINE) {
-        palWriteLine(wb_board_config.nreset_line, 0);
-        wb_delay_ms(10u);
-        palWriteLine(wb_board_config.nreset_line, 1);
-        wb_delay_ms(200u); /* let the module boot */
+/* 停发期间绕过队首探测模块活性：探测帧不参与ACK匹配，收到STATUS即解除停发。 */
+static void probe_poll(uint32_t now) {
+    if (!wb_tx_error) {
+        s_probe_ms = 0u;
+        return;
     }
-
-    /* Establish the host mode *before* the handshake (see original notes: a
-     * module fresh out of reset sits in its boot mode with radio down).
-     * Re-issuing the *desired* mode (s_mode_want) rather than the raw hardware
-     * default keeps a keycode override (WB_KC_2G4 / WB_MODE_NEXT) from being
-     * dropped back to BLE on a watchdog reset and tearing the 2.4G link the
-     * VIA tunnel depends on. */
-    uint8_t hw = wb_hw_mode();
-    wb_mode_request(s_mode_want);
-    s_hw_last  = hw;
-    s_usb_prev = (hw == WB_MODE_USB);
-    wb_delay_ms(6u);
-
-    wb_cmd(WB_CMD_SET_HEARTBEAT, (const uint8_t[1]){0u}, 1u);
-    wb_delay_ms(6u);
-    wb_cmd(WB_CMD_SET_CONFIG,
-           (const uint8_t[2]){WB_CFG_KEY_SLEEP_POLICY, WB_SLEEP_POLICY_MANUAL}, 2u);
-    wb_delay_ms(6u);
-    /* USB identity = wired identity (keyboard.json usb.vid/pid), little-endian. */
-    wb_cmd(WB_CMD_SET_USB_ID,
-           (const uint8_t[4]){(uint8_t)(wb_board_config.usb_vid & 0xFFu),
-                              (uint8_t)(wb_board_config.usb_vid >> 8),
-                              (uint8_t)(wb_board_config.usb_pid & 0xFFu),
-                              (uint8_t)(wb_board_config.usb_pid >> 8)},
-           4u);
-    wb_delay_ms(6u);
-    wb_cmd(WB_CMD_GET_VERSION, NULL, 0u);
-    wb_delay_ms(6u);
-    wb_cmd(WB_CMD_GET_STATUS, NULL, 0u);
+    if ((uint32_t)(now - s_probe_ms) < WB_PROBE_MS) {
+        return;
+    }
+    s_probe_ms = now;
+    const uint8_t p[2] = {WB_CMD_GET_STATUS, 0u};
+    (void)wb_uart_send(WB_TYPE_COMMAND, wb_seq_next(), p, 2u);
+}
+/* 失联判定：任何合法帧都会刷新接收时间；持续失联才升级到硬件复位。 */
+static void link_check(uint32_t now) {
+    if (!s_wireless_path || s_offline) {
+        s_comm_lost = false;
+        wb_comm_lost = 0u;
+        return;
+    }
+    uint32_t age = wb_uart_rx_age_ms();
+    if (age < WB_LINK_TIMEOUT_MS) {
+        s_comm_lost = false;
+        wb_comm_lost = 0u;
+        return;
+    }
+    if (!s_comm_lost) {
+        s_comm_lost = true;
+        wb_comm_lost = 1u;
+        s_link = 0u;
+        emit_state();
+        /* 队列里还有未确认帧时交给tx_flush的1秒恢复，避免同一窗口重复重启。 */
+        if (s_tx_count == 0u) {
+            wb_uart_restart();
+            ++wb_tx_recoveries;
+        }
+    }
+    if (age >= 3u * WB_LINK_TIMEOUT_MS) {
+        module_reset_poll(now);
+    }
+}
+/* 模块硬复位：非阻塞三段式，仅板级接了nreset_line时执行，10秒冷却。 */
+static void module_reset_poll(uint32_t now) {
+    if (wb_board_config.nreset_line == PAL_NOLINE) {
+        return;
+    }
+    if (s_hw_reset_stage == 0u) {
+        if (s_hw_reset_ms && (uint32_t)(now - s_hw_reset_ms) < WB_HW_RESET_COOLDOWN_MS) {
+            return;
+        }
+        s_hw_reset_ms = now;
+        palClearLine(wb_board_config.nreset_line);
+        s_hw_reset_stage = 1u;
+    } else if (s_hw_reset_stage == 1u &&
+               (uint32_t)(now - s_hw_reset_ms) >= WB_HW_RESET_LOW_MS) {
+        palSetLine(wb_board_config.nreset_line);
+        wb_uart_restart();
+        ++wb_hw_resets;
+        s_hw_reset_stage = 2u;
+    } else if (s_hw_reset_stage == 2u &&
+               (uint32_t)(now - s_hw_reset_ms) >= WB_HW_RESET_SETTLE_MS) {
+        s_hw_reset_stage = 0u;
+        /* 模块重启后去重缓存为空：解除停发，队首以原序号重发一次。 */
+        wb_tx_error = 0u;
+        wb_tx_blocked = 0u;
+        s_err_repeat = 0u;
+        s_probe_ms = 0u;
+    }
 }
 
 void wb_init(void) {
     if (s_inited) {
         return;
     }
-
-    /* control GPIOs: mode select + pairing trigger are inputs with internal
-     * pull-down (default BLE / no pairing); nRESET is an output.  Lines not
-     * wired (PAL_NOLINE) are skipped. */
     if (wb_board_config.mode_line != PAL_NOLINE) {
         palSetLineMode(wb_board_config.mode_line, PAL_MODE_INPUT_PULLDOWN);
     }
@@ -498,346 +590,126 @@ void wb_init(void) {
         palSetLineMode(wb_board_config.pair_line, PAL_MODE_INPUT_PULLDOWN);
     }
     if (wb_board_config.nreset_line != PAL_NOLINE) {
+        /* 复位脚默认释放为高，只在持续失联时拉低。 */
         palSetLineMode(wb_board_config.nreset_line, PAL_MODE_OUTPUT_PUSHPULL);
+        palSetLine(wb_board_config.nreset_line);
     }
-
-    /* bring up the transport first so the bring-up frames can go out */
     wb_uart_start();
-
-    /* Mark initialised *before* the handshake: wb_cmd() is gated on s_inited,
-     * so calling wb_module_setup() first (as before) would swallow the whole
-     * boot handshake. */
     s_inited = true;
-
-    /* desired mode defaults to the hardware-derived one; a keycode override
-     * (wb_mode_request) replaces it and is preserved across recovery resets. */
-    s_mode_want = wb_hw_mode();
-
-    /* reset + configure the module */
-    wb_module_setup();
-
-    s_last_recover_ms = wb_now_ms();
+    s_hw_last = hw_mode();
+    wb_mode_request(s_hw_last);
+    wb_cmd(WB_CMD_GET_STATUS, NULL, 0u);
 }
-
-/* ---------------- periodic task ---------------- */
-
-/* forward the pending latest-only HID frame, respecting the inter-frame gap */
-static bool tx_flush_latest(void) {
-    if (!s_tx_pending || !s_wireless_path) {
-        return true; /* nothing waiting / not in wireless */
-    }
-    /* send only if the gap allows; otherwise keep pending for next tick */
-    uint16_t n = wb_uart_send(s_tx_cmd, 0u, 0u, s_tx_payload, s_tx_len);
-    if (n != 0u) {
-        s_tx_pending = false;
-        return true;
-    }
-    return false;
-}
-
 void wb_task(void) {
     if (!s_inited) {
         wb_init();
         return;
     }
-
-    uint32_t now = wb_now_ms();
-
-    /* 1. drain RX -> one frame per call */
     wb_frame_t f;
-    if (wb_uart_poll(&f)) {
+    while (wb_uart_poll(&f)) {
         wb_on_frame(&f);
     }
-
-    /* 1b. module recovery watchdog: no valid frame has arrived since the last
-     * handshake -> re-run the reset + handshake.  Covers a module that booted
-     * into sleep (AUTO policy left in NV) or lost the initial handshake before
-     * its UART was ready.
-     *
-     * Liveness is "any valid frame received recently" (wb_uart_rx_age_ms), NOT
-     * "the module answered CMD_GET_WIRELESS_STATE": s_wl only ever changes on
-     * that one reply, so gating on it hard-reset the module every 5 s even
-     * while it was answering the other frames perfectly. */
-    if ((now - s_last_recover_ms) >= WB_MODULE_RECOVER_MS &&
-        wb_uart_rx_age_ms() >= WB_MODULE_RECOVER_MS) {
-        s_last_recover_ms = now;
-        wb_dbg_recover++;
-        wb_module_setup();
+    uint32_t now = wb_now_ms();
+    uint8_t hw = hw_mode();
+    if (hw != s_hw_last) {
+        wb_mode_request(hw);
+        if (s_mode == hw) {
+            s_hw_last = hw;
+        }
     }
-
-    /* 2. mode is SK32-driven: USB when enumerated, otherwise the mode-line
-     * switch (low = BLE, high = 2.4G).  Edge-triggered on the USB state / mode
-     * line so a manual keycode override (wb_mode_request) survives until the
-     * hardware actually moves. */
-    bool usb = board_usb_present();
-    uint8_t hw_want = wb_hw_mode();
-    if ((hw_want != s_hw_last) || (usb != s_usb_prev)) {
-        s_hw_last = hw_want;
-        wb_mode_request(hw_want);
-    }
-    s_usb_prev = usb;
-    if (usb) {
-        s_wl = WB_WL_USB; /* wired: radio is off, report the USB state */
-    }
-
-    /* 2b. pairing-line rising edge (wireless only): start the pairing window.
-     * The module exits the window after 30 s by itself (pairing timeout). */
-    bool pair = board_pair_pressed();
-    if (pair && !s_pair_prev && !usb) {
-        wb_cmd(WB_CMD_PAIR_START, NULL, 0u);
+    bool pair = wb_board_config.pair_line != PAL_NOLINE && palReadLine(wb_board_config.pair_line);
+    if (pair && !s_pair_prev && s_wireless_path) {
+        wb_pair();
     }
     s_pair_prev = pair;
-
-    /* 3. flush any throttled HID frame */
-    tx_flush_latest();
-
-    /* 3b. receiver-identity push queued by a successful 2.4G pairing: send the
-     * dongle's USB VID/PID, then its USB product name, over the 2.4G relay.
-     * One stage per tick; a stage advances only once the transport accepts the
-     * frame. */
-    if (s_ident_step != 0u && (int32_t)(now - s_ident_ms) >= 0) {
-        bool sent = false;
-        if (s_ident_step == 1u) {
-            sent = wb_uart_send(WB_CMD_SET_USB_ID, wb_seq_next(), 0u,
-                                (const uint8_t[4]){(uint8_t)(wb_board_config.usb_vid & 0xFFu),
-                                                   (uint8_t)(wb_board_config.usb_vid >> 8),
-                                                   (uint8_t)(wb_board_config.usb_pid & 0xFFu),
-                                                   (uint8_t)(wb_board_config.usb_pid >> 8)},
-                                4u) != 0u;
-        } else {
-            uint8_t nlen = (uint8_t)strlen(WB_DONGLE_NAME);
-            if (nlen > WB_DONGLE_NAME_MAX) {
-                nlen = WB_DONGLE_NAME_MAX;
-            }
-            uint8_t pl[1u + WB_DONGLE_NAME_MAX];
-            pl[0] = WB_NAME_TARGET_USB;
-            memcpy(&pl[1], WB_DONGLE_NAME, nlen);
-            sent = wb_uart_send(WB_CMD_SET_NAME, wb_seq_next(), 0u, pl,
-                                (uint8_t)(1u + nlen)) != 0u;
-        }
-        if (sent) {
-            if (s_ident_step >= 2u) {
-                s_ident_step = 0u; /* push complete */
-            } else {
-                s_ident_step++;
-                s_ident_ms = now;  /* next stage waits on the UART gap */
-            }
-        }
+    probe_poll(now);
+    link_check(now);
+    wb_host_task();
+    tx_flush();
+    if (now - s_last_poll_ms >= WB_WL_POLL_MS && s_tx_count == 0u &&
+        wb_cmd_enqueue(WB_CMD_GET_STATUS, NULL, 0u)) {
+        s_last_poll_ms = now;
     }
-
-    /* 4. wireless-state poll for the OLED.  No heartbeat at all: the module
-     * heartbeat was disabled at init and the session does not judge link-loss
-     * (the wireless state + EVT_STATE carry the link info).  Suppressed while
-     * the board is in deep sleep. */
-    if (s_wireless_path && s_sleep_lvl < 2u) {
-        /* While the module has never replied, poll fast: its LIGHT sleep only
-         * samples the UART during a short post-sleep listen window, so a slow
-         * poll would rarely land inside it and the module would stay silent. */
-        uint32_t poll_ms = (s_wl == WB_WL_UNKNOWN) ? WB_WL_POLL_FAST_MS : WB_WL_POLL_MS;
-        if ((now - s_last_wl_q_ms) >= poll_ms) {
-            if (wb_uart_send(WB_CMD_GET_WIRELESS_STATE, wb_seq_next(), 0u, NULL, 0u) != 0u) {
-                s_last_wl_q_ms = now;
-            }
+    if (now - s_last_batt_ms >= WB_BATT_PERIOD_MS && s_tx_count < WB_TX_QUEUE_SIZE - 2u) {
+        uint16_t mv = s_batt_mv;
+        uint8_t pct = s_batt_pct;
+        bool charging = s_charging;
+        if (wb_board_ops.batt_sample && wb_board_ops.batt_sample(&mv, &pct, &charging)) {
+            s_batt_mv = mv;
+            s_batt_pct = pct;
+            s_charging = charging;
+            s_batt_known = pct <= 100u;
+            uint8_t battery[2] = {pct, charging ? 1u : 0u};
+            wb_cmd(WB_CMD_BATTERY, battery, sizeof(battery));
         }
+        s_last_batt_ms = now;
     }
-
-    /* 4b. battery: the SK32 owns the reading (board op), reports to the module
-     * once per second while working, not while sleeping. */
-    if (s_sleep_lvl < 2u) {
-        if ((now - s_last_batt_ms) >= WB_BATT_PERIOD_MS) {
-            s_last_batt_ms = now;
-            uint16_t mv  = s_batt_mv;
-            uint8_t  pct = 0u;
-            bool     chg = s_batt_charging;
-            if (wb_board_ops.batt_sample && wb_board_ops.batt_sample(&mv, &pct, &chg)) {
-                s_batt_mv       = mv;
-                s_batt_pct      = pct;
-                s_batt_charging = chg;
-            }
-            wb_batt_eval();
-            uint8_t bflags = s_batt_charging ? WB_BATT_FLAG_CHARGING : 0u;
-            wb_cmd(WB_CMD_SET_BATTERY, (const uint8_t[2]){s_batt_pct, bflags}, 2u);
-        }
-    }
-
-    /* 5. wireless idle sleep collaboration.  Edge-triggered on the level so
-     * CMD_SLEEP is sent only on a transition, not every tick.  The idle
-     * threshold is dynamic (the SK32 decides): crit battery shortens it to a
-     * shutdown guard, a suspended host to 30 s, otherwise 5 min. */
-    uint32_t idle_ms = now - s_last_key_ms;
-    uint32_t sleep_ms = WB_IDLE_SLEEP_MS;
-    if (s_batt_crit) {
-        sleep_ms = WB_CRIT_SLEEP_MS;
-    } else if (!s_host_awake) {
-        sleep_ms = WB_HOST_SUSPEND_SLEEP_MS;
-    }
-    s_sleep_thresh_ms = sleep_ms; /* exposed to the OLED countdown */
-    /* sleep only on the wireless path with no USB host */
-    bool sleep_ok = s_wireless_path && !board_usb_present();
-    s_sleep_counting = false;
-    if (sleep_ok) {
-        uint8_t lvl = (idle_ms >= sleep_ms) ? 2u : 0u;
-        if (lvl != s_sleep_lvl) {
-            s_sleep_lvl = lvl;
-            if (lvl >= 2u) {
-                /* Deep: the module sleeps only on this command (MANUAL policy). */
-                wb_cmd(WB_CMD_SLEEP, (const uint8_t[1]){WB_SLEEP_DEEP}, 1u);
-            } else {
-                /* Back to active. */
-                wb_cmd(WB_CMD_SLEEP, (const uint8_t[1]){WB_SLEEP_WAKE}, 1u);
-#ifdef RGB_MATRIX_ENABLE
-                if (s_rgb_suspended) {
-                    rgb_matrix_set_suspend_state(false);
-                    s_rgb_suspended = false;
-                }
-#endif
-            }
-        }
-        /* Once the module is in MODE_SLEEP and the board stays idle, drop the
-         * SK32 itself into the board's deep sleep (ops.deep_sleep, e.g. STOP).
-         * The STOP is self-recovering; a key press wakes it, then the module is
-         * resynced (SLEEP WAKE) and the state is refreshed immediately. */
-        if (s_sleep_lvl >= 2u) {
-#ifdef RGB_MATRIX_ENABLE
-            if (!s_rgb_suspended) {
-                rgb_matrix_set_suspend_state(true);
-                s_rgb_suspended = true;
-            }
-#endif
-            if (wb_board_ops.deep_sleep && wb_board_ops.deep_sleep()) {
-                /* A key woke the board: that is user activity, so restart the
-                 * idle tracker here.  Without it the next tick still sees
-                 * idle_ms past the threshold, re-enters deep sleep, and the key
-                 * press never reaches the host. */
-                s_last_key_ms = wb_now_ms();
-                /* Key wake: resync the module and refresh the cached state so
-                 * the OLED does not keep showing the stale SLEEP entry. */
-                wb_cmd(WB_CMD_SLEEP, (const uint8_t[1]){WB_SLEEP_WAKE}, 1u);
-                wb_delay_ms(6u);
-                wb_cmd(WB_CMD_GET_STATUS, NULL, 0u);
-                s_last_wl_q_ms = 0u; /* next tick re-polls the wireless state */
-            }
-        }
-        /* Countdown visible on the OLED while awake and not yet asleep. */
-        s_sleep_counting = (s_sleep_lvl < 2u);
-    } else if (s_sleep_lvl != 0u) {
-        /* Left the wireless path or USB came back: make sure the module is awake. */
-        s_sleep_lvl = 0u;
-        wb_cmd(WB_CMD_SLEEP, (const uint8_t[1]){WB_SLEEP_WAKE}, 1u);
-#ifdef RGB_MATRIX_ENABLE
-        if (s_rgb_suspended) {
-            rgb_matrix_set_suspend_state(false);
-            s_rgb_suspended = false;
-        }
-#endif
-    }
+    /* OFFLINE可由UART恢复，不调用模块SLEEP或主控STOP。 */
+    (void)set_offline(s_wireless_path && !board_usb_present() &&
+                      now - s_last_key_ms >= WB_IDLE_SLEEP_MS);
 }
 
-/* ---------------- public getters ---------------- */
-
-uint8_t wb_mode(void)     { return s_mode; }
-bool    wb_linked(void)   { return !s_link_lost; }
-uint8_t wb_led(void)      { return s_led; }
+uint8_t wb_mode(void) { return s_mode; }
+bool wb_mode_switching(void) { return s_mode_pending; }
+bool wb_linked(void) { return s_link != 0u; }
+uint8_t wb_led(void) { return s_led; }
 uint16_t wb_batt_mv(void) { return s_batt_mv; }
 uint8_t wb_batt_pct(void) { return s_batt_pct; }
-bool    wb_batt_charging(void) { return s_batt_charging; }
-bool    wb_batt_low(void) { return s_batt_low; }
-bool    wb_batt_crit(void){ return s_batt_crit; }
-
+bool wb_batt_charging(void) { return s_charging; }
+bool wb_batt_low(void) {
+    uint8_t low = wb_board_config.batt_low_pct ? wb_board_config.batt_low_pct : WB_BATT_LOW_PCT;
+    return s_batt_known && s_batt_pct <= low && !wb_batt_crit();
+}
+bool wb_batt_crit(void) {
+    uint8_t crit = wb_board_config.batt_crit_pct ? wb_board_config.batt_crit_pct : WB_BATT_CRIT_PCT;
+    return s_batt_known && s_batt_pct <= crit;
+}
 bool wb_usb_wireless(void) { return s_wireless_path; }
-
-uint8_t wb_wl(void)      { return s_wl; }
-
-bool wb_host_awake(void) { return s_host_awake; }
-
-/* True while a recent EVT_ERROR is still shown-worthy; *code gets the WB_ECODE_*
- * value.  Returns false once the WB_ERR_SHOW_MS window has elapsed. */
-bool wb_ecode(uint8_t *code) {
-    if (s_ecode_ms == 0u) {
-        return false;
-    }
-    if ((wb_now_ms() - s_ecode_ms) > WB_ERR_SHOW_MS) {
-        return false;
-    }
-    if (code) {
-        *code = s_ecode;
-    }
-    return true;
+bool wb_host_awake(void) { return !s_offline; }
+uint8_t wb_wl(void) {
+    if (s_mode == WB_MODE_USB) { return WB_WL_USB; }
+    if (s_offline) { return WB_WL_SLEEP; }
+    if (s_mode == WB_MODE_BLE_PAIR) { return WB_WL_BLE_PAIRING; }
+    if (s_mode == WB_MODE_2G4_PAIR) { return WB_WL_2G4_PAIRING; }
+    return s_mode == WB_MODE_BLE ? (s_link ? WB_WL_BLE_LINKED : WB_WL_BLE_DISCONN)
+                                 : (s_link ? WB_WL_2G4_LINKED : WB_WL_2G4_DISCONN);
 }
-
-/* Last EVT_PAIR_RESULT while its display window is active: *result is 0 on
- * success, 1 on failure / pairing timeout; *profile is the slot involved. */
-bool wb_pair_result(uint8_t *result, uint8_t *profile) {
-    if (s_pair_ms == 0u) {
-        return false;
-    }
-    if ((wb_now_ms() - s_pair_ms) > WB_PAIR_SHOW_MS) {
-        return false;
-    }
-    if (result) {
-        *result = s_pair_result;
-    }
-    if (profile) {
-        *profile = s_pair_profile;
-    }
-    return true;
-}
-
-/* Remaining ms until the wireless idle deep-sleep threshold.  Returns false
- * when no countdown is running (wired, or already in deep sleep). */
 bool wb_sleep_countdown(uint32_t *remaining_ms) {
-    if (!s_sleep_counting) {
-        return false;
-    }
+    if (!s_wireless_path || s_offline || board_usb_present()) { return false; }
     uint32_t idle = wb_now_ms() - s_last_key_ms;
-    if (remaining_ms) {
-        *remaining_ms = (idle >= s_sleep_thresh_ms) ? 0u : (s_sleep_thresh_ms - idle);
-    }
+    if (remaining_ms) { *remaining_ms = idle >= WB_IDLE_SLEEP_MS ? 0u : WB_IDLE_SLEEP_MS - idle; }
     return true;
 }
-
-/* ---------------- BLE multi-host (stage 2) ---------------- */
-
-uint8_t wb_profile(void) {
-    return s_profile;
-}
-
+uint8_t wb_profile(void) { return s_profile; }
 void wb_profile_request(uint8_t profile) {
-    uint8_t max = board_max_profile();
-    if (profile < 1u || profile > max) {
+    if (profile < 1u || profile > max_profile()) { return; }
+    uint8_t keep = 0u;
+    for (uint8_t i = 0u; i < s_tx_count; ++i) { keep += tx_keep_on_mode(i); }
+    uint8_t needed = (s_wireless_path ? 5u : 0u) + 1u + (s_offline ? 1u : 0u);
+    if ((uint16_t)keep + needed > WB_TX_QUEUE_SIZE) {
+        ++wb_tx_overflow;
+        ++wb_command_dropped;
         return;
     }
-    /* Only meaningful for the BLE radio path. */
-    uint8_t pl[1];
-    pl[0] = profile;
-    wb_cmd(WB_CMD_SET_PROFILE, pl, 1u);
-    /* The bridge replies ACK then switches; the resulting EVT_STATE refreshes
-     * s_profile. */
+    tx_clear_old_path();
+    s_pending_pair = false;
+    s_pair_mode_sent = false;
+    (void)set_offline(false);
+    if (s_wireless_path) {
+        const uint8_t zero[WB_REPORT_NKRO_LEN] = {0};
+        wb_tx_hid(WB_CMD_HID_KEYBOARD, zero, WB_REPORT_KBD_LEN);
+        wb_tx_hid(WB_CMD_HID_NKRO, zero, WB_REPORT_NKRO_LEN);
+        wb_tx_hid(WB_CMD_HID_MOUSE, zero, WB_REPORT_MOUSE_LEN);
+        wb_tx_hid(WB_CMD_HID_CONSUMER, zero, WB_REPORT_CONSUMER_LEN);
+        wb_tx_hid(WB_CMD_HID_SYSTEM, zero, WB_REPORT_SYSTEM_LEN);
+    }
+    uint8_t channel = profile - 1u;
+    if (wb_cmd_enqueue(WB_CMD_SET_CHANNEL, &channel, 1u)) { s_profile = profile; }
 }
-
 void wb_profile_next(void) {
-    /* 1 -> 2 -> 3 -> 4 -> 1 */
-    uint8_t max = board_max_profile();
-    uint8_t p   = wb_profile();
-    if (p < 1u || p >= max) {
-        p = 0u;
-    }
-    wb_profile_request((uint8_t)(p + 1u));
+    wb_profile_request(s_profile >= max_profile() ? 1u : s_profile + 1u);
 }
-
 void wb_profile_prev(void) {
-    /* 1 -> 4 -> 3 -> 2 -> 1 */
-    uint8_t max = board_max_profile();
-    uint8_t p   = wb_profile();
-    if (p < 2u) {
-        p = max;
-    }
-    wb_profile_request((uint8_t)(p - 1u));
+    wb_profile_request(s_profile <= 1u ? max_profile() : s_profile - 1u);
 }
-
-void wb_profile_unpair(void) {
-    /* Erase all bonded slots (profile 0xFF = all). */
-    uint8_t pl[1];
-    pl[0] = 0xFFu;
-    wb_cmd(WB_CMD_UNPAIR, pl, 1u);
-}
+void wb_profile_unpair(void) { wb_cmd(WB_CMD_CLEAR, NULL, 0u); }

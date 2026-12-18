@@ -1,4 +1,5 @@
-/* Custom host_driver_t that forwards HID reports to the wireless bridge. */
+/* 无线HID报告的QMK主机驱动。 */
+#include <limits.h>
 #include <string.h>
 
 #include "wb_host.h"
@@ -9,36 +10,178 @@
 #include "host.h"
 #include "quantum/keycode_config.h"  /* keymap_config_t */
 #include "report.h"
+#ifdef RAW_ENABLE
+#    include "raw_hid.h"
+#endif
 
-/* keymap_config (the global runtime settings incl. NKRO flag) is defined and
- * extern-declared elsewhere in QMK; pull in the variable here. */
+/* QMK定义的运行时配置，包含NKRO标志。 */
 extern keymap_config_t keymap_config;
 
 static bool s_wireless = false;
 
-/* cached last LED state from EVT_LEDS (bridge reports it) */
-static uint8_t s_led_cache = 0u;
+/* LED状态由会话缓存STATUS/TYPE_LED。 */
 
-/* saved original host driver (the QMK USB one) so we can restore it and the
- * prior NKRO flag when returning to the wired path. */
+/* 保存直连USB驱动及NKRO偏好，回到有线时恢复。 */
 static host_driver_t *s_saved_driver = NULL;
 static bool           s_saved_nkro   = false;
 
 /* ------------------------------------------------------------------ */
-/* HID payload mapping to bridge frames (see bridge_types.h)           */
+/* 会话拒绝时保存报告；不在主机回调中等待ACK或循环重试。 */
+/* 小SRAM板采用单项FIFO，其余板保留8项；状态fallback不缩减。 */
+#if defined(WB_TX_QUEUE_SIZE) && WB_TX_QUEUE_SIZE <= 8
+#    define WB_HOST_FIFO_DEPTH 1u
+#else
+#    define WB_HOST_FIFO_DEPTH 8u
+#endif
+#define WB_HOST_FALLBACK_COUNT 5u
+
+typedef struct {
+    uint8_t type;
+    uint8_t rid;
+    uint8_t len;
+    uint8_t data[32];
+} wb_host_report_t;
+
+static wb_host_report_t s_fifo[WB_HOST_FIFO_DEPTH];
+static uint8_t s_head, s_count;
+/* 状态按RID紧凑保存，避免每种状态都分配32字节。 */
+static uint8_t s_keyboard[WB_REPORT_KBD_LEN];
+static uint8_t s_nkro[WB_REPORT_NKRO_LEN];
+static uint8_t s_consumer[WB_REPORT_CONSUMER_LEN];
+static uint8_t s_system[WB_REPORT_SYSTEM_LEN];
+static uint8_t s_fallback_order[WB_HOST_FALLBACK_COUNT], s_fallback_count;
+static int32_t s_mouse_x, s_mouse_y, s_mouse_v;
+static uint8_t s_mouse_buttons;
+
+uint32_t wb_host_raw_rejected;
+uint32_t wb_host_mouse_overflow;
+
+static uint8_t *state_data(uint8_t rid) {
+    switch (rid) {
+        case WB_CMD_HID_KEYBOARD: return s_keyboard;
+        case WB_CMD_HID_NKRO: return s_nkro;
+        case WB_CMD_HID_CONSUMER: return s_consumer;
+        case WB_CMD_HID_SYSTEM: return s_system;
+        default: return NULL;
+    }
+}
+
+static void fallback_mark(uint8_t rid) {
+    for (uint8_t i = 0; i < s_fallback_count; ++i) {
+        if (s_fallback_order[i] == rid) {
+            return;
+        }
+    }
+    s_fallback_order[s_fallback_count++] = rid;
+}
+
+static void fifo_push(uint8_t type, uint8_t rid, const uint8_t *data, uint8_t len) {
+    wb_host_report_t *entry = &s_fifo[(s_head + s_count) % WB_HOST_FIFO_DEPTH];
+    entry->type = type;
+    entry->rid = rid;
+    entry->len = len;
+    memcpy(entry->data, data, len);
+    ++s_count;
+}
+
+static int8_t mouse_chunk(int32_t value) {
+    return value > 127 ? 127 : value < -127 ? -127 : (int8_t)value;
+}
+
+/* 只搬运有界数量，溢出状态排在原FIFO后，后来的报告不能越过积压。 */
+static void promote_fallback(void) {
+    static const uint8_t lengths[] = {0, WB_REPORT_KBD_LEN, WB_REPORT_NKRO_LEN,
+                                     WB_REPORT_MOUSE_LEN, WB_REPORT_CONSUMER_LEN,
+                                     WB_REPORT_SYSTEM_LEN};
+    while (s_count < WB_HOST_FIFO_DEPTH && s_fallback_count) {
+        uint8_t rid = s_fallback_order[0];
+        if (rid == WB_CMD_HID_MOUSE) {
+            int8_t x = mouse_chunk(s_mouse_x), y = mouse_chunk(s_mouse_y), v = mouse_chunk(s_mouse_v);
+            uint8_t data[WB_REPORT_MOUSE_LEN] = {s_mouse_buttons, (uint8_t)x, (uint8_t)y, (uint8_t)v};
+            fifo_push(WB_TYPE_HID, rid, data, sizeof(data));
+            s_mouse_x -= x;
+            s_mouse_y -= y;
+            s_mouse_v -= v;
+            if (s_mouse_x || s_mouse_y || s_mouse_v) {
+                continue;
+            }
+        } else {
+            fifo_push(WB_TYPE_HID, rid, state_data(rid), lengths[rid]);
+        }
+        --s_fallback_count;
+        memmove(s_fallback_order, s_fallback_order + 1, s_fallback_count);
+    }
+}
+
+static bool send_report(uint8_t type, uint8_t rid, const uint8_t *data, uint8_t len) {
+    return (type == WB_TYPE_RAW ? wb_tx_raw(data, len) : wb_tx_hid(rid, data, len)) != 0u;
+}
+
+static void submit_report(uint8_t type, uint8_t rid, const uint8_t *data, uint8_t len) {
+    promote_fallback();
+    if (!s_count && send_report(type, rid, data, len)) {
+        return;
+    }
+    if (s_count < WB_HOST_FIFO_DEPTH) {
+        fifo_push(type, rid, data, len);
+    } else if (type == WB_TYPE_RAW) {
+        /* RAW不能合并或覆盖，计数仅表示主机缓存真正拒绝的新报告。 */
+        ++wb_host_raw_rejected;
+    } else {
+        memcpy(state_data(rid), data, len);
+        fallback_mark(rid);
+    }
+}
+
+static void mouse_accumulate(int32_t *total, int32_t delta) {
+    /* 有界内存无法保存无限位移；饱和时显式计数，避免有符号溢出。 */
+    if (delta > 0 && *total > INT32_MAX - delta) {
+        *total = INT32_MAX;
+        ++wb_host_mouse_overflow;
+    } else if (delta < 0 && *total < INT32_MIN - delta) {
+        *total = INT32_MIN;
+        ++wb_host_mouse_overflow;
+    } else {
+        *total += delta;
+    }
+}
+
+void wb_host_task(void) {
+    promote_fallback();
+    if (!s_count) {
+        return;
+    }
+    wb_host_report_t *entry = &s_fifo[s_head];
+    /* 每次最多一次会话排队尝试，拒绝时原样保留队首。 */
+    if (send_report(entry->type, entry->rid, entry->data, entry->len)) {
+        s_head = (s_head + 1u) % WB_HOST_FIFO_DEPTH;
+        --s_count;
+    }
+}
+
+void wb_host_clear_pending(void) {
+    /* 只丢弃旧链路积压，不生成额外释放；诊断计数保留。 */
+    s_head = s_count = s_fallback_count = 0;
+    s_mouse_x = s_mouse_y = s_mouse_v = 0;
+    s_mouse_buttons = 0;
+}
+
+/* TYPE_HID由会话封装为[rid,flags=0,len,data...]。 */
 
 static void wb_kbd(report_keyboard_t *report) {
-    /* report_keyboard_t is [mods][reserved][keys6] == bridge 8-byte layout. */
-    wb_tx_hid(WB_CMD_HID_KEYBOARD, (const uint8_t *)report, WB_REPORT_KBD_LEN);
+    /* QMK共享端点可能带report_id，线上报告数据不带此前缀。 */
+    uint8_t pl[WB_REPORT_KBD_LEN] = {report->mods, report->reserved};
+    memcpy(&pl[2], report->keys, WB_REPORT_KBD_LEN - 2u);
+    submit_report(WB_TYPE_HID, WB_CMD_HID_KEYBOARD, pl, WB_REPORT_KBD_LEN);
 }
 
 static void wb_nkro(report_nkro_t *report) {
-    /* report_nkro_t is [report_id][mods][bits16]; bridge wants [mods][bits15]
-     * = 16 bytes.  Drop report_id, keep mods + 15 bitmap bytes. */
+    /* 线上NKRO为修饰键+30字节位图，覆盖usage 0..239。 */
+    _Static_assert(sizeof(report->bits) == WB_REPORT_NKRO_LEN - 1u, "QMK NKRO bitmap must be 30 bytes");
     uint8_t pl[WB_REPORT_NKRO_LEN];
     pl[0] = report->mods;
     memcpy(&pl[1], report->bits, WB_REPORT_NKRO_LEN - 1u);
-    wb_tx_hid(WB_CMD_HID_NKRO, pl, WB_REPORT_NKRO_LEN);
+    submit_report(WB_TYPE_HID, WB_CMD_HID_NKRO, pl, WB_REPORT_NKRO_LEN);
 }
 
 static void wb_extra(report_extra_t *report) {
@@ -46,44 +189,46 @@ static void wb_extra(report_extra_t *report) {
     if (report->report_id == REPORT_ID_CONSUMER) {
         pl[0] = (uint8_t)(report->usage & 0xFFu);
         pl[1] = (uint8_t)(report->usage >> 8);
-        wb_tx_hid(WB_CMD_HID_CONSUMER, pl, WB_REPORT_CONSUMER_LEN);
+        submit_report(WB_TYPE_HID, WB_CMD_HID_CONSUMER, pl, WB_REPORT_CONSUMER_LEN);
     } else if (report->report_id == REPORT_ID_SYSTEM) {
         pl[0] = (uint8_t)(report->usage & 0xFFu);
-        wb_tx_hid(WB_CMD_HID_SYSTEM, pl, WB_REPORT_SYSTEM_LEN);
+        submit_report(WB_TYPE_HID, WB_CMD_HID_SYSTEM, pl, WB_REPORT_SYSTEM_LEN);
     }
 }
 
 static void wb_mouse(report_mouse_t *report) {
+    /* 线上与两无线后端统一四字节，不支持水平滚轮h。 */
+    promote_fallback();
+    int32_t x = report->x, y = report->y, v = report->v;
+    if (s_count >= WB_HOST_FIFO_DEPTH || s_fallback_count ||
+        x < -127 || x > 127 || y < -127 || y > 127 || v < -127 || v > 127) {
+        s_mouse_buttons = report->buttons;
+        mouse_accumulate(&s_mouse_x, x);
+        mouse_accumulate(&s_mouse_y, y);
+        mouse_accumulate(&s_mouse_v, v);
+        fallback_mark(WB_CMD_HID_MOUSE);
+        return;
+    }
     uint8_t pl[WB_REPORT_MOUSE_LEN];
     pl[0] = report->buttons;
     pl[1] = (uint8_t)(report->x & 0xFFu);
     pl[2] = (uint8_t)(report->y & 0xFFu);
     pl[3] = (uint8_t)(report->v & 0xFFu);
-    wb_tx_hid(WB_CMD_HID_MOUSE, pl, WB_REPORT_MOUSE_LEN);
+    submit_report(WB_TYPE_HID, WB_CMD_HID_MOUSE, pl, WB_REPORT_MOUSE_LEN);
 }
 
 static uint8_t wb_leds(void) {
-    return s_led_cache;
+    return wb_led();
 }
 
 #ifdef RAW_ENABLE
 static void wb_raw(uint8_t *data, uint8_t len) {
-    /* Bridge tunnel for VIA / raw HID.  Cap to the tunnel max length. */
-    if (len > WB_TUNNEL_MAX_LEN) {
-        len = WB_TUNNEL_MAX_LEN;
+    /* 两无线链路均严格32字节且无前缀，拒绝的新RAW可由计数观察。 */
+    if (!data || len != 32u) {
+        ++wb_host_raw_rejected;
+        return;
     }
-    /* Route by the active wireless mode so the far end matches the host link:
-     *   2.4G / wired  -> WB_CMD_TUNNEL_USB, terminating at the Dongle's USB
-     *                    raw HID endpoint.
-     *   BLE (incl. the pairing window) -> WB_CMD_TUNNEL_BLE, which the module
-     *                    emits as its HOGP vendor report (RID 0 implicit, QMK Raw HID)
-     *                    so usevia.app sees the reply over WebHID. */
-    uint8_t mode = wb_mode();
-    if (mode == WB_MODE_BLE || mode == WB_MODE_BLE_PAIR) {
-        wb_tx_hid(WB_CMD_TUNNEL_BLE, data, len);
-    } else {
-        wb_tx_hid(WB_CMD_TUNNEL_USB, data, len);
-    }
+    submit_report(WB_TYPE_RAW, 0u, data, len);
 }
 #endif
 
@@ -98,22 +243,31 @@ static host_driver_t s_wb_driver = {
 #endif
 };
 
+#ifdef RAW_ENABLE
+void wb_host_raw_receive(uint8_t *data, uint8_t len) {
+    host_driver_t *driver = host_get_driver();
+    host_set_driver(&s_wb_driver);
+    raw_hid_receive(data, len);
+    host_set_driver(driver);
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 
 void wb_host_use_wireless(bool on) {
     if (s_wireless == on) {
         return;
     }
+    wb_host_clear_pending();
     if (on) {
-        /* Save the wired (USB) driver and NKRO flag, then install ours. */
+        /* 保存有线驱动及NKRO标志，安装无线驱动。 */
         s_saved_driver = host_get_driver();
         s_saved_nkro   = keymap_config.nkro;
-        keymap_config.nkro = false; /* bridge sends 6KRO over BLE path */
         s_wireless = true;
         host_set_driver(&s_wb_driver);
     } else {
         s_wireless = false;
-        /* Restore the original driver (and its NKRO preference). */
+        /* 恢复有线驱动及其NKRO偏好。 */
         host_set_driver(s_saved_driver);
         keymap_config.nkro = s_saved_nkro;
     }

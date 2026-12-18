@@ -1,7 +1,7 @@
 /* USART1 transport for the wireless bridge client (SK32 HAL port).
  *
  * Concrete implementation of wb_transport.h.  The pins (tx/rx), their PAL
- * alternate-function mode and the baud / inter-frame gap all come from the
+ * alternate-function mode and the baud all come from the
  * board-supplied wb_board_config, so the same wb_uart.c drives any SK32 board
  * without a keyboard-local bridge_pins.h.  Also provides the monotonic
  * millisecond source (wb_now_ms) and blocking delay (wb_delay_ms) that
@@ -25,12 +25,6 @@
 #define WB_BAUD 921600u
 #endif
 
-/* Gap between any two frames on the wire (matches bridge_config.h
- * BRIDGE_FRAME_MIN_GAP_MS).  At 921600 a max-size frame takes ~0.75 ms. */
-#ifndef WB_HID_GAP_MS
-#define WB_HID_GAP_MS 5u
-#endif
-
 static SerialConfig s_uart_cfg = {
     .speed = WB_BAUD,
     .cr1   = 0u,
@@ -41,6 +35,10 @@ static SerialConfig s_uart_cfg = {
 static uint32_t s_last_rx_ms = 0u;
 static uint32_t s_last_tx_ms = 0u;
 static bool     s_started   = false;
+static uint8_t s_tx_buf[WB_FRAME_MAX];
+static uint16_t s_tx_len, s_tx_offset;
+static uint32_t s_tx_cancel_ms;
+static bool s_tx_cancel_guard;
 
 /* Bench diagnostics: raw byte / frame counters, readable over SWD so the link
  * can be judged without a logic analyser (COM10 may be off the module). */
@@ -71,10 +69,6 @@ static uint32_t uart_baud(void) {
     return wb_board_config.baud ? wb_board_config.baud : WB_BAUD;
 }
 
-static uint32_t uart_hid_gap(void) {
-    return wb_board_config.hid_gap_ms ? wb_board_config.hid_gap_ms : WB_HID_GAP_MS;
-}
-
 static uint32_t uart_pal_mode(void) {
     return wb_board_config.uart_pal_mode ? wb_board_config.uart_pal_mode
                                          : (uint32_t)WB_UART_PAL_MODE;
@@ -94,6 +88,8 @@ void wb_uart_start(void) {
     /* bind the board-supplied baud before starting the driver */
     s_uart_cfg.speed = uart_baud();
     sdStart(&SD1, &s_uart_cfg);
+    s_tx_len = 0u;
+    s_tx_offset = 0u;
     wb_rx_reset();
     s_started = true;
 }
@@ -104,28 +100,49 @@ void wb_uart_restart(void) {
         s_started = false;
     }
     wb_uart_start();
+    s_tx_cancel_ms = wb_now_ms();
+    s_tx_cancel_guard = true; /* 恢复后让对端丢弃可能残留的半帧。 */
 }
 
-uint16_t wb_uart_send(uint8_t cmd, uint8_t seq, uint8_t flags,
+void wb_uart_cancel_pending(void) {
+    if (!s_tx_len) {
+        return;
+    }
+    s_tx_len = 0u;
+    s_tx_offset = 0u;
+    s_tx_cancel_ms = wb_now_ms();
+    s_tx_cancel_guard = true;
+}
+
+uint16_t wb_uart_send(uint8_t type, uint8_t seq,
                       const uint8_t payload[], uint8_t len) {
     uint32_t now = wb_now_ms();
-    if ((now - s_last_tx_ms) < uart_hid_gap()) {
-        return 0u; /* min inter-frame gap not met yet */
+    if (s_tx_cancel_guard) {
+        if ((uint32_t)(now - s_tx_cancel_ms) < 25u) {
+            return 0u; /* 留出对端20ms半帧超时窗口。 */
+        }
+        s_tx_cancel_guard = false;
     }
-    uint8_t  buf[WB_FRAME_MAX];
-    uint16_t n = wb_encode(buf, sizeof(buf), cmd, seq, flags, payload, len);
-    if (n == 0u) {
+    if (!s_tx_len) {
+        s_tx_len = wb_encode(s_tx_buf, sizeof(s_tx_buf), type, seq, payload, len);
+        s_tx_offset = 0u;
+    }
+    if (!s_tx_len) {
         return 0u;
     }
-    /* Serial write; the SK32 serial driver buffers out to a ring. */
-    msg_t res = chnWriteTimeout(&SD1, buf, n, TIME_MS2I(10u));
-    if (res < (msg_t)n) {
-        return 0u; /* ring full / timed out; caller retries next tick */
+    /* 部分写继续发送未接受的后缀，不重复发送已接受的字节。 */
+    size_t res = chnWriteTimeout(&SD1, &s_tx_buf[s_tx_offset],
+                                s_tx_len - s_tx_offset, TIME_MS2I(10u));
+    s_tx_offset += (uint16_t)res;
+    if (s_tx_offset < s_tx_len) {
+        return 0u;
     }
-    s_last_tx_ms = now;
-    wb_dbg_tx_cmd = cmd;
+    uint16_t n = s_tx_len;
+    s_tx_len = 0u;
+    s_last_tx_ms = wb_now_ms();
+    wb_dbg_tx_cmd = type;
     wb_dbg_tx_cnt++;
-    wb_dbg_tx_hist[wb_dbg_tx_hist_idx & 0x07u] = cmd;
+    wb_dbg_tx_hist[wb_dbg_tx_hist_idx & 0x07u] = type;
     wb_dbg_tx_hist_idx++;
     return n;
 }
