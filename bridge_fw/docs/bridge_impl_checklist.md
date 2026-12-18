@@ -1,5 +1,9 @@
 # CH582F 透传桥固件 —— 协议实现清单（v0.4）
 
+> **状态说明（更新）**：键盘侧模组目标与 UART 协议（`bridge_uart.c` / `bridge_proto.c`、
+> `AA 55` 帧、`CMD_*`/`EVT_*`、键盘侧 UART OTA）已整体移除；`bridge_fw` 现仅构建
+> 接收器（`make dongle`）。文中键盘侧条目仅作历史参考，接收器条目仍然有效。
+
 > 配套文档：[bridge_fw_spec.md](./bridge_fw_spec.md) · [pinmap_ch58x.md](./pinmap_ch58x.md)
 > 本文档回答三个问题：**命令表 → 函数签名 → 状态机落到哪个文件**。
 > 引脚与封装决策以 [pinmap_ch58x.md](./pinmap_ch58x.md) 第 0 章 D1~D15 为准（CH582F / QFN28）。

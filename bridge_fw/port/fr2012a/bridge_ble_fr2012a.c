@@ -35,9 +35,6 @@
 #define BRIDGE_MOD_BLE   "ble"
 #define FR_CONN_NONE     0xFFu
 
-/* 私有桥下行帧类型（接收器 → 模组） */
-#define FR_LINK_DOWN_LED        0x01u
-#define FR_LINK_DOWN_HOST_PWR   0x02u
 
 /* ---------------- 2.4G 低延迟链路参数 ----------------
  * 本芯片的厂商包**不含私有 2.4G 物理层**（闭源库只提供 BLE 与 DTM 测试函数），
@@ -70,6 +67,23 @@ static bool     s_started;
 #if BRIDGE_BOARD_IS_DONGLE
 static uint32_t s_last_scan_ms;
 static uint8_t  s_client_id;
+static uint16_t s_mtu = 23u;
+static uint16_t s_rx_handle;
+static uint16_t s_tx_handle;
+static bool s_subscribing;
+static bool s_subscribed;
+static uint8_t s_seq;
+static uint8_t s_write_frames[8][FR_FRAME_MAX];
+static uint8_t s_write_lengths[8];
+static uint8_t s_write_head;
+static uint8_t s_write_count;
+static bool s_write_busy;
+static bool s_write_discard;
+
+static bool fr_ready(void)
+{
+    return s_conidx != FR_CONN_NONE && s_subscribed && s_mtu >= 47u;
+}
 static const uint8_t s_bridge_svc_uuid[2] = {
     LO_UINT16(BRIDGE_GATT_SVC_UUID), HI_UINT16(BRIDGE_GATT_SVC_UUID)
 };
@@ -85,7 +99,11 @@ static uint8_t  s_adv_name[BRIDGE_NAME_MAX + 1u];
 
 bool bridge_fr_ble_is_connected(void)
 {
+#if BRIDGE_BOARD_IS_DONGLE
+    return fr_ready();
+#else
     return (s_conidx != FR_CONN_NONE);
+#endif
 }
 
 /* 连上后立即把链路参数压到键盘档：7.5ms 间隔、latency 0、2M PHY。
@@ -199,9 +217,12 @@ static bool fr_adv_is_bridge(const gap_evt_adv_report_t *rpt)
         if (len == 0u) {
             break;
         }
+        if ((uint16_t)(i + 1u + len) > rpt->length) {
+            return false;
+        }
         if ((rpt->data[i + 1u] == GAP_ADVTYPE_16BIT_COMPLETE) ||
             (rpt->data[i + 1u] == GAP_ADVTYPE_16BIT_MORE)) {
-            for (uint8_t k = (uint8_t)(i + 2u); (uint16_t)(k + 1u) < (uint16_t)(i + 1u + len); k = (uint8_t)(k + 2u)) {
+            for (uint16_t k = i + 2u; k + 1u < i + 1u + len; k += 2u) {
                 if ((rpt->data[k] == LO_UINT16(BRIDGE_GATT_SVC_UUID)) &&
                     (rpt->data[k + 1u] == HI_UINT16(BRIDGE_GATT_SVC_UUID))) {
                     return true;
@@ -215,46 +236,78 @@ static bool fr_adv_is_bridge(const gap_evt_adv_report_t *rpt)
 
 static int fr_link_write(const uint8_t *data, uint8_t len)
 {
-    gatt_client_write_t wr;
-
-    if ((s_conidx == FR_CONN_NONE) || data == NULL || len == 0u) {
+    uint8_t tail;
+    if (!fr_ready()) {
         return BRIDGE_ERR_STATE;
     }
-    wr.conidx    = s_conidx;
-    wr.client_id = s_client_id;
-    wr.att_idx   = 0u;              /* 0xFFF1（RX，写） */
-    wr.p_data    = (uint8_t *)data;
-    wr.data_len  = len;
-    gatt_client_write_cmd(wr);
+    if (data == NULL || len == 0u || len > FR_FRAME_MAX || len > s_mtu - 3u) {
+        return BRIDGE_ERR_PARAM;
+    }
+    if (s_write_count == 8u) {
+        return BRIDGE_ERR_BUSY;
+    }
+    tail = (s_write_head + s_write_count) % 8u;
+    memcpy(s_write_frames[tail], data, len);
+    s_write_lengths[tail] = len;
+    s_write_count++;
+    /* 软件队列已接受；void SDK 调用不作为无线成功证据。 */
     return BRIDGE_OK;
 }
 
 static uint16_t fr_central_gatt_msg(gatt_msg_t *msg)
 {
+    if (msg->conn_idx != s_conidx) {
+        return 0;
+    }
     switch (msg->msg_evt) {
     case GATTC_MSG_NTF_REQ:
-        bridge_fr2012a_hid_in(msg->param.msg.p_msg_data,
-                              (uint8_t)msg->param.msg.msg_len);
-        break;
-
-    case GATTC_MSG_CMP_EVT:
-        if (msg->param.op.operation == GATT_OP_PEER_SVC_REGISTERED) {
-            gatt_client_enable_ntf_t en;
-
-            en.conidx    = msg->conn_idx;
-            en.client_id = s_client_id;
-            en.att_idx   = 1u;      /* 0xFFF2（TX，通知） */
-            gatt_client_enable_ntf(en);
-            LOG_I(BRIDGE_MOD_BLE, "bridge svc discovered, ntf enabled");
+        if (fr_ready() && msg->handle == s_tx_handle &&
+            msg->param.msg.msg_len <= FR_FRAME_MAX) {
+            bridge_fr2012a_hid_in(msg->param.msg.p_msg_data,
+                                  (uint8_t)msg->param.msg.msg_len);
         }
         break;
-
+    case GATTC_MSG_CMP_EVT:
+        if (msg->param.op.operation == GATT_OP_PEER_SVC_REGISTERED &&
+            msg->param.op.status == 0u && msg->param.op.arg != NULL) {
+            uint16_t handles[2];
+            gatt_client_enable_ntf_t en;
+            memcpy(handles, msg->param.op.arg, sizeof(handles));
+            s_rx_handle = handles[0];
+            s_tx_handle = handles[1];
+            if (s_rx_handle == 0u || s_tx_handle == 0u) {
+                break;
+            }
+            memset(&en, 0, sizeof(en));
+            en.conidx = s_conidx;
+            en.client_id = s_client_id;
+            en.att_idx = 1u;
+            s_subscribing = true;
+            gatt_client_enable_ntf(en);
+            LOG_I(BRIDGE_MOD_BLE, "FFF1=%u FFF2=%u CCC pending", s_rx_handle, s_tx_handle);
+        } else if (msg->param.op.operation == GATT_OP_WRITE_REQ && s_subscribing) {
+            s_subscribing = false;
+            s_subscribed = msg->param.op.status == 0u;
+            LOG_I(BRIDGE_MOD_BLE, "CCC result=%u", msg->param.op.status);
+        } else if (msg->param.op.operation == GATT_OP_WRITE_REQ && s_write_busy) {
+            if (msg->param.op.status == 0u || s_write_discard) {
+                s_write_discard = false;
+                s_write_head = (s_write_head + 1u) % 8u;
+                s_write_count--;
+            } else {
+                LOG_W(BRIDGE_MOD_BLE, "write completion error=%u", msg->param.op.status);
+            }
+            s_write_busy = false;
+        }
+        break;
     case GATTC_MSG_LINK_LOST:
+        s_subscribed = false;
+        s_subscribing = false;
+        s_write_busy = false;
+        s_write_count = 0u;
         bridge_gatt_set_link(msg->conn_idx, false);
         break;
-
-    default:
-        break;
+    default: break;
     }
     return 0;
 }
@@ -298,8 +351,14 @@ static void fr_gap_evt_cb(gap_event_t *evt)
     case GAP_EVT_MASTER_CONNECT:
         s_conidx = evt->param.master_connect.conidx;
         bridge_gatt_set_link(s_conidx, true);
-        bridge_fr2012a_set_connected(true);
-        bridge_fr2012a_radio_evt(BRIDGE_RADIO_EVT_CONNECTED);
+        s_mtu = 23u;
+        s_rx_handle = 0u;
+        s_tx_handle = 0u;
+        s_subscribing = false;
+        s_subscribed = false;
+        s_write_count = 0u;
+        s_write_busy = false;
+        s_write_discard = false;
         fr_link_tune(s_conidx);
         gatt_mtu_exchange_req(s_conidx);
         gatt_discovery_peer_svc(s_client_id, s_conidx, 2u,
@@ -311,6 +370,14 @@ static void fr_gap_evt_cb(gap_event_t *evt)
     case GAP_EVT_DISCONNECT:
         if (evt->param.disconnect.conidx == s_conidx) {
             s_conidx = FR_CONN_NONE;
+#if BRIDGE_BOARD_IS_DONGLE
+            s_write_count = 0u;
+            s_write_head = 0u;
+            s_write_busy = false;
+            s_subscribed = false;
+            s_subscribing = false;
+            memset(s_write_frames, 0, sizeof(s_write_frames));
+#endif
             bridge_gatt_set_link(evt->param.disconnect.conidx, false);
             bridge_fr2012a_set_connected(false);
             bridge_fr2012a_radio_evt(BRIDGE_RADIO_EVT_DISCONNECTED);
@@ -330,6 +397,9 @@ static void fr_gap_evt_cb(gap_event_t *evt)
         break;
 
     case GAP_EVT_MTU:
+#if BRIDGE_BOARD_IS_DONGLE
+        s_mtu = evt->param.mtu.value;
+#endif
         LOG_I(BRIDGE_MOD_BLE, "mtu=%u", (unsigned)evt->param.mtu.value);
         break;
 
@@ -382,6 +452,9 @@ int bridge_fr_ble_start(uint8_t radio)
         return BRIDGE_ERR_PARAM;
     }
 
+#if BRIDGE_BOARD_IS_DONGLE
+    radio = BRIDGE_RADIO_2G4;
+#endif
     s_radio   = radio;
     s_started = true;
 
@@ -392,6 +465,20 @@ int bridge_fr_ble_start(uint8_t radio)
     fr_adv_start();
 #endif
     return BRIDGE_OK;
+}
+
+void bridge_fr_ble_flush_tx(void)
+{
+#if BRIDGE_BOARD_IS_DONGLE
+    if (s_write_busy && s_write_count != 0u) {
+        /* 保留SDK仍引用的在途缓冲，后续完成仅释放它；丢弃所有未提交事务。 */
+        s_write_count = 1u;
+        s_write_discard = true;
+    } else {
+        s_write_count = 0u;
+        s_write_discard = false;
+    }
+#endif
 }
 
 void bridge_fr_ble_stop(void)
@@ -424,7 +511,8 @@ int bridge_fr_ble_send(const uint8_t *payload, uint8_t len)
     }
 
 #if BRIDGE_BOARD_IS_DONGLE
-    return fr_link_write(payload, len);
+    /* 新链路只允许经类型明确的编码入口提交，拒绝旧裸 HID。 */
+    return BRIDGE_ERR_UNSUPPORTED;
 #else
     /* 私有桥链路（接收器）与 HOGP 直连主机的报表分派 */
     if (s_radio == BRIDGE_RADIO_2G4) {
@@ -450,22 +538,56 @@ int bridge_fr_ble_send(const uint8_t *payload, uint8_t len)
 #endif
 }
 
+static int fr_send_frame(uint8_t type, const uint8_t *payload, uint8_t len)
+{
+#if BRIDGE_BOARD_IS_DONGLE
+    uint8_t frame[FR_FRAME_MAX];
+    uint32_t crc;
+    int result;
+    if (payload == NULL || len > FR_FRAME_MAX - 10u) {
+        return BRIDGE_ERR_PARAM;
+    }
+    frame[0] = 0xD3u;
+    frame[1] = 0x91u;
+    frame[2] = 3u;
+    frame[3] = type;
+    frame[4] = s_seq;
+    frame[5] = len;
+    memcpy(frame + 6, payload, len);
+    crc = bridge_fr_frame_crc(frame + 2, len + 4u);
+    for (uint8_t i = 0; i < 4u; i++) {
+        frame[6u + len + i] = (uint8_t)(crc >> (8u * i));
+    }
+    result = fr_link_write(frame, len + 10u);
+    if (result == BRIDGE_OK) {
+        s_seq++;
+    }
+    return result;
+#else
+    (void)type;
+    (void)payload;
+    (void)len;
+    return BRIDGE_ERR_UNSUPPORTED;
+#endif
+}
+
 int bridge_fr_ble_send_led(uint8_t leds)
 {
-    uint8_t frame[2];
+    return fr_send_frame(FR_FRAME_LED, &leds, 1u);
+}
 
-    frame[0] = FR_LINK_DOWN_LED;
-    frame[1] = leds;
-    return bridge_fr_ble_send(frame, sizeof(frame));
+int bridge_fr_ble_send_raw(const uint8_t *payload, uint8_t len)
+{
+    if (len != 32u) {
+        return BRIDGE_ERR_PARAM;
+    }
+    return fr_send_frame(FR_FRAME_RAW, payload, len);
 }
 
 int bridge_fr_ble_send_host_power(uint8_t state)
 {
-    uint8_t frame[2];
-
-    frame[0] = FR_LINK_DOWN_HOST_PWR;
-    frame[1] = state;
-    return bridge_fr_ble_send(frame, sizeof(frame));
+    (void)state;
+    return BRIDGE_ERR_UNSUPPORTED;
 }
 
 /* 把上报周期（ms）换算成 BLE 连接间隔；仅在链路已建立时下发参数更新 */
@@ -532,6 +654,22 @@ void bridge_fr_ble_set_name(const uint8_t *name, uint8_t len)
 void bridge_fr_ble_poll(void)
 {
 #if BRIDGE_BOARD_IS_DONGLE
+    if (fr_ready() && !bridge_fr2012a_connected()) {
+        bridge_fr2012a_set_connected(true);
+        bridge_fr2012a_radio_evt(BRIDGE_RADIO_EVT_CONNECTED);
+    }
+    if (fr_ready() && s_write_count != 0u && !s_write_busy) {
+        gatt_client_write_t wr;
+        memset(&wr, 0, sizeof(wr));
+        wr.conidx = s_conidx;
+        wr.client_id = s_client_id;
+        wr.att_idx = 0u;
+        wr.p_data = s_write_frames[s_write_head];
+        wr.data_len = s_write_lengths[s_write_head];
+        s_write_busy = true;
+        /* SDK明确提供有响应写请求，等待WRITE_REQ完成，不用计时器伪完成。 */
+        gatt_client_write_req(wr);
+    }
     if (s_started && (s_conidx == FR_CONN_NONE) &&
         ((port_millis() - s_last_scan_ms) >= 1000u)) {
         fr_scan_start();

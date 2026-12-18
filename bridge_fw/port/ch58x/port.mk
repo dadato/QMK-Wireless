@@ -10,9 +10,9 @@
 #   port/ch58x/sdk/ch583 @ bd508ad7ceed48377619837051412a651952857f
 # 换 SDK 版本只需覆盖仓库根，其余路径自动推导：
 #
-#   make keyboard SDK_ROOT=/d/wch/ch583
-#   make keyboard RF24_DIR=/d/wch/ch583/EVT/EXAM/BLE/RF_PHY   # 并入厂商 2.4G 用例（D11）
-#   make keyboard LIB_FLASH_BASE_ADDRESSS=0x00010000          # 与所选 SDK 版本一致（清单 11.2）
+#   make dongle SDK_ROOT=/d/wch/ch583
+#   make dongle RF24_DIR=/d/wch/ch583/EVT/EXAM/BLE/RF_PHY   # 并入厂商 2.4G 用例（D11）
+#   make dongle LIB_FLASH_BASE_ADDRESSS=0x00010000          # 与所选 SDK 版本一致（清单 11.2）
 #
 # 目录布局（openwch/ch583 是「共享目录 + 例程目录」，非每例程自包含）：
 #   EVT/EXAM/SRC                 共享：StdPeriphDriver/ RVMSIS/ Ld/Link.ld Startup/
@@ -84,22 +84,11 @@ endif
 
 # --------------------------- 常驻 BOOT 镜像源 -------------------------------
 # 「一个常驻 BOOT」结构（见 port/ch58x/bridge_ota_layout.h）：
-#   模组 BOOT   → 0x00000000（8K，查标志搬运 Stage→APP_A；模组 UART OTA 收包）
 #   接收器 BOOT → 0x00000000（8K，自带 USB HID 收包 + 搬运）
-# 模组 BOOT（搬运 + App 无效时 UART 收包）与接收器 USB BOOT（收包+搬运）共享
-# iap_common.c 原语。模组 BOOT 额外链 CH58x_uart1.c（UART1 轮询收发，无 ISR）与
-# CH58x_gpio.c（PA8/PA9 引脚配置），二者均纯 StdPeriphDriver、无 BLE/TMOS 依赖。
+# 键盘侧模组（UART OTA BOOT）已随键盘目标一并移除。
 CHIP_BOOT_LD  := $(ROOT)/boot/ch58x/Link_Boot8K.ld
 CHIP_BOOT_ASM := $(SDK_BLE)/BackupUpgrade_IAP/Startup/startup_CH583.S
 CHIP_BOOT_LIB := $(SDK_SHARED)/StdPeriphDriver/libISP583.a
-
-CHIP_BOOT_KBD_SRC := $(ROOT)/boot/ch58x/iap_main.c \
-                     $(ROOT)/boot/ch58x/iap_common.c \
-                     $(SDK_SHARED)/StdPeriphDriver/CH58x_flash.c \
-                     $(SDK_SHARED)/StdPeriphDriver/CH58x_clk.c \
-                     $(SDK_SHARED)/StdPeriphDriver/CH58x_sys.c \
-                     $(SDK_SHARED)/StdPeriphDriver/CH58x_uart1.c \
-                     $(SDK_SHARED)/StdPeriphDriver/CH58x_gpio.c
 
 # 接收器 USB BOOT：自带轮询式 USB HID 设备栈（原生 .highcode 的 USB_DevTransProcess），
 # 故**不**链接 CH58x_usbdev.c（否则端点缓冲/处理函数重复定义）。

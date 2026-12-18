@@ -1,20 +1,18 @@
-# 主机端功能验证（PC 上真编译真运行）
+# 主机端功能验证（PC 上真编译真运行）—— 仅接收器（Dongle）角色
 #
 #   make -C wireless/bridge_fw/test_host test        # core + port 两套用例
 #   make -C wireless/bridge_fw/test_host test-core   # 只跑 core/（port_host.c 顶替 port 层）
 #   make -C wireless/bridge_fw/test_host test-port   # 只跑 port/ch58x（sdk_stub.c 顶替 SDK）
 #
-# 角色切换：make DONGLE=1 test      （以 Dongle 角色编译；默认 keyboard）
-#
-# 分工（两层互补，缺一层就测不到对应的缺陷类别）：
-#   test-core：port_host.c 顶替**整个** port 层 → 验证 core/（协议/状态机/D14 时序）
-#   test-port：sdk_stub.c 顶替 WCH SDK → 验证 port/ch58x/（FIFO 背压、NV 读-改-写、
-#              ADC 分压、GPIO 模式与极性、射频参数翻译、厂商回调翻译、休眠判定）
+# 键盘目标与 UART 数据面（AA55/CRC16）已整体移除，本目录只验证接收器逻辑：
+#   test-core：port_host.c 顶替**整个** port 层 → 验证 core/（模式状态机 / HID 转发 /
+#              配对窗口 / 持久化）
+#   test-port：sdk_stub.c 顶替 WCH SDK → 验证 port/ch58x/（NV 读-改-写、GPIO 模式与极性、
+#              射频参数翻译、厂商回调翻译、休眠判定）
 #              必须排除 port/ch58x/bridge_ch58x_sdk.c（全工程唯一 #include SDK 头的文件）
 #              且不得链接 port_host.c（与 bridge_port.h 符号冲突）
 
 CC      ?= gcc
-DONGLE  ?= 0
 
 ROOT    := ..
 CORE    := $(ROOT)/core
@@ -22,18 +20,10 @@ HAL     := $(ROOT)/hal
 PORT    := $(ROOT)/port/ch58x
 
 INC     := -I$(ROOT)/test_host/board -I$(CORE) -I$(HAL) -I$(ROOT)/test_host -I$(PORT)
-CFLAGS  := -std=c99 -Wall -Wextra -Wno-unused-parameter -g -O1 $(INC)
+CFLAGS  := -std=c99 -Wall -Wextra -Wno-unused-parameter -g -O1 $(INC) -DBRIDGE_TEST_AS_DONGLE=1
 LDFLAGS :=
 
-ifeq ($(DONGLE),1)
-CFLAGS  += -DBRIDGE_TEST_AS_DONGLE=1
-SUFFIX  := dongle
-else
-SUFFIX  := keyboard
-endif
-
-# 目标文件按角色分目录：切换 DONGLE 不会误用另一角色编译出的 .o
-BUILD   := build/$(SUFFIX)
+BUILD   := build
 
 # 必须排除 port/ch58x 下所有 #include WCH SDK 头的边界文件：
 #   bridge_ch58x_sdk.c（SDK 原语）、bridge_rf24_ch58x.c（2.4G 射频接入）、
@@ -54,8 +44,8 @@ SRCS_PORT := $(wildcard $(CORE)/*.c) \
 OBJS_CORE := $(addprefix $(BUILD)/,$(addsuffix .o,$(notdir $(basename $(SRCS_CORE)))))
 OBJS_PORT := $(addprefix $(BUILD)/,$(addsuffix .o,$(notdir $(basename $(SRCS_PORT)))))
 
-BIN_CORE := $(BUILD)/bridge_test_$(SUFFIX)
-BIN_PORT := $(BUILD)/bridge_port_test_$(SUFFIX)
+BIN_CORE := $(BUILD)/bridge_test
+BIN_PORT := $(BUILD)/bridge_port_test
 
 VPATH := $(CORE) $(PORT)
 

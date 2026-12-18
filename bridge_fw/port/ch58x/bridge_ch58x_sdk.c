@@ -1184,7 +1184,7 @@ int sdk_ble_test_mode(uint8_t mode, uint8_t channel, uint8_t power)
 
 uint8_t sdk_ble_protocol_ver(void)
 {
-    /* 报文协议版本：0.1.0 → 见 bridge_proto.h；此处返回 minor 供 port 层使用 */
+    /* 报文协议版本：此处返回 minor 供 port 层使用 */
     return 0x01u;
 }
 
@@ -1407,25 +1407,12 @@ void sdk_ble_on_disconnect(uint16_t conn_handle)
 
 /* ============================ 中断向量 ============================ */
 
-/* UART1（桥数据面）：只做「读空 FIFO → 喂 core 环形缓冲」，不做任何业务判断。
- * 必须带 __INTERRUPT（= interrupt("WCH-Interrupt-fast")，见 CH58x_common.h）：
- * 启动文件 startup_CH583.S 把 mtvec 配成向量模式（_vector_base | 3），硬件直接
- * 跳进 ISR，需按 WCH 中断 ABI 保存现场并用 mret 返回，普通函数会用 ra 返回而跑飞。
- * 还必须带 __HIGH_CODE 常驻 RAM：睡眠唤醒后 FlashROM 电源尚未恢复
- * （CH58X_LowPower → LowPower_Sleep 未保留 RB_PWR_XROM），此时执行 flash 内代码
- * 不可行（见 CH58x_pwr.c LowPower_Sleep 注释）；ISR 驻留 RAM 才能在唤醒瞬间执行。 */
-__INTERRUPT
-__HIGH_CODE
-void UART1_IRQHandler(void)
-{
-    bridge_ch58x_uart_isr();
-}
+/* 说明：键盘侧 UART1 数据面（AA55 协议）已随键盘目标移除，UART1_IRQHandler
+ * 随之删除；接收器与主机走 USB（bridge_usb_ch58x.c）。 */
 
-/* GPIOA：仅 PA8(RXD1) 用作 Sleep 唤醒源（下降沿 = 起始位）。
- * 唤醒后字节由 UART1 中断/FIFO 处理，这里除清标志外只置「唤醒过」痕迹，
- * 供 port 层续期「接收活动保持清醒」窗口（避免睡眠期内帧首字节被吞）。
- * __HIGH_CODE 理由同上（与 SDK 官方 PM 例程 GPIOA_IRQHandler 一致，
- * 也与本工程 bridge_usb_ch58x.c 的 USB_IRQHandler 写法一致）。 */
+/* GPIOA：仅 PA8(RXD1) 曾用作 Sleep 唤醒源。键盘侧移除后保留空实现以清标志，
+ * 避免 PA8 残留中断标志造成反复进入（接收器未使能该中断）。
+ * __HIGH_CODE 理由同 SDK 官方 PM 例程：唤醒瞬间 FlashROM 电源未恢复。 */
 __INTERRUPT
 __HIGH_CODE
 void GPIOA_IRQHandler(void)

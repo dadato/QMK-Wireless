@@ -6,17 +6,15 @@
 #   hal/           芯片无关硬件抽象接口（bridge_port.h）
 #   core/          芯片无关业务核心（协议/会话/HID/OTA/配置/电源/模式）
 #   port/<chip>/   芯片适配层（bridge_port.h 实现 + bridge_chip.h 入口 + port.mk）
-#   app/           角色应用层（模组 keyboard / 接收器 dongle 各自的板级头 + 链接脚本）
+#   app/           角色应用层（接收器 dongle 的板级头 + 链接脚本）
 #   boot/<chip>/   常驻 BOOT 镜像（OTA 搬运 / 收包恢复）
 #   web/           通用型 Web（测试 debug_web / 升级 ota_web，不区分芯片）
 #
-# 用法（模组 / 接收器两个目标，同一份源码）：
+# 用法（仅接收器 Dongle：键盘侧无线模组已改用 FR800x 方案，本工程不再提供模组固件）：
 #
-#   make keyboard            # 模组（键盘侧无线模组；debug：日志开）
 #   make dongle              # 接收器（USB Dongle；debug：日志开）
-#   make both                # 两个目标都构建
-#   make keyboard LOG=0      # release（日志代码整体移除，量产出货）
-#   make keyboard CHIP=ch58x # 选择芯片适配层（默认 ch58x）
+#   make dongle LOG=0        # release（日志代码整体移除，量产出货）
+#   make dongle CHIP=ch58x   # 选择芯片适配层（默认 ch58x）
 #   make images              # BOOT + APP 合并整机 hex（工厂只烧一条）
 #   make clean
 #
@@ -24,8 +22,7 @@
 # 本文件只保留与芯片无关的规则；换芯片时新增 port/<newchip>/ 即可。
 #
 # MounRiver Studio：File → Import → C/C++ → Existing Code as Makefile Project，
-# 选本目录，工具链选 RISC-V，两个 Build Configuration 分别填目标名
-# keyboard / dongle（见 .cproject）。
+# 选本目录，工具链选 RISC-V，Build Configuration 填 dongle（见 .cproject）。
 #
 # 设计依据：wireless/bridge_fw/docs/bridge_impl_checklist.md §1/§2/§9/§11
 # ===========================================================================
@@ -33,7 +30,7 @@
 # 注意：GNU make 会保留赋值语句中 `#` 之前的所有空白，故本文件一律把注释
 # 放在独立行，不写在赋值行尾（否则 TARGET/OUT/BIN 会带上尾随空格，
 # 导致规则目标被拆成两个词）。
-TARGET  ?= keyboard
+TARGET  ?= dongle
 CHIP    ?= ch58x
 LOG     ?= 1
 # 低功耗开关：1 = 量产默认（HAL_SLEEP=TRUE，空闲进浅睡、MODE_SLEEP 进深睡）；
@@ -64,8 +61,10 @@ OBJCOPY   := $(CROSS)objcopy
 SIZE      := $(CROSS)size
 
 # --------------------------- 目标合法性 -------------------------------------
-ifeq ($(filter $(TARGET),keyboard dongle),)
-$(error TARGET 必须是 keyboard（模组）或 dongle（接收器），当前为 '$(TARGET)')
+# 仅保留接收器（Dongle）：键盘侧模组（CH582F/FR2012A + UART 协议）已停用并移除，
+# 键盘侧改用 FR800x 模组（QMK 客户端 bridge_fw_client 侧）。
+ifeq ($(filter $(TARGET),dongle),)
+$(error 仅支持 TARGET=dongle（接收器）；键盘模组目标已移除，当前为 '$(TARGET)')
 endif
 
 # --------------------------- 源文件 -----------------------------------------
@@ -82,7 +81,7 @@ ALL_ASM := $(CHIP_SDK_ASM)
 
 # 链接脚本：默认走「常驻 BOOT」OTA 分区（App=APP_A @0x2000, 216K），
 # 布局与升级流程见 port/ch58x/bridge_ota_layout.h；芯片可在 port.mk 覆盖。
-LDSCRIPT ?= $(ROOT)/app/$(TARGET)/Link_App216K.ld
+LDSCRIPT ?= $(ROOT)/app/dongle/Link_App216K.ld
 
 # --------------------------- 编译/链接参数 ----------------------------------
 ARCH    ?= -march=rv32imac -mabi=ilp32 -msmall-data-limit=8 -mno-save-restore
@@ -137,20 +136,12 @@ OBJS := $(foreach s,$(ALL_SRC) $(ALL_ASM),$(call obj_of,$(s)))
 # ===========================================================================
 # 目标
 # ===========================================================================
-.PHONY: all keyboard dongle both clean help __build
+.PHONY: all dongle clean help __build
 
-all: keyboard
+all: dongle
 
-## 模组 / 接收器：递归 make 以便按 TARGET 重新求值路径与输出目录
-keyboard dongle:
-	@$(MAKE) --no-print-directory __build TARGET=$@ CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
-	        SDK_ROOT=$(SDK_ROOT) SDK_DIR=$(SDK_DIR) RF24_DIR=$(RF24_DIR) \
-	        LIB_FLASH_BASE_ADDRESSS=$(LIB_FLASH_BASE_ADDRESSS)
-
-both:
-	@$(MAKE) --no-print-directory __build TARGET=keyboard CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
-	        SDK_ROOT=$(SDK_ROOT) SDK_DIR=$(SDK_DIR) RF24_DIR=$(RF24_DIR) \
-	        LIB_FLASH_BASE_ADDRESSS=$(LIB_FLASH_BASE_ADDRESSS)
+## 接收器：递归 make 以便按 TARGET 重新求值路径与输出目录
+dongle:
 	@$(MAKE) --no-print-directory __build TARGET=dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
 	        SDK_ROOT=$(SDK_ROOT) SDK_DIR=$(SDK_DIR) RF24_DIR=$(RF24_DIR) \
 	        LIB_FLASH_BASE_ADDRESSS=$(LIB_FLASH_BASE_ADDRESSS)
@@ -188,20 +179,16 @@ $(foreach s,$(ALL_ASM),$(eval $(call ASSEMBLE_RULE,$(s))))
 
 # ===========================================================================
 # OTA 辅助镜像：「一个常驻 BOOT」结构（见 port/ch58x/bridge_ota_layout.h）
-#   boot_keyboard → 0x00000000（8K，查标志搬运 Stage→APP_A；模组 UART OTA）
 #   boot_dongle   → 0x00000000（8K，自带 USB HID 收包 + 搬运；接收器 OTA）
 # 工厂只需烧一条合并 hex（BOOT + APP_A）：
-#   build/boot/bridge_keyboard_full.hex   （模组整机）
 #   build/boot/bridge_dongle_full.hex     （接收器整机）
 # 用法：make images      （产出 BOOT bin/hex + APP + 合并 hex，可直接 WCHISPStudio 烧录）
 # BOOT 源文件/链接脚本/启动文件由 port/<chip>/port.mk 提供（CHIP_BOOT_*）。
 # ===========================================================================
 BOOT_DIR  := $(ROOT)/build/boot
-BOOT_ELF_KBD := $(BOOT_DIR)/bridge_boot_keyboard.elf
 BOOT_ELF_DGL := $(BOOT_DIR)/bridge_boot_dongle.elf
-# 接收器 BOOT 用自身板级头（去掉模组的 -Iapp/keyboard，改 -Iapp/dongle）：
-# 与 App 构建保持同一板级语义（VID/PID 等取自 app/dongle/bridge_board.h）。
-BOOT_DGL_CFLAGS := $(filter-out -I$(ROOT)/app/keyboard,$(CFLAGS)) $(CHIP_BOOT_DGL_INC)
+# BOOT 与 App 使用同一板级头（VID/PID 等取自 app/dongle/bridge_board.h）。
+BOOT_DGL_CFLAGS := $(CFLAGS) $(CHIP_BOOT_DGL_INC)
 
 # App 输出目录后缀（与上方 OUT 规则一致），用于定位 App hex 以合并
 ifeq ($(SLEEP),0)
@@ -211,36 +198,27 @@ APP_SFX := -release
 else
 APP_SFX :=
 endif
-KEYBOARD_APP_HEX := $(ROOT)/build/keyboard$(APP_SFX)/bridge_keyboard.hex
 DONGLE_APP_HEX   := $(ROOT)/build/dongle$(APP_SFX)/bridge_dongle.hex
-
 .PHONY: images
 ifeq ($(strip $(CHIP_BOOT_LD)),)
 # 该芯片无常驻 BOOT（如 fr2012a v1）：只构建 App，不合并整机 hex
 images:
 	@echo ""
 	@echo "  chip=$(CHIP) 无常驻 BOOT 镜像：仅构建 App（不做 BOOT+APP 合并）"
-	@$(MAKE) --no-print-directory both CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
+	@$(MAKE) --no-print-directory dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
 	        SDK_ROOT=$(SDK_ROOT) SDK_DIR=$(SDK_DIR) RF24_DIR=$(RF24_DIR) \
 	        LIB_FLASH_BASE_ADDRESSS=$(LIB_FLASH_BASE_ADDRESSS)
 	@echo ""
 else
-images: $(BOOT_ELF_KBD) $(BOOT_ELF_DGL)
+images: $(BOOT_ELF_DGL)
 	@echo ""
-	@$(MAKE) --no-print-directory both CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
+	@$(MAKE) --no-print-directory dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
 	        SDK_ROOT=$(SDK_ROOT) SDK_DIR=$(SDK_DIR) RF24_DIR=$(RF24_DIR) \
 	        LIB_FLASH_BASE_ADDRESSS=$(LIB_FLASH_BASE_ADDRESSS)
 	# 合并整机 hex：BOOT 先用 0xFF 补齐到 0x2000 再拼 APP，使 0x0..APP_end 成为
 	# **单一连续段**。否则两段不连续（0x0..~0xE00 与 0x2000+）会被 WCH OpenOCD 的
 	# program/flash write_image 拒绝（"Flash write discontinued ... next section at"），
 	# 单条 program 中途失败曾把接收器写成半砖。补齐后工厂/OpenOCD 均可一条烧完。
-	@dd if=/dev/zero bs=8192 count=1 2>/dev/null | tr '\000' '\377' > $(BOOT_DIR)/_pad_kbd.bin
-	@dd if=$(BOOT_DIR)/bridge_boot_keyboard.bin of=$(BOOT_DIR)/_pad_kbd.bin conv=notrunc 2>/dev/null
-	@$(OBJCOPY) -I binary -O ihex $(BOOT_DIR)/_pad_kbd.bin $(BOOT_DIR)/_pad_kbd.hex
-	@grep -v ':00000001FF' $(BOOT_DIR)/_pad_kbd.hex > $(BOOT_DIR)/bridge_keyboard_full.hex
-	@grep -v ':00000001FF' $(KEYBOARD_APP_HEX) >> $(BOOT_DIR)/bridge_keyboard_full.hex
-	@echo ':00000001FF' >> $(BOOT_DIR)/bridge_keyboard_full.hex
-	@rm -f $(BOOT_DIR)/_pad_kbd.bin $(BOOT_DIR)/_pad_kbd.hex
 	@dd if=/dev/zero bs=8192 count=1 2>/dev/null | tr '\000' '\377' > $(BOOT_DIR)/_pad_dgl.bin
 	@dd if=$(BOOT_DIR)/bridge_boot_dongle.bin of=$(BOOT_DIR)/_pad_dgl.bin conv=notrunc 2>/dev/null
 	@$(OBJCOPY) -I binary -O ihex $(BOOT_DIR)/_pad_dgl.bin $(BOOT_DIR)/_pad_dgl.hex
@@ -250,22 +228,12 @@ images: $(BOOT_ELF_KBD) $(BOOT_ELF_DGL)
 	@rm -f $(BOOT_DIR)/_pad_dgl.bin $(BOOT_DIR)/_pad_dgl.hex
 	@echo ""
 	@echo "  OTA images (常驻 BOOT @0x0 + APP_A @0x2000):"
-	@echo "    boot_kbd : $(BOOT_DIR)/bridge_boot_keyboard.bin → 0x00000000"
-	@echo "    boot_dgl : $(BOOT_DIR)/bridge_boot_dongle.bin   → 0x00000000"
-	@echo "    app_kbd  : $(KEYBOARD_APP_HEX)  → 0x00002000（自带地址）"
+	@echo "    boot_dgl : $(BOOT_DIR)/bridge_boot_dongle.bin → 0x00000000"
 	@echo "    app_dgl  : $(DONGLE_APP_HEX)    → 0x00002000（自带地址）"
 	@echo "    工厂整机烧录（推荐，一条 hex）："
-	@echo "      模组  : $(BOOT_DIR)/bridge_keyboard_full.hex"
 	@echo "      接收器: $(BOOT_DIR)/bridge_dongle_full.hex"
 	@echo ""
 endif
-
-$(BOOT_ELF_KBD): $(CHIP_BOOT_KBD_SRC) $(CHIP_BOOT_ASM) $(CHIP_BOOT_LD) | $(BOOT_DIR)
-	$(CC) $(CFLAGS) -T$(CHIP_BOOT_LD) -nostartfiles -Wl,--gc-sections \
-	      $(SYS_LIBS) -o $@ $(CHIP_BOOT_KBD_SRC) $(CHIP_BOOT_ASM) \
-	      $(CHIP_BOOT_LIB)
-	$(OBJCOPY) -O binary $@ $(BOOT_DIR)/bridge_boot_keyboard.bin
-	$(OBJCOPY) -O ihex   $@ $(BOOT_DIR)/bridge_boot_keyboard.hex
 
 $(BOOT_ELF_DGL): $(CHIP_BOOT_DGL_SRC) $(CHIP_BOOT_ASM) $(CHIP_BOOT_LD) | $(BOOT_DIR)
 	$(CC) $(BOOT_DGL_CFLAGS) -T$(CHIP_BOOT_LD) -nostartfiles -Wl,--gc-sections \
@@ -281,5 +249,5 @@ clean:
 	rm -rf $(ROOT)/build
 
 help:
-	@echo "make keyboard|dongle|both [CHIP=ch58x|fr2012a] [LOG=0|1] [SDK_ROOT=<openwch/ch583 仓库根>] [SDK_DIR=<例程目录>] [RF24_DIR=...] [LIB_FLASH_BASE_ADDRESSS=...]"
-	@echo "make images        # BOOT@0x0(模组/接收器) + APP_A@0x2000 + 合并整机 hex（工厂只烧一条）"
+	@echo "make dongle [CHIP=ch58x|fr2012a] [LOG=0|1] [SDK_ROOT=<openwch/ch583 仓库根>] [SDK_DIR=<例程目录>] [RF24_DIR=...] [LIB_FLASH_BASE_ADDRESSS=...]"
+	@echo "make images        # BOOT@0x0(接收器) + APP_A@0x2000 + 合并整机 hex（工厂只烧一条）"

@@ -1,11 +1,12 @@
 # CH582F OTA 升级 Web 应用
 
-纯静态网页，浏览器内完成两条 OTA 升级通路（协议与流程见 [SPEC.md](SPEC.md)）：
+纯静态网页。**当前固件只保留接收器**，因此只有通路 A 仍然有效；通路 B（键盘侧 UART）
+随键盘目标与 `AA 55` 协议一并停用（协议与流程见 [SPEC.md](SPEC.md)）。
 
 | 通路 | 目标 | 通道 | 协议 |
 | --- | --- | --- | --- |
 | A | 接收器 Dongle | WebHID（EP3，32B，usagePage `0xFF60`） | `"OTA"` + SUB 子命令 |
-| B | 键盘侧 CH582 模组 | WebSerial（USB-TTL 直连模组 UART1，921600 8N1） | `AA 55` 桥帧 `ENTER_BOOT` → 常驻 BOOT 收 `FW_BEGIN/DATA/END` |
+| B（已停用） | 键盘侧 CH582 模组 | WebSerial（USB-TTL 直连模组 UART1，921600 8N1） | `AA 55` 桥帧 `ENTER_BOOT` → 常驻 BOOT 收 `FW_BEGIN/DATA/END` |
 
 ## 运行
 

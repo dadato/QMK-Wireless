@@ -1,11 +1,4 @@
-/* FR2012A 接收器 USB HID 适配层实现
- *
- * 报表映射（厂商描述符，见 usb/usb_hid_user.h）：
- *   8B 键盘(6KRO) → RID 8，展开成 15B NKRO 位图（EP2）
- *   2B 多媒体     → RID 2 + 2B（EP2）
- *   1B 系统控制   → RID 1 + 1B（EP2）
- *   4B 鼠标       → 未实现（BLE 侧无鼠标通路，与 CH58x 一致）
- */
+/* FR2012A 接收器 USB HID 适配层：EP1 Boot、EP2 RID2..5、EP3 Raw32。 */
 #include <string.h>
 
 #include "plf.h"
@@ -27,9 +20,6 @@
 #include "bridge_fr2012a_sdk.h"
 
 #define BRIDGE_MOD_USB "usb"
-
-/* 厂商 usb_hid_user.c 里的定长发送接口（其头文件未声明） */
-void usb_hid_send_keyboard_report1(uint8_t *report, uint8_t len);
 
 /* 厂商默认设备描述符（usb_hid_user.c）；本层复制成可写缓冲后再注册回去 */
 extern const uint8_t USB_HID_DeviceDesc[];
@@ -148,62 +138,75 @@ int bridge_usb_fr2012a_set_name(const uint8_t *name, uint8_t len)
     return BRIDGE_OK;
 }
 
-/* 6KRO（mod, rsvd, key[6]）→ RID8 的 15B NKRO 位图 */
-static void usb_pack_nkro(const uint8_t *in, uint8_t out[16])
+void bridge_usb_fr2012a_link_disconnected(void)
 {
-    memset(out, 0, 16u);
-    out[0] = (uint8_t)KB_RID;
-    out[1] = in[0];                     /* 修饰键 0xE0..0xE7 → bit0..7 */
-
-    for (uint8_t i = 2u; i < BRIDGE_REPORT_KEYBOARD_LEN; i++) {
-        uint8_t kc = in[i];
-
-        if ((kc >= 4u) && (kc <= 0x67u)) {
-            uint8_t bit = (uint8_t)(8u + kc);   /* usage 0x00..0x67 → bit8..111 */
-
-            out[1u + (bit / 8u)] |= (uint8_t)(1u << (bit % 8u));
-        }
-    }
+    usb_hid_link_disconnected();
 }
 
-int bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len)
+int bridge_usb_fr2012a_send_report(uint8_t rid, const uint8_t *payload, uint8_t len)
 {
-    static uint8_t s_report[16];
-
-    if (payload == NULL || len == 0u) {
+    static const uint8_t lengths[] = {0u, 8u, 31u, 4u, 2u, 1u};
+    if (payload == NULL || rid == 0u || rid > 5u || len != lengths[rid]) {
         return BRIDGE_ERR_PARAM;
     }
+    return usb_hid_send_report(rid, payload, len) ? BRIDGE_OK : BRIDGE_ERR_BUSY;
+}
 
-    switch (len) {
-    case BRIDGE_REPORT_KEYBOARD_LEN:
-        usb_pack_nkro(payload, s_report);
-        usb_hid_send_keyboard_report1(s_report, 16u);
-        return BRIDGE_OK;
+int bridge_usb_fr2012a_raw_in(const uint8_t *payload, uint8_t len)
+{
+    if (payload == NULL || len != USB_RAW_REPORT_SIZE) {
+        return BRIDGE_ERR_PARAM;
+    }
+    return usb_hid_raw_in(payload, len) ? BRIDGE_OK : BRIDGE_ERR_BUSY;
+}
 
-    case BRIDGE_REPORT_CONSUMER_LEN:
-        s_report[0] = (uint8_t)CONSUMER_RID;
-        s_report[1] = payload[0];
-        s_report[2] = payload[1];
-        usb_hid_send_keyboard_report1(s_report, 3u);
-        return BRIDGE_OK;
+/* 无 RID 的旧 core 接口不再猜测报告类型。 */
+int bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len)
+{
+    (void)payload;
+    (void)len;
+    return BRIDGE_ERR_UNSUPPORTED;
+}
 
-    case BRIDGE_REPORT_SYSTEM_LEN:
-        s_report[0] = (uint8_t)ACPI_RID;
-        s_report[1] = payload[0];
-        usb_hid_send_keyboard_report1(s_report, 2u);
-        return BRIDGE_OK;
+void port_hid_release_all(void)
+{
+    /* 断链/切模式/复位前的主机侧全键释放：RID1..5 各推一帧全 0。
+     * 队列满（返回 false）时放弃该类型，避免阻塞主循环；恢复后由状态同步兜底。 */
+    static const uint8_t zeros[31] = {0};
+    static const uint8_t lengths[] = {0u, 8u, 31u, 4u, 2u, 1u};
 
-    default:
-        return BRIDGE_ERR_UNSUPPORTED;
+    if (s_usb_suspended) {
+        return;
+    }
+    for (uint8_t rid = 1u; rid <= 5u; rid++) {
+        (void)usb_hid_send_report(rid, zeros, lengths[rid]);
     }
 }
 
 void bridge_usb_fr2012a_poll(void)
 {
-    if (usb_hid_take_led_change() != 0u) {
-        (void)bridge_fr_ble_send_led(usb_hid_led_state());
+    static bool led_pending;
+    static uint32_t last_counters[4];
+    uint32_t counters[4];
+    uint8_t raw[USB_RAW_REPORT_SIZE];
+    usb_hid_raw_poll();
+    usb_hid_get_diagnostics(counters);
+    if (memcmp(counters, last_counters, sizeof(counters)) != 0) {
+        LOG_W(BRIDGE_MOD_USB, "queue hid_full=%lu raw_in_full=%lu raw_out_reject=%lu backpressure=%lu",
+              (unsigned long)counters[0], (unsigned long)counters[1],
+              (unsigned long)counters[2], (unsigned long)counters[3]);
+        memcpy(last_counters, counters, sizeof(counters));
     }
-
+    if (usb_hid_take_led_change() != 0u) {
+        led_pending = true;
+    }
+    if (led_pending && bridge_fr_ble_send_led(usb_hid_led_state()) == BRIDGE_OK) {
+        led_pending = false;
+    }
+    if (usb_hid_raw_out_peek(raw) &&
+        bridge_fr_ble_send_raw(raw, sizeof(raw)) == BRIDGE_OK) {
+        usb_hid_raw_out_release();
+    }
     if (s_last_suspend != s_usb_suspended) {
         s_last_suspend = s_usb_suspended;
         (void)bridge_fr_ble_send_host_power(s_usb_suspended ? 1u : 0u);

@@ -21,11 +21,7 @@
 #define BRIDGE_BOARD_LOG_LEVEL       4
 #endif
 
-/* Dongle 无 SK32 串口；数据面 UART0 不启用，占位宏保持 port 层可编译 */
-#define BRIDGE_PIN_UART_RX_PORT      'A'
-#define BRIDGE_PIN_UART_RX_NUM       2
-#define BRIDGE_PIN_UART_TX_PORT      'A'
-#define BRIDGE_PIN_UART_TX_NUM       3
+/* Dongle 无 SK32，也没有串口数据面（键盘侧 UART 协议已移除） */
 
 /* ---- 状态指示 / 配对按键 ---- */
 #define BRIDGE_PIN_LED_STAT_PORT     'B'

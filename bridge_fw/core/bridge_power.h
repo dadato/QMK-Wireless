@@ -1,7 +1,7 @@
 /* 电源与电量（规格 9.4）
  *
  * 本板不接电池 ADC 与充电检测线：电量百分比与充电状态**只由
- * CMD_SET_BATTERY(0x1C) 命令输入**（SK32 侧采样后下发），模组不做本地采样，
+ * bridge_power_set_external() 输入**，模组不做本地采样，
  * 也不再向上回报 EVT_BATTERY。
  */
 #ifndef BRIDGE_POWER_H

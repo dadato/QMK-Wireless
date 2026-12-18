@@ -1,13 +1,13 @@
-/* bridge_port.h 的主机实现：全部用可注入的内存模型，供 PC 上验证 core/ */
+/* bridge_port.h 的主机实现：全部用可注入的内存模型，供 PC 上验证 core/
+ *
+ * 固件只保留接收器（Dongle）角色：本文件不含 UART 数据面（AA55/CRC16）与配置中继，
+ * 只实现 core 仍会调用的 port_* 接口。
+ */
 #include "bridge_port.h"
 #include "bridge_config.h"
 #include "bridge_types.h"
-#include "bridge_uart.h"
-#include "bridge_crc16.h"
-#include "bridge_proto.h"
 #include "host_port.h"
 #include <string.h>
-#include <stdio.h>
 
 /* ---------------- 时间 ---------------- */
 uint32_t g_host_ms;
@@ -19,61 +19,6 @@ void host_time_reset(void) { g_host_ms = 0u; }
 
 uint32_t port_millis(void) { return g_host_ms; }
 void port_delay_ms(uint32_t ms) { g_host_ms += ms; }
-
-/* ---------------- UART ---------------- */
-uint8_t  g_host_tx[HOST_TX_BUF_SIZE];
-uint16_t g_host_tx_len;
-
-static bool     s_uart_busy_forced;
-static uint32_t s_tx_busy_until;
-static bool     s_uart_inited;
-static uint32_t s_uart_baud;
-
-void host_tx_reset(void) { g_host_tx_len = 0u; }
-
-void host_uart_force_busy(bool busy) { s_uart_busy_forced = busy; }
-
-void host_uart_inject(const uint8_t *data, uint16_t len)
-{
-    for (uint16_t i = 0u; i < len; i++) {
-        bridge_uart_isr_feed(data[i]);
-    }
-}
-
-void port_uart_init(uint32_t baudrate)
-{
-    s_uart_inited = true;
-    s_uart_baud   = baudrate;
-    s_tx_busy_until = 0u;
-    s_uart_busy_forced = false;
-}
-
-void port_uart_write(const uint8_t *data, uint16_t len)
-{
-    for (uint16_t i = 0u; i < len; i++) {
-        if (g_host_tx_len < HOST_TX_BUF_SIZE) {
-            g_host_tx[g_host_tx_len++] = data[i];
-        }
-    }
-    /* 按当前波特率模拟帧占线时间（向下取整到 ms） */
-    if (s_uart_baud != 0u) {
-        uint32_t us = (uint32_t)len * 10000000u / s_uart_baud;
-        s_tx_busy_until = g_host_ms + (us / 1000u);
-    }
-}
-
-bool port_uart_tx_busy(void)
-{
-    if (s_uart_busy_forced) {
-        return true;
-    }
-    return ((int32_t)(s_tx_busy_until - g_host_ms) > 0);
-}
-
-void port_uart_irq_enable(bool en) { (void)en; }
-
-/* 主机侧 TX 为即时投递（无软件环/硬件 FIFO），无需排空。 */
-void port_uart_tx_flush(void) { }
 
 /* ---------------- 非易失存储 ---------------- */
 #define NV_BLOCKS 4
@@ -219,13 +164,9 @@ int port_radio_pair_stop(uint8_t mode)
     return BRIDGE_OK;
 }
 
-static uint32_t s_adv_resume_cnt[3];  /* 下标 = BRIDGE_RADIO_*（0/1/2） */
-
 int port_radio_adv_resume(uint8_t mode)
 {
-    if (mode == BRIDGE_RADIO_BLE) {
-        s_adv_resume_cnt[mode]++;       /* 镜像真实语义：仅 BLE 有广播业务 */
-    }
+    (void)mode;
     return BRIDGE_OK;
 }
 
@@ -251,18 +192,6 @@ void host_radio_pair_stop_reset(void)
     s_pair_stop_cnt[0] = 0u;
     s_pair_stop_cnt[1] = 0u;
     s_pair_stop_cnt[2] = 0u;
-}
-
-uint32_t host_radio_adv_resume_count(uint8_t mode)
-{
-    return (mode < 3u) ? s_adv_resume_cnt[mode] : 0u;
-}
-
-void host_radio_adv_resume_reset(void)
-{
-    s_adv_resume_cnt[0] = 0u;
-    s_adv_resume_cnt[1] = 0u;
-    s_adv_resume_cnt[2] = 0u;
 }
 
 int port_radio_connect_profile(uint8_t mode, uint8_t profile)
@@ -304,8 +233,8 @@ int port_radio_set_report_period_ms(uint8_t mode, uint16_t ms)
 }
 
 /* 建链取证快照：主机侧桩返回全 0（诊断仅用于真机取证）。
- * 长度须与真机一致 = 42B（24B 基础 + 18B UART 接收腿取证），否则 core 侧
- * handle_get_diag 以 42B 布局转发时字段会错位。 */
+ * 长度须与真机一致 = 42B（24B 基础 + 18B 接收腿取证），否则 core 侧按 42B 布局
+ * 转发时字段会错位。 */
 int port_radio_diag(uint8_t *out, uint8_t *out_len)
 {
     if (out == 0 || out_len == 0) {
@@ -316,17 +245,7 @@ int port_radio_diag(uint8_t *out, uint8_t *out_len)
     return BRIDGE_OK;
 }
 
-/* BLE 多主机槽状态：主机侧桩返回"4 槽全空、无活跃"（core 侧仅验证协议封装） */
-int port_ble_slots(uint8_t out[5])
-{
-    if (out == 0) {
-        return BRIDGE_ERR_PARAM;
-    }
-    memset(out, 0, 5u);
-    return BRIDGE_OK;
-}
-
-/* BLE HID 服务注册取证：主机侧桩返回"未调用(0xFF) + 句柄全 0"（仅真机取证） */
+/* BLE HID 服务注册取证：Dongle 无 BLE HID 角色，主机侧桩返回"未调用(0xFF) + 句柄全 0" */
 int port_hid_diag(uint8_t *out, uint8_t *out_len)
 {
     if (out == 0 || out_len == 0) {
@@ -338,7 +257,17 @@ int port_hid_diag(uint8_t *out, uint8_t *out_len)
     return BRIDGE_OK;
 }
 
-/* ---------------- 透传通道（借鉴市售模组 0x88/0x89） ---------------- */
+/* ---------------- HID 全键释放 ----------------
+ * 目标侧（Dongle）把各报表类型的全 0 帧推给 USB 主机；主机侧只记调用次数，
+ * 供 core 断言「断链 / 切模式 / USB 复位等路径都做了防卡键释放」。 */
+static uint32_t s_hid_release_cnt;
+
+void port_hid_release_all(void) { s_hid_release_cnt++; }
+
+uint32_t host_hid_release_count(void) { return s_hid_release_cnt; }
+void     host_hid_release_reset(void) { s_hid_release_cnt = 0u; }
+
+/* ---------------- 透传通道 ---------------- */
 uint8_t  g_host_tunnel[HOST_TUNNEL_BUF];
 uint16_t g_host_tunnel_len;
 uint8_t  g_host_tunnel_kind;
@@ -361,20 +290,15 @@ int port_tunnel_send(uint8_t kind, const uint8_t *payload, uint8_t len)
     return BRIDGE_OK;
 }
 
-/* ---------------- 名称 / USB 标识 / 配置中继（CMD_SET_NAME / CMD_SET_USB_ID） ----------------
- * 主机模型按角色**复刻**目标侧 bridge_radio_ch58x.c 的支持矩阵：
- *   键盘侧：BLE 名本地生效，USB 名 / VID-PID 返回 UNSUPPORTED → core 走 2.4G 中继
- *   Dongle：USB 名 / VID-PID 本地生效，BLE 名返回 UNSUPPORTED
- * 这样 core 的"本地生效 vs 中继"分支才能在主机上被真实区分。 */
+/* ---------------- 名称 / USB 标识 ----------------
+ * 主机模型按接收器角色复刻目标侧 bridge_radio_ch58x.c 的支持矩阵：
+ *   Dongle：USB 名 / VID-PID 本地生效，BLE 名返回 UNSUPPORTED */
 #define HOST_NAME_BUF 32u
 static uint8_t  s_name_buf[HOST_NAME_BUF];
 static uint8_t  s_name_len;
 static int      s_name_target = -1;
 static int      s_usb_vid = -1;
 static int      s_usb_pid = -1;
-static uint8_t  s_cfg_buf[BRIDGE_MAX_PAYLOAD + 1u];
-static uint8_t  s_cfg_len;
-static bool     s_cfg_set;
 
 void host_name_reset(void)
 {
@@ -382,8 +306,6 @@ void host_name_reset(void)
     s_name_target = -1;
     s_usb_vid     = -1;
     s_usb_pid     = -1;
-    s_cfg_len     = 0u;
-    s_cfg_set     = false;
 }
 
 int host_name_target(void) { return s_name_target; }
@@ -400,19 +322,8 @@ const uint8_t *host_name(uint8_t *len)
 
 int host_usb_vid(void)        { return s_usb_vid; }
 int host_usb_pid(void)        { return s_usb_pid; }
-int host_cfg_relay_len(void)  { return s_cfg_set ? (int)s_cfg_len : -1; }
 
-const uint8_t *host_cfg_relay(uint8_t *len)
-{
-    if (!s_cfg_set) {
-        if (len != 0) { *len = 0u; }
-        return 0;
-    }
-    if (len != 0) { *len = s_cfg_len; }
-    return s_cfg_buf;
-}
-
-bool port_is_dongle(void) { return BRIDGE_BOARD_IS_DONGLE ? true : false; }
+bool port_is_dongle(void) { return true; }
 
 int port_set_name(uint8_t target, const uint8_t *name, uint8_t len)
 {
@@ -421,15 +332,9 @@ int port_set_name(uint8_t target, const uint8_t *name, uint8_t len)
     if (name == 0 || len == 0u) {
         return BRIDGE_ERR_PARAM;
     }
-#if BRIDGE_BOARD_IS_DONGLE
     if (target != BRIDGE_NAME_TARGET_USB) {
-        return BRIDGE_ERR_UNSUPPORTED;
+        return BRIDGE_ERR_UNSUPPORTED;      /* 接收器无 BLE 广播名 */
     }
-#else
-    if (target != BRIDGE_NAME_TARGET_BLE) {
-        return BRIDGE_ERR_UNSUPPORTED;
-    }
-#endif
     while ((n < len) && (n < HOST_NAME_BUF)) {
         s_name_buf[n] = name[n];
         n++;
@@ -441,25 +346,8 @@ int port_set_name(uint8_t target, const uint8_t *name, uint8_t len)
 
 int port_set_usb_ids(uint16_t vid, uint16_t pid)
 {
-#if BRIDGE_BOARD_IS_DONGLE
     s_usb_vid = (int)vid;
     s_usb_pid = (int)pid;
-    return BRIDGE_OK;
-#else
-    (void)vid;
-    (void)pid;
-    return BRIDGE_ERR_UNSUPPORTED;      /* 键盘侧无 USB：core 会中继给 Dongle */
-#endif
-}
-
-int port_radio_cfg_send(const uint8_t *frame, uint8_t len)
-{
-    if (frame == 0 || len == 0u) {
-        return BRIDGE_ERR_PARAM;
-    }
-    s_cfg_len = (len > (uint8_t)sizeof(s_cfg_buf)) ? (uint8_t)sizeof(s_cfg_buf) : len;
-    memcpy(s_cfg_buf, frame, s_cfg_len);
-    s_cfg_set = true;
     return BRIDGE_OK;
 }
 
@@ -502,7 +390,6 @@ void port_log_write(const char *s, uint16_t len)
 
 /* ---------------- GPIO ---------------- */
 static bool     s_vbus;
-static bool     s_wake;
 static bool     s_link;
 
 void host_set_vbus(bool present) { s_vbus = present; }
@@ -510,7 +397,7 @@ uint32_t host_reset_count(void) { return s_reset_count; }
 uint32_t host_bootloader_count(void) { return s_boot_count; }
 
 void port_gpio_init(void) { }
-void port_gpio_set_wake(bool active) { s_wake = active; (void)s_wake; }
+void port_gpio_set_wake(bool active) { (void)active; }   /* Dongle 无 WAKE 线 */
 void port_gpio_set_link(bool connected) { s_link = connected; (void)s_link; }
 
 bool     port_vbus_present(void) { return s_vbus; }
@@ -599,63 +486,4 @@ void port_fw_abort(void)
 {
     s_fw_abort_cnt++;
     s_fw_active = false;
-}
-
-/* ---------------- TX 抓包解析 ---------------- */
-int host_tx_find_frame(uint8_t cmd, uint8_t *out_flags,
-                       uint8_t *out_payload, uint8_t *out_len)
-{
-    for (uint16_t i = 0u; i + 6u <= g_host_tx_len; i++) {
-        if (g_host_tx[i] != BRIDGE_SOF0 || g_host_tx[i + 1u] != BRIDGE_SOF1) {
-            continue;
-        }
-        uint8_t len  = g_host_tx[i + 2u];
-        if (i + 2u + BRIDGE_HDR_LEN + len + BRIDGE_CRC_LEN > g_host_tx_len) {
-            break;
-        }
-        uint8_t c    = g_host_tx[i + 3u];
-        uint8_t seq  = g_host_tx[i + 4u];
-        uint8_t fl   = g_host_tx[i + 5u];
-        (void)seq;
-        uint16_t crc = bridge_crc16_ccitt(&g_host_tx[i + 2u],
-                                          (uint16_t)(BRIDGE_HDR_LEN + len));
-        uint16_t rx  = (uint16_t)(g_host_tx[i + 2u + BRIDGE_HDR_LEN + len] |
-                                  ((uint16_t)g_host_tx[i + 3u + BRIDGE_HDR_LEN + len] << 8));
-        if (crc != rx) {
-            continue;
-        }
-        if (c == cmd) {
-            if (out_flags) { *out_flags = fl; }
-            if (out_len)   { *out_len = len; }
-            if (out_payload && len > 0u) {
-                memcpy(out_payload, &g_host_tx[i + 6u], len);
-            }
-            return 1;
-        }
-        i = (uint16_t)(i + 2u + BRIDGE_HDR_LEN + len + BRIDGE_CRC_LEN - 1u);
-    }
-    return 0;
-}
-
-uint16_t host_tx_frame_count(void)
-{
-    uint16_t n = 0u;
-    for (uint16_t i = 0u; i + 6u <= g_host_tx_len; i++) {
-        if (g_host_tx[i] != BRIDGE_SOF0 || g_host_tx[i + 1u] != BRIDGE_SOF1) {
-            continue;
-        }
-        uint8_t len = g_host_tx[i + 2u];
-        if (i + 2u + BRIDGE_HDR_LEN + len + BRIDGE_CRC_LEN > g_host_tx_len) {
-            break;
-        }
-        uint16_t crc = bridge_crc16_ccitt(&g_host_tx[i + 2u],
-                                          (uint16_t)(BRIDGE_HDR_LEN + len));
-        uint16_t rx  = (uint16_t)(g_host_tx[i + 2u + BRIDGE_HDR_LEN + len] |
-                                  ((uint16_t)g_host_tx[i + 3u + BRIDGE_HDR_LEN + len] << 8));
-        if (crc == rx) {
-            n++;
-            i = (uint16_t)(i + 2u + BRIDGE_HDR_LEN + len + BRIDGE_CRC_LEN - 1u);
-        }
-    }
-    return n;
 }

@@ -1,5 +1,8 @@
 # CH582F 管脚分配与设计决策（v1.4）
 
+> **状态说明（更新）**：键盘侧模组目标已停用并移除，本工程现仅构建接收器（`make dongle`）。
+> 本文中键盘侧模组相关管脚与决策（如 D2 的桥↔SK32 UART）属历史设计记录，接收器相关条目仍有效。
+
 > 配套文档：[bridge_fw_spec.md](./bridge_fw_spec.md) · [bridge_impl_checklist.md](./bridge_impl_checklist.md)
 >
 > 本文档记录已拍板的设计决策，并给出**可直接用于 PCB 设计的管脚分配表**。

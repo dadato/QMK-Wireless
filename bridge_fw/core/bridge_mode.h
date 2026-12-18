@@ -35,11 +35,11 @@ uint8_t       bridge_mode_wireless_state(void); /* BRIDGE_WL_* 综合状态（�
 bool          bridge_mode_is_connected(void);
 bool          bridge_mode_is_wireless(void);
 
-/* VBUS（由 SK32 经 UART 同步，或板级直采） */
+/* VBUS（板级直采） */
 void          bridge_mode_set_vbus(bool present);
 bool          bridge_mode_vbus_present(void);
 
-/* 板级上电缺省模式：Dongle=2G4（无 BLE），键盘=USB（射频关闭，等 SK32 命令）。
+/* 板级上电缺省模式：接收器 = 2G4。
  * 也用于睡眠唤醒 / VBUS 拔出后的回退目标。 */
 uint8_t       bridge_mode_default(void);
 
@@ -56,26 +56,24 @@ void          bridge_mode_note_activity(void);
 uint32_t      bridge_mode_idle_ms(void);
 
 /* 主机电源状态（PC 运行 / 挂起）：
- *   来源为 USB 挂起/恢复边沿（Dongle 侧经 2.4G 下发键盘）或 BLE HID
- *   Control Point 的 Suspend/Exit Suspend。主机挂起本身即视为「PC 对模组的
- *   休眠控制」——bridge_mode_sleep_permitted() 在该状态下返回许可，模组可浅睡
- *   以保持链路并可被 PC 唤醒。状态变化会上报 EVT_HOST_POWER。 */
+ *   来源为 USB 挂起/恢复边沿（接收器本地）。主机挂起本身即视为「PC 对模组的
+ *   休眠控制」——bridge_mode_sleep_permitted() 在该状态下返回许可。 */
 void          bridge_mode_set_host_awake(bool awake);
 bool          bridge_mode_host_awake(void);
 
-/* 睡眠许可（配合 SET_CONFIG key 0x06 的睡眠策略）：
+/* 睡眠许可（配合 NV 配置的睡眠策略）：
  *   策略 AUTO   → 恒许可（模块自行判闲休眠）；
- *   策略 MANUAL → 仅 CMD_SLEEP 指令置位后许可，WAKE 指令清除。
- * port 层据此决定是否进行浅睡/深睡，core 自动深睡亦以此/策略为准。 */
+ *   策略 MANUAL → 需显式 bridge_mode_sleep_permit(true) 许可。
+ * port 层据此决定是否进行浅睡/深睡（接收器恒禁睡）。 */
 bool          bridge_mode_sleep_permitted(void);
 void          bridge_mode_sleep_permit(bool en);
 
 /* 浅睡（IDLE，保持链路）许可谓词：在 bridge_mode_sleep_permitted() 基础上叠加
- * 「AUTO 策略下距最近一次串口接收活动达 cfg->sleep_idle_s 秒」的时间门限
- * （idle_s=0 表示禁用自动浅睡）。port 层浅睡门控据此收口。 */
+ * 「AUTO 策略下距今活动达 cfg->sleep_idle_s 秒」的时间门限（idle_s=0 表示禁用）。
+ * port 层浅睡门控据此收口。 */
 bool          bridge_mode_shallow_permitted(void);
 
-/* 配对窗口持续时间（秒），0 = 不自动关闭。由 PAIR_START 的可选持续时间参数设置；
+/* 配对窗口持续时间（秒），0 = 不自动关闭。由 bridge_mode_set_pair_timeout 设置；
  * core bridge_mode_poll() 据此判定窗口超时并回落。不落盘（掉电回编译期默认）。 */
 void          bridge_mode_set_pair_timeout(uint16_t s);
 

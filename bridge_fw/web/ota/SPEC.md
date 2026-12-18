@@ -384,7 +384,7 @@ IN : 00 18 00*30            （status=0，chunk_max=0x18=24）
 4. **标志**：复用 [bridge_ota_layout.h](file:///c:/Users/Administrator/Desktop/qmk/qmk_firmware/wireless/bridge_fw/port/ch58x/bridge_ota_layout.h) 的记录（`0x03 = IAP` 暂存就绪、`0x04 = USB_IAP` 请求 USB 收包）。
 5. **无需额外硬件兜底**：恢复路径复用既有的 `PB22 → ROM ISP`（`port_enter_bootloader()`）。
 6. **首次量产烧录**：`make images` → 用 `WCHISPTool` 烧**一条**合并 hex（BOOT@0x0 + APP_A@0x2000）：
-   键盘 `build/boot/bridge_keyboard_full.hex`、接收器 `build/boot/bridge_dongle_full.hex`。旧三镜像布局需经 ISP 重烧一次新布局，此后浏览器 OTA 才生效。
+   接收器 `build/boot/bridge_dongle_full.hex`（键盘侧 UART 通路已停用，不再产出 `bridge_keyboard_full.hex`）。旧三镜像布局需经 ISP 重烧一次新布局，此后浏览器 OTA 才生效。
 
 ### 9.2 键盘侧（无需改动）
 

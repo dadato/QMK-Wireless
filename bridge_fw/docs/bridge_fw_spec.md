@@ -1,5 +1,10 @@
 # CH582F 透传桥固件功能规格（v0.4）
 
+> **状态说明（更新）**：CH582F/FR2012A **键盘侧模组及其 UART 协议已停用并移除**，
+> `bridge_fw` 现仅构建接收器（Dongle，`make dongle`）。本文中涉及键盘侧模组、
+> UART 帧（`AA 55`/CMD/CRC16）、`CMD_*`/`EVT_*` 的章节属历史设计记录，不再对应当前代码；
+> 接收器相关章节仍然有效。键盘侧协议改由 `bridge_fw_client/`（UART v3）承担。
+
 > 目标产品：SK32F077 + CH582F 双芯片无线三模键盘
 > 本文档描述 **CH582F 侧固件**的功能规格。
 > 该固件是**独立工程**（MounRiver Studio / WCH SDK），不属于 QMK 仓库，也不链接进 QMK。

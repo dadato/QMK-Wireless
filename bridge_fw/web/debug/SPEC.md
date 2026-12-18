@@ -6,7 +6,7 @@
 | 版本 | v0.2 |
 | 日期 | 2026-10-07 |
 | 状态 | 待确认（Phase 1） |
-| 适用固件 | `wireless/bridge_fw`（keyboard 目标，CH582F） |
+| 适用固件 | `bridge_fw`（历史：keyboard 目标已移除，本工具仅作协议模拟参考） |
 | 参考同类 | `web/ota`（OTA 升级，已完成）；`tools/sk32sim`（Python 命令行同源工具） |
 
 ---

@@ -1,4 +1,4 @@
-/* 键盘侧 UART OTA 状态机（WCH IAP 分区，布局见 port/ch58x/bridge_ota_layout.h）
+/* 固件 OTA 状态机（接收器：USB HID 收包 → Stage 区；WCH IAP 分区）
  *
  * 协议（命令码见 bridge_types.h）：
  *   FW_BEGIN [total_len u32][crc16 u16] → 应答 [chunk_max u8]

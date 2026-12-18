@@ -50,7 +50,7 @@ int  bridge_cfg_set_rf24_report_ms(uint16_t ms);
 int  bridge_cfg_set_adv_name_mac(uint8_t en);
 int  bridge_cfg_set_conn_interval(uint8_t units_1p25ms);
 int  bridge_cfg_set_sleep_policy(uint8_t policy);
-/* AUTO 自动休眠策略下的时间门限（单位 s，0 = 禁用该项自动休眠），见 CMD_SLEEP_CFG */
+/* AUTO 自动休眠策略下的时间门限（单位 s，0 = 禁用该项自动休眠） */
 int  bridge_cfg_set_sleep_times(uint16_t idle_s, uint16_t deep_s);
 
 /* 可改写名称（target = BRIDGE_NAME_TARGET_*）；名称以字节计，不带 '\0' */

@@ -3,9 +3,7 @@
 #include "bridge_cfg.h"
 #include "bridge_port.h"
 #include "bridge_log.h"
-#include "bridge_proto.h"
 #include "bridge_test.h"
-#include "bridge_uart.h"
 
 #define BRIDGE_MOD_MODE "mode"
 
@@ -14,7 +12,7 @@ static bool          s_vbus;
 static bool          s_connected;
 static uint32_t      s_last_activity_ms;
 static bool          s_radio_up;
-static bool          s_sleep_permit_cmd;   /* MANUAL 策略下由 CMD_SLEEP(IDLE/DEEP) 置位 */
+static bool          s_sleep_permit_cmd;   /* MANUAL 策略下的显式睡眠许可 */
 static bool          s_host_awake = true;  /* 主机电源状态：true=运行/false=挂起 */
 static uint32_t      s_pair_started_ms;    /* 配对窗口起始时刻（超时判定用） */
 static uint16_t      s_pair_timeout_s;     /* 配对窗口持续时间（秒），0=不自动关闭 */
@@ -92,7 +90,6 @@ static void radio_down(void)
     }
     s_radio_up = false;
     s_connected = false;
-    bridge_hid_note_link(false);
 }
 
 /* 6 步切换事务（规格 5.3 + 6.3）：
@@ -101,7 +98,6 @@ static void radio_down(void)
  *   3. 初始化目标射频(或保持关闭)
  *   4. 更新模式并落盘(按需)
  *   5. 按连接状态驱动 LINK / WAKE 引脚
- *   6. 上报 EVT_STATE
  */
 static int mode_transaction(bridge_mode_t target, bool persist)
 {
@@ -140,8 +136,6 @@ static int mode_transaction(bridge_mode_t target, bool persist)
 
     port_gpio_set_link(s_connected);   /* 5 */
     port_gpio_set_wake(true);
-
-    bridge_evt_state();                /* 6 */
 
     LOG_I(BRIDGE_MOD_MODE, "mode -> %s", bridge_mode_name(target));
     return BRIDGE_OK;
@@ -288,7 +282,6 @@ void bridge_mode_on_radio_event(uint8_t evt)
     switch (evt) {
         case BRIDGE_RADIO_EVT_CONNECTED:
             s_connected = true;
-            bridge_hid_note_link(true);
             /* 配对窗口 → 连接态，必须同步落盘：否则 last_mode 停在 *_PAIR，
              * 深睡唤醒后会恢复到配对窗口（只广播、不 connect_profile），
              * 表现为"唤醒后连不上、需手动切模式再切回"（真机实测）。 */
@@ -307,7 +300,6 @@ void bridge_mode_on_radio_event(uint8_t evt)
         case BRIDGE_RADIO_EVT_DISCONNECTED:
             bridge_hid_release_all();
             s_connected = false;
-            bridge_hid_note_link(false);
             if (mode_is_paired_window(s_mode)) {
                 /* 配对窗口内连接失败/被取消（bond 未成）：维持窗口，重新开广播 /
                  * 重启配对帧，直至超时。 */
@@ -323,7 +315,6 @@ void bridge_mode_on_radio_event(uint8_t evt)
 
         case BRIDGE_RADIO_EVT_PAIRED:
             s_connected = true;
-            bridge_hid_note_link(true);
             /* 同 CONNECTED：配对成功即脱离配对窗口并落盘，避免唤醒回到 *_PAIR。 */
             if (s_mode == MODE_BLE_PAIR) {
                 s_mode = MODE_BLE;
@@ -332,12 +323,9 @@ void bridge_mode_on_radio_event(uint8_t evt)
                 s_mode = MODE_2G4;
                 (void)bridge_cfg_set_mode((uint8_t)MODE_2G4);
             }
-            bridge_evt_pair_result(0u, bridge_cfg_get()->ble_profile);
             break;
 
         case BRIDGE_RADIO_EVT_PAIR_FAILED:
-            bridge_evt_pair_result(1u, bridge_cfg_get()->ble_profile);
-            bridge_evt_error(BRIDGE_ECODE_PAIR);
             break;
 
         default:
@@ -345,7 +333,6 @@ void bridge_mode_on_radio_event(uint8_t evt)
     }
 
     port_gpio_set_link(s_connected);
-    bridge_evt_state();
     bridge_mode_note_activity();
 }
 
@@ -386,15 +373,14 @@ bool bridge_mode_shallow_permitted(void)
     if (bridge_cfg_get()->sleep_policy != BRIDGE_SLEEP_POLICY_AUTO) {
         return s_sleep_permit_cmd;      /* MANUAL：仅指令许可 */
     }
-    /* AUTO：需距最近一次串口接收活动达 sleep_idle_s 秒；0 = 禁用自动浅睡。
-     * 判据用 bridge_uart_rx_gap_ms()（仅由 UART 接收刷新），不可用 idle_ms
-     * （BLE 连接事件会持续刷新）。port 层另有 BRIDGE_RX_HOLD_AWAKE_MS 硬下限，
-     * 故有效门限 = max(BRIDGE_RX_HOLD_AWAKE_MS, sleep_idle_s*1000)。 */
+    /* AUTO：需距最近一次活动（模式切换 / 射频事件）达 sleep_idle_s 秒；0 = 禁用自动浅睡。
+     * 判据用 bridge_mode_idle_ms()（core 侧活动时间戳），port 层另有
+     * BRIDGE_RX_HOLD_AWAKE_MS 硬下限时取其大者。 */
     uint16_t idle_s = bridge_cfg_get()->sleep_idle_s;
     if (idle_s == 0u) {
         return false;
     }
-    return bridge_uart_rx_gap_ms() >= (uint32_t)idle_s * 1000u;
+    return bridge_mode_idle_ms() >= (uint32_t)idle_s * 1000u;
 }
 
 void bridge_mode_set_pair_timeout(uint16_t s)
@@ -412,7 +398,6 @@ void bridge_mode_set_host_awake(bool awake)
     if (awake) {
         bridge_mode_note_activity();   /* 主机恢复视为活动，抑制深睡 */
     }
-    bridge_evt_host_power(awake ? BRIDGE_HOST_AWAKE : BRIDGE_HOST_SUSPEND);
 }
 
 bool bridge_mode_host_awake(void)
@@ -446,7 +431,6 @@ void bridge_mode_poll(void)
         if (r != BRIDGE_RADIO_NONE) {
             (void)port_radio_pair_stop(r);
         }
-        bridge_evt_pair_result(1u, bridge_cfg_get()->ble_profile);
         (void)mode_transaction(fallback, false);
         bridge_mode_note_activity();
     }
@@ -455,7 +439,7 @@ void bridge_mode_poll(void)
      * 已连接（链路保持）时不深睡——浅睡由 port 层主循环自动进行，
      * 深睡会关射频导致掉线（规格 9.2「无连接且无活动」）。
      * 仅「自动」策略下自动深睡；「指令控制」策略下不自动进睡，
-     * 深睡只由 CMD_SLEEP(DEEP) 显式触发。 */
+     * 深睡只由显式睡眠许可 + MODE_SLEEP 触发。 */
 #if !BRIDGE_BOARD_IS_DONGLE
     {
         const bridge_cfg_t *cfg = bridge_cfg_get();

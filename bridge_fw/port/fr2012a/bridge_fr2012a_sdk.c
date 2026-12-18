@@ -18,7 +18,6 @@
 #include "sys_utils.h"
 
 #include "bridge_fr2012a_sdk.h"
-#include "bridge_uart.h"
 #include "bridge_log.h"
 #include "bridge_board.h"
 
@@ -169,26 +168,8 @@ void sdk_data_uart_irq_enable(bool en)
     }
 }
 
-/* UART0 中断向量（boot_vectors.c 中为 WEAK，本强符号覆盖它） */
-void uart0_isr(void)
-{
-    uint32_t lsr = Uart0->LSR.LSR_DWORD;
-    uint8_t  err = 0u;
-    uint8_t  guard = 64u;
-
-    (void)Uart0->FCR_IID.IID;    /* 读 IIR 清中断 */
-
-    if (lsr & 0x02u) { err |= BRIDGE_RX_ERR_OVERRUN; }
-    if (lsr & 0x08u) { err |= BRIDGE_RX_ERR_FRAME; }
-    if (lsr & 0x04u) { err |= BRIDGE_RX_ERR_PARITY; }
-    if (err != 0u) {
-        bridge_uart_note_rx_error(err);
-    }
-
-    while ((guard-- > 0u) && (Uart0->USR.RFNE != 0u)) {
-        bridge_uart_isr_feed((uint8_t)Uart0->DATA_DLL.DATA);
-    }
-}
+/* UART0 中断向量说明：键盘侧 UART 数据面（AA55 协议）已随键盘目标移除，
+ * uart0_isr 不再提供；接收器与主机走 USB（port/fr2012a/usb/）。 */
 
 /* ============================ 调试串口（仅 TX） ============================
  * 键盘：PA5 = UART2_TXD（复用号 0x0B，见 FR201x-U 参考手册 附录 I）

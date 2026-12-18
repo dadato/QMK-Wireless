@@ -65,12 +65,6 @@ void sdk_rf24_on_recv(const uint8_t *d, uint8_t len)
         }
     } else if (d[0] == BRIDGE_RADIO_PKT_TUNNEL && len > 1u) {
         bridge_ch58x_radio_tunnel_in(BRIDGE_TUNNEL_USB, &d[1], (uint8_t)(len - 1u));
-    } else if (d[0] == BRIDGE_RADIO_PKT_CFG && len > 1u) {
-        /* 配置中继（键盘 → Dongle）：[CMD][payload...] */
-        bridge_ch58x_radio_cfg_in(&d[1], (uint8_t)(len - 1u));
-    } else if (d[0] == BRIDGE_RADIO_PKT_HOST && len > 1u) {
-        /* 主机电源状态（Dongle → 键盘）：[state]，取 BRIDGE_HOST_* */
-        bridge_ch58x_radio_host_in(d[1]);
     } else if (d[0] == BRIDGE_RADIO_PKT_HID) {
         if (len > 1u) {
             bridge_ch58x_radio_hid_in(&d[1], (uint8_t)(len - 1u));
@@ -99,14 +93,8 @@ void sdk_usb_on_led_report(uint8_t led_state)
 
 void sdk_ble_on_host_power(bool suspended)
 {
-#if BRIDGE_BOARD_IS_DONGLE
-    /* Dongle 无 BLE HID 角色，不应到达 */
+    /* 接收器无 BLE HID 角色，不应到达 */
     (void)suspended;
-#else
-    /* 键盘侧：PC 经 BLE HID Control Point(Suspend 0x00 / Exit Suspend 0x01)
-     * 控制模组休眠/唤醒 → 更新主机电源状态（挂起时许可浅睡，保持链路） */
-    bridge_mode_set_host_awake(!suspended);
-#endif
 }
 
 void sdk_usb_on_host_power(bool suspended)

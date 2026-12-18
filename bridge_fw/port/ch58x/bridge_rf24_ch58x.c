@@ -8,7 +8,7 @@
  *
  * 设计约束（与 core 的分工）：
  *   1. 本文件只做「HID/透传报文 ↔ RF 原语」的搬运与链路状态翻译，
- *      **不改射频时序/跳频算法**；协议语义（配对、去重、ACK、上报）都在 core。
+ *      **不改射频时序/跳频算法**；协议语义（配对、去重、上报）都在 core。
  *   2. RF_Tx/RF_Rx/RF_Shut/RF_Config 必须在**任务上下文**调用（厂商例程明确要求
  *      不得在 RF 回调里直接调用），故所有 RF 动作都经 TMOS 事件投递到
  *      rf24_process_event()，回调只搬数据 + 置事件。
@@ -27,9 +27,10 @@
 #include "bridge_ch58x_sdk.h"
 #include "bridge_ch58x.h"
 #include "bridge_config.h"
+#include "bridge_port.h"       /* port_millis：链路静默计时 */
 #include "bridge_types.h"
 #include "bridge_rf24pair.h"
-#include "bridge_uart.h"       /* 诊断快照追加 UART 接收腿计数 */
+#include <string.h>
 
 /* ------------------------------ 参数 ------------------------------ */
 /* rfConfig：与 RF_PHY 例程同源，字段含义见 CH58xBLE_LIB.h 的 rfConfig_t */
@@ -94,16 +95,18 @@
 #define RF24_EVT_TX     0x0001u   /* 有待发报文：RF_Shut + RF_Tx */
 #define RF24_EVT_RX     0x0002u   /* 进入接收：RF_Shut + RF_Rx */
 #define RF24_EVT_DATA   0x0004u   /* 收到数据（任务上下文投递） */
-#define RF24_EVT_HB     0x0008u   /* 1s 心跳 / 断链判定 */
+#define RF24_EVT_HB     0x0008u   /* 链路静默检查（断链判定） */
 #define RF24_EVT_PAIR   0x0010u   /* 配对窗口：键盘侧周期重发 PAIR_REQ */
 #define RF24_EVT_TXDONE 0x0020u   /* TX_FINISH/TX_FAIL：推进发送队列 / 回接收态 */
 #define RF24_EVT_WD     0x0040u   /* 兜底看门狗（周期自续）：复位卡死的射频标志 */
 
-#define RF24_LINK_LOST_CNT  3u    /* 连续 3 次心跳无收 → 断链（规格 6.2） */
-#define RF24_HB_PERIOD_MS   1000u
-/* 实验开关：0 = 关闭 1s 心跳（不发 HEARTBEAT、不做断链判定、不再重排/自续期）。
- * 用途：验证「~1s 全黑突发」是否由心跳引发。1 = 保持原行为。 */
-#define RF24_HB_ENABLE      0
+/* 断链判定：只看「最近一次校验通过的入站帧」到当前的静默时长。
+ * 接收器**不自己发心跳**（心跳包会与键盘上报抢占同一射频引擎，且对端掉线时
+ * 本端发得再勤也无从得知）；改为判定周期 200ms 检查静默时长，连续 3s 无有效帧
+ * 即判失联。1000Hz 上报下 3s ≈ 3000 帧静默，误判可忽略；
+ * 失联 → sdk_rf24_on_link(false) → core 释放全部按键并灭 LINK 灯。 */
+#define RF24_LINK_CHECK_MS  200u
+#define RF24_LINK_LOST_MS   3000u
 
 /* 兜底看门狗（正常路径零开销，仅防御「ISR 终态回调丢失 → 事件泵永久停摆」）：
  * 正常一次在飞事务（RF_Tx 等 ACK ~200us + 传输 + 自动回 ACK）总存活 < 数 ms；
@@ -141,7 +144,8 @@ static bool     s_rx_pending;
 static uint8_t  s_rx_last_seq;              /* 最近一次已交付的入站帧序号 */
 static bool     s_rx_last_valid;            /* s_rx_last_seq 是否有效（初始化/重连时清零） */
 
-static uint8_t  s_hb_miss;
+static uint8_t  s_hb_miss;                  /* 距最近一次有效帧的静默秒数（饱和，诊断用） */
+static uint32_t s_last_rx_ms;               /* 最近一次校验通过并交付的入站帧时刻 */
 static uint8_t  s_wd_stuck;                 /* 看门狗：s_tx_busy/s_rx_acking 连续为真的周期数 */
 
 /* ------------------------------ 建链取证计数 ------------------------------
@@ -327,7 +331,8 @@ static void rf24_deliver(void)
         for (uint8_t i = 0u; i < plen; i++) {
             tmp[1u + i] = s_rx_mail[4u + i];
         }
-        s_hb_miss = 0u;
+        s_hb_miss   = 0u;
+        s_last_rx_ms = port_millis();
         sdk_rf24_on_recv(tmp, (uint8_t)(1u + plen));
         /* 仅当**本帧恰好完成绑定**（未绑定→绑定）才建链：
          * 建链事件由 callbacks 的 PAIRED 上报，这里只置 RF 层连接态。 */
@@ -360,7 +365,8 @@ static void rf24_deliver(void)
         s_conn = true;
         sdk_rf24_on_link(true);
     }
-    s_hb_miss = 0u;
+    s_hb_miss    = 0u;
+    s_last_rx_ms = port_millis();
     sdk_rf24_on_recv(tmp, (uint8_t)(1u + plen));
 }
 
@@ -605,21 +611,24 @@ static uint16_t rf24_process_event(uint8_t task_id, uint16_t events)
         return (uint16_t)(events ^ RF24_EVT_RX);
     }
     if (events & RF24_EVT_HB) {
-#if RF24_HB_ENABLE
         if (s_up) {
-            /* 心跳：维持链路活性 + 断链判定（规格 6.2） */
-            if (s_hb_miss < 0xFFu) {
-                s_hb_miss++;
-            }
-            if (s_conn && (s_hb_miss >= RF24_LINK_LOST_CNT)) {
-                s_conn    = false;
-                s_hb_miss = 0u;
+            uint32_t gap = (uint32_t)(port_millis() - s_last_rx_ms);
+
+            /* 静默秒数（诊断快照 out[5] 复用该字节）：饱和到 0xFF */
+            s_hb_miss = (gap >= (uint32_t)0xFFu * 1000u)
+                            ? 0xFFu
+                            : (uint8_t)(gap / 1000u);
+
+            /* 已建链但连续 3s 收不到任何有效帧 → 判失联：
+             * core 会释放全部按键、灭 LINK、回到可重连状态。 */
+            if (s_conn && (gap >= (uint32_t)RF24_LINK_LOST_MS)) {
+                s_conn       = false;
+                s_hb_miss    = 0xFFu;
+                s_rx_last_valid = false;   /* 对端重启后序号从头来，避免首帧被判重 */
                 sdk_rf24_on_link(false);
             }
-            (void)rf24_post(BRIDGE_RADIO_PKT_HEARTBEAT, 0, 0u);
-            tmos_start_task(s_task, RF24_EVT_HB, (uint16_t)RF24_HB_PERIOD_MS);
+            tmos_start_task(s_task, RF24_EVT_HB, (uint16_t)RF24_LINK_CHECK_MS);
         }
-#endif
         return (uint16_t)(events ^ RF24_EVT_HB);
     }
     if (events & RF24_EVT_WD) {
@@ -710,14 +719,13 @@ int sdk_rf24_init(void)
     s_up         = true;
     s_conn       = false;
     s_hb_miss    = 0u;
+    s_last_rx_ms = port_millis();
     rf24_tx_reset();
     s_rx_pending = false;
 
-    /* 进入接收态并启动心跳 */
+    /* 进入接收态并启动断链判定周期任务 */
     tmos_set_event(s_task, RF24_EVT_RX);
-#if RF24_HB_ENABLE
-    tmos_start_task(s_task, RF24_EVT_HB, (uint16_t)RF24_HB_PERIOD_MS);
-#endif
+    tmos_start_task(s_task, RF24_EVT_HB, (uint16_t)RF24_LINK_CHECK_MS);
     /* 启动兜底看门狗（周期自续），防 ISR 终态回调丢失致事件泵永久停摆 */
     s_wd_stuck = 0u;
     tmos_start_task(s_task, RF24_EVT_WD, (uint16_t)RF24_WD_PERIOD_MS);
@@ -739,6 +747,9 @@ int sdk_rf24_deinit(void)
      * 避免退出 2.4G 后仍有 20ms 周期任务空转。 */
     (void)tmos_stop_task(s_task, RF24_EVT_WD);
     (void)tmos_clear_event(s_task, RF24_EVT_WD);
+    /* 断链判定周期任务同样停掉：否则 deinit 后仍每 200ms 空转一次 */
+    (void)tmos_stop_task(s_task, RF24_EVT_HB);
+    (void)tmos_clear_event(s_task, RF24_EVT_HB);
     (void)RF_Shut();
     s_up         = false;
     s_conn       = false;
@@ -761,15 +772,6 @@ int sdk_rf24_send_tunnel(const uint8_t *d, uint8_t len)
         return BRIDGE_ERR_PARAM;
     }
     return rf24_post(BRIDGE_RADIO_PKT_TUNNEL, d, len);
-}
-
-int sdk_rf24_send_cfg(const uint8_t *d, uint8_t len)
-{
-    /* 键盘侧配置中继：载荷 = [CMD][payload...]，Dongle 侧按同一类型前缀识别并本地生效 */
-    if (d == 0 || len == 0u) {
-        return BRIDGE_ERR_PARAM;
-    }
-    return rf24_post(BRIDGE_RADIO_PKT_CFG, d, len);
 }
 
 int sdk_rf24_send_pair(const uint8_t *d, uint8_t len)
@@ -805,6 +807,7 @@ int sdk_rf24_pair_start(void)
      * 绑定成功（core 配对状态机）后 rf24_deliver() 置 s_conn 建链。 */
     s_conn    = false;
     s_hb_miss = 0u;
+    s_last_rx_ms = port_millis();
     bridge_rf24pair_begin_pairing();
     tmos_set_event(s_task, RF24_EVT_RX);
 #if !BRIDGE_BOARD_IS_DONGLE
@@ -829,6 +832,7 @@ int sdk_rf24_unpair(void)
 {
     s_conn    = false;
     s_hb_miss = 0u;
+    s_last_rx_ms = port_millis();
     bridge_rf24pair_forget();       /* 清除掉电记忆的绑定密钥 */
     return s_up ? BRIDGE_OK : BRIDGE_ERR_STATE;
 }
@@ -882,32 +886,35 @@ int sdk_rf24_diag(uint8_t *out, uint8_t *out_len)
         out[9u + i * 2u] = (uint8_t)(c[i] >> 8);
     }
 
-    /* [24..] UART 接收腿取证（键盘侧数据面；Dongle 侧 UART 未启用，恒 0）：
-     *   [24..25] RX FIFO 溢出(overrun)   [26..27] RX 帧错    [28..29] RX 校验错
-     *   [30..31] 半帧超时丢             [32..33] ring 满丢  [34..35] 长度越界丢
-     *   [36..37] CRC 错                 [38..41] 合法帧数（LE32，不回绕）
-     * 用途：soak 上行丢包逐帧归因——若「溢出/帧错/半帧超时」增量 == 上行丢帧数，
-     *       根因在键盘 UART RX 采样（RF 负载下 FIFO 溢出/中断迟延）。 */
-    uint16_t u_over = bridge_uart_rx_overrun_count();
-    uint16_t u_frm  = bridge_uart_rx_frame_err_count();
-    uint16_t u_par  = bridge_uart_rx_parity_err_count();
-    uint16_t u_half = bridge_uart_drop_half_frame();
-    uint16_t u_ring = bridge_uart_drop_ring_full();
-    uint16_t u_len  = bridge_uart_drop_len_over();
-    uint16_t u_crc  = bridge_uart_crc_error_count();
-    uint32_t u_ok   = bridge_uart_rx_ok_count();
+    /* [24..41] 丢帧/链路可观测性（原键盘侧 UART 取证段，布局长度不变）：
+     *   [24..27] tx_drop        LE32（射频发队列丢帧：队满/提交失败/重发耗尽）
+     *   [28..31] rx_overwrite   LE32（接收邮箱覆写：上帧未交付即被新帧覆盖）
+     *   [32]     连接态（0/1）
+     *   [33]     距最近一次有效帧的静默秒数（饱和 0xFF）
+     *   [34..37] 最近一次有效帧时刻 LE32（port_millis，回绕无碍）
+     *   [38..41] 保留（恒 0）
+     * 用途：soak 时无需抓日志即可区分「射频没收到」「收到了但主机没取走」。 */
+    {
+        uint32_t txd = s_tx_drop;
+        uint32_t ovw = s_diag_rx_overwrite;
+        uint32_t last = s_last_rx_ms;
 
-    out[24] = (uint8_t)(u_over & 0xFFu); out[25] = (uint8_t)(u_over >> 8);
-    out[26] = (uint8_t)(u_frm  & 0xFFu); out[27] = (uint8_t)(u_frm  >> 8);
-    out[28] = (uint8_t)(u_par  & 0xFFu); out[29] = (uint8_t)(u_par  >> 8);
-    out[30] = (uint8_t)(u_half & 0xFFu); out[31] = (uint8_t)(u_half >> 8);
-    out[32] = (uint8_t)(u_ring & 0xFFu); out[33] = (uint8_t)(u_ring >> 8);
-    out[34] = (uint8_t)(u_len  & 0xFFu); out[35] = (uint8_t)(u_len  >> 8);
-    out[36] = (uint8_t)(u_crc  & 0xFFu); out[37] = (uint8_t)(u_crc  >> 8);
-    out[38] = (uint8_t)(u_ok & 0xFFu);
-    out[39] = (uint8_t)((u_ok >> 8) & 0xFFu);
-    out[40] = (uint8_t)((u_ok >> 16) & 0xFFu);
-    out[41] = (uint8_t)((u_ok >> 24) & 0xFFu);
+        out[24] = (uint8_t)(txd & 0xFFu);
+        out[25] = (uint8_t)((txd >> 8) & 0xFFu);
+        out[26] = (uint8_t)((txd >> 16) & 0xFFu);
+        out[27] = (uint8_t)((txd >> 24) & 0xFFu);
+        out[28] = (uint8_t)(ovw & 0xFFu);
+        out[29] = (uint8_t)((ovw >> 8) & 0xFFu);
+        out[30] = (uint8_t)((ovw >> 16) & 0xFFu);
+        out[31] = (uint8_t)((ovw >> 24) & 0xFFu);
+        out[32] = s_conn ? 1u : 0u;
+        out[33] = s_hb_miss;
+        out[34] = (uint8_t)(last & 0xFFu);
+        out[35] = (uint8_t)((last >> 8) & 0xFFu);
+        out[36] = (uint8_t)((last >> 16) & 0xFFu);
+        out[37] = (uint8_t)((last >> 24) & 0xFFu);
+        memset(&out[38], 0, 4u);
+    }
 
     *out_len = 42u;
     return BRIDGE_OK;

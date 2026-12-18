@@ -7,7 +7,7 @@ PROVIDE( _stack_size = __stack_size );
 /* 常驻 BOOT 链接脚本（键盘侧与接收器 Dongle 共用同一份）。
  * 基于 SDK EVT/EXAM/BLE/BackupUpgrade_IAP/Ld/Link.ld 复制，仅改 FLASH
  * 起始/长度为 0x0 + 8K。布局见 port/ch58x/bridge_ota_layout.h：
- *   0x00000000 + 8K     BOOT（本文件；iap_main.c / iap_usb_main.c）
+ *   0x00000000 + 8K     BOOT（本文件；接收器 iap_usb_main.c）
  *   0x00002000 + 216K   APP_A = App
  *   0x00038000 + 216K   Stage = 暂存区
  */

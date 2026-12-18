@@ -20,11 +20,7 @@
 /* ---- Dongle 无 SK32，也没有模式选择信号：
  * 上电缺省 2.4G（core 的 Dongle 分支强制），无 UART 命令入口。 ---- */
 
-/* ---- Dongle 无 SK32 侧串口；此处仅给占位，避免编译期引用为空 ---- */
-#define BRIDGE_PIN_UART_RX_PORT      'A'
-#define BRIDGE_PIN_UART_RX_NUM       8
-#define BRIDGE_PIN_UART_TX_PORT      'A'
-#define BRIDGE_PIN_UART_TX_NUM       9
+/* ---- Dongle 无 SK32，也没有串口数据面（键盘侧 UART 协议已移除） ---- */
 
 /* ---- 状态指示 / 配对按键 ---- */
 #define BRIDGE_PIN_LED_STAT_PORT     'A'    /* PA4 pin 23 */

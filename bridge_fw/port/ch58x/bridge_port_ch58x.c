@@ -3,8 +3,8 @@
  * 本文件**不含任何 SDK 头文件**，只通过 bridge_ch58x_sdk.h 访问硬件，
  * 因此可在 PC 上用 test_host/sdk_stub.c 顶替后编译运行（见 test_host/port_test.c）。
  *
- * 引脚依据：wireless/bridge_fw/docs/pinmap_ch58x.md 第 3/4 章，宏定义在 app/<target>/bridge_board.h。
- * 时序依据：wireless/bridge_fw/docs/bridge_fw_spec.md 4.1（BRIDGE_UART_BAUD=921600）、6.x。
+ * 引脚依据：wireless/bridge_fw/docs/pinmap_ch58x.md 第 3/4 章，宏定义在 app/dongle/bridge_board.h。
+ * 注意：键盘侧 UART 数据面（AA55 协议）已随键盘目标移除，本工程仅剩接收器。
  */
 #include <string.h>
 
@@ -13,163 +13,15 @@
 #include "bridge_ch58x.h"
 #include "bridge_ch58x_sdk.h"
 #include "bridge_config.h"
-#include "bridge_ringbuf.h"
 #include "bridge_log.h"
 #include "bridge_types.h"
 #include "bridge_mode.h"
 #include "bridge_test.h"
-#include "bridge_uart.h"
 #include "bridge_app.h"
 #include "bridge_ota.h"
-#include "bridge_ota_layout.h"   /* BRIDGE_OTA_FLAG_UART_IAP（port_enter_bootloader） */
 #include "bridge_ble_multihost.h" /* BLE 多主机槽状态（port_ble_slots） */
 
 #define BRIDGE_MOD_PORT "port"
-
-/* ============================ 串口数据面 ============================ */
-
-static uint8_t           s_tx_buf[BRIDGE_TX_RING_SIZE];
-static bridge_ringbuf_t  s_tx;
-static bool              s_uart_ready;
-
-/* 睡眠窗口结束后的强制清醒监听截止时刻（port_millis 时基）。
- * 见 BRIDGE_POST_SLEEP_LISTEN_MS：保证主机重发的完整帧有一次落在 UART
- * 已上电的窗口内，解除"首字节丢失 → 收不到完整帧 → 立刻再睡"的自锁。 */
-static uint32_t          s_listen_until_ms;
-
-void port_uart_init(uint32_t baudrate)
-{
-    bridge_ringbuf_init(&s_tx, s_tx_buf, (uint16_t)sizeof(s_tx_buf));
-#if !BRIDGE_BOARD_IS_DONGLE
-    sdk_uart1_init(baudrate);
-    sdk_uart1_rx_irq_enable(true);
-    s_uart_ready = true;
-    LOG_I(BRIDGE_MOD_PORT, "uart1 %.0lu 8N1 (rx=%c%u tx=%c%u)", (unsigned long)baudrate,
-          BRIDGE_PIN_UART_RX_PORT, BRIDGE_PIN_UART_RX_NUM,
-          BRIDGE_PIN_UART_TX_PORT, BRIDGE_PIN_UART_TX_NUM);
-#else
-    /* Dongle 与主机走 USB（EP3 Raw HID），不使用 UART1：
-     * 不初始化，PA8/PA9 保持推挽输出低（见 port_gpio_init）。 */
-    (void)baudrate;
-    LOG_I(BRIDGE_MOD_PORT, "uart1 disabled (dongle uses usb path)");
-#endif
-}
-
-void port_uart_write(const uint8_t *data, uint16_t len)
-{
-    if (data == 0 || len == 0u) {
-        return;
-    }
-#if BRIDGE_BOARD_IS_DONGLE
-    /* Dongle 无 UART1 数据面：直接丢弃，避免软件 TX 环积压使 tx_busy 恒真 */
-    return;
-#else
-    /* 非阻塞语义：拷入 TX 环，环满则丢弃多余字节（core 已在外层做 5ms 帧间隔背压） */
-    uint16_t n = bridge_ringbuf_write(&s_tx, data, len);
-    if (n < len) {
-        LOG_W(BRIDGE_MOD_PORT, "tx ring full, drop %u/%u", (unsigned)(len - n), len);
-    }
-#endif
-}
-
-bool port_uart_tx_busy(void)
-{
-#if BRIDGE_BOARD_IS_DONGLE
-    return false;   /* Dongle 无 UART1 数据面 */
-#else
-    /* 软件环有残留 或 硬件 TX FIFO 未排空 → 线路仍被占用 */
-    return (bridge_ringbuf_count(&s_tx) > 0u) || (sdk_uart1_tx_bytes() > 0u);
-#endif
-}
-
-void port_uart_irq_enable(bool en)
-{
-#if !BRIDGE_BOARD_IS_DONGLE
-    sdk_uart1_rx_irq_enable(en);
-#else
-    (void)en;   /* Dongle 未使用 UART1 */
-#endif
-}
-
-/* 主循环调用：把软件 TX 环灌入硬件 FIFO（非阻塞，FIFO 满即返回） */
-static void port_uart_tx_poll(void)
-{
-    while (bridge_ringbuf_count(&s_tx) > 0u) {
-        uint8_t chunk[8];
-        uint8_t n = 0u;
-        uint8_t space;
-
-        if (!s_uart_ready) {
-            return;
-        }
-        space = (uint8_t)(8u - sdk_uart1_tx_bytes());
-        if (space == 0u) {
-            return;     /* 硬件 FIFO 满：下一轮主循环再来 */
-        }
-        while (n < space) {
-            uint8_t b;
-            if (!bridge_ringbuf_pop(&s_tx, &b)) {
-                break;
-            }
-            chunk[n] = b;
-            n++;
-        }
-        sdk_uart1_write(chunk, n);
-    }
-}
-
-void port_uart_tx_flush(void)
-{
-#if BRIDGE_BOARD_IS_DONGLE
-    /* Dongle 无 UART1 数据面：无需排空。 */
-#else
-    /* 把软件环灌入硬件 FIFO 并等其发完。@921600 单字节 ≈10.9µs，环内最多约 64B
-     * → 约 0.7ms；取 200 次 1ms 轮询上限兜底，避免异常时把主循环卡死。 */
-    for (uint8_t i = 0u; i < 200u; i++) {
-        port_uart_tx_poll();
-        if (!port_uart_tx_busy()) {
-            return;
-        }
-        sdk_delay_ms(1u);
-    }
-#endif
-}
-
-void bridge_ch58x_uart_isr(void)
-{
-    uint8_t guard = 64u;
-    uint8_t lsr;
-    uint8_t rx_err = 0u;
-
-    /* 读 IIR 清中断标志（RECV_RDY / RECV_TOUT / LINE_STAT 共用本处理） */
-    (void)sdk_uart1_iir();
-
-    /* ★ 必须读 LSR 清「线路状态」错误位（溢出/帧错；接收侧使能了 LINE_STAT）。
-     * 不清会在持续收包触发溢出后形成中断风暴：ISR 反复进入、主循环被饿死
-     * （真机 OTA 实测：连续传输数十 KB 后模组完全静默，PC 停在读 RFC 的循环里）。
-     * 同时把错误位分类计数：接收 FIFO 溢出（OVER_ERR）会静默丢字节，
-     * 是「一条腿全干净、只有并发射频负载下才丢」的根因候选，必须可观测。 */
-    lsr = sdk_uart1_lsr();
-    if (lsr & SDK_UART1_LSR_OVER_ERR) {
-        rx_err |= BRIDGE_RX_ERR_OVERRUN;
-    }
-    if (lsr & SDK_UART1_LSR_FRAME_ERR) {
-        rx_err |= BRIDGE_RX_ERR_FRAME;
-    }
-    if (lsr & SDK_UART1_LSR_PAR_ERR) {
-        rx_err |= BRIDGE_RX_ERR_PARITY;
-    }
-    if (rx_err != 0u) {
-        bridge_uart_note_rx_error(rx_err);
-    }
-
-    /* 读空 RX FIFO；@921600 单字节 ≈10.9µs，8 级 FIFO 满约需 87µs。
-     * 加 64 次上限：即使 RFC 出现异常也不把主循环困在 ISR（剩余字节由
-     * RECV_RDY 再次触发处理）。 */
-    while (guard-- > 0u && sdk_uart1_rx_bytes() > 0u) {
-        bridge_uart_isr_feed(sdk_uart1_rx_read());
-    }
-}
 
 /* ============================ 时间 ============================ */
 
@@ -411,7 +263,6 @@ void port_fw_abort(void)
 
 void port_enter_bootloader(void)
 {
-#if BRIDGE_BOARD_IS_DONGLE
     /* CH58x 的 BootLoader 在复位释放时采样 ISP 配置脚（PB22，本板 10k 上拉）：
      * 先尝试把该脚拉低再软复位。若所选 BootLoader 的采样窗口早于 GPIO 失效时刻，
      * 量产恢复必须依赖硬件方式（复位时 PB22 为低），见规格 10.4 / 清单 11.9。
@@ -419,14 +270,6 @@ void port_enter_bootloader(void)
     sdk_gpio_out_init(BRIDGE_PIN_ISP_CFG_PORT, BRIDGE_PIN_ISP_CFG_NUM, false);
     sdk_delay_ms(2);
     sdk_enter_bootloader();
-#else
-    /* 键盘侧：CMD_ENTER_BOOT 不再进 WCH 内置 ISP，而是写 UART_IAP 标志 + 复位，
-     * 重启进**自家常驻 BOOT**（0x0，iap_main.c）驻留 UART 收包模式。
-     * 语义与 Dongle 的 USB_IAP 对称（见 bridge_ota_layout.h / sdk_ota_flag_set_reset 注释）。
-     * 收益：升级期间完全不跑 App 无线栈/睡眠，无 EVT_STATE 心跳噪音；
-     *       BOOT 收满→写 IAP 搬运标志→复位走 BOOT 搬运；失败/取消→回原 App（AB 双区安全）。 */
-    sdk_ota_flag_set_reset(BRIDGE_OTA_FLAG_UART_IAP);   /* 不复返 */
-#endif
 }
 
 void port_reset(void)
@@ -436,8 +279,7 @@ void port_reset(void)
 
 void port_on_leds(uint8_t led_state)
 {
-    /* 键盘侧：Caps/Num/Scroll 指示灯由 SK32 驱动（EVT_LEDS 已回传），桥侧无灯可点。
-     * Dongle 侧：LED_STAT 由 port_gpio_set_link() 驱动，这里不需要额外动作。 */
+    /* 接收器无键盘指示灯：LED_STAT 由 port_gpio_set_link() 驱动。 */
     (void)led_state;
 }
 
@@ -501,7 +343,6 @@ void bridge_ch58x_init(void)
 {
     s_bridge_dbg_stage_prev = g_bridge_dbg_stage;   /* 捕获复位前最后阶段（须在覆盖之前） */
     g_bridge_dbg_stage      = 0x01u;                /* 本次启动：初始化中 */
-    s_listen_until_ms = 0u;     /* 冷启动即无待监听窗口；亦使主机构建的状态基线确定 */
     /* 射频/协议栈基础初始化：CH58x 的 RF/BB 初始化是 BLE 与厂商 2.4G 用例
      * 共同的前提，且 USB 必须在协议栈之后初始化，故此处无条件先做（幂等）。 */
     if (sdk_ble_stack_init() != BRIDGE_OK) {
@@ -534,8 +375,6 @@ void bridge_ch58x_loop(void)
     sdk_tmos_process();     /* BLE 协议栈事件（含连接/配对回调） */
     sdk_ble_notify_poll();  /* 上一轮 notify 失败帧的延迟重发（TMOS 已释放缓冲） */
     BRIDGE_DBG(0x12);       /* 协议栈事件处理已返回 */
-    port_uart_tx_poll();    /* 串口 TX 排空 */
-    BRIDGE_DBG(0x13);
 
 #if BRIDGE_BOARD_HAS_PAIR_KEY
     pair_key_poll();
@@ -550,14 +389,10 @@ void bridge_ch58x_loop(void)
 
 bool bridge_ch58x_can_sleep(void)
 {
-    /* 睡眠窗口后的强制清醒监听期：此时不许再进睡，等主机帧落进上电窗口 */
-    if ((int32_t)(port_millis() - s_listen_until_ms) < 0) {
-        return false;
-    }
     if (bridge_test_is_active()) {
         return false;       /* SRRC 定频发射期间禁止休眠 */
     }
-    /* 睡眠策略：MANUAL 下未经 CMD_SLEEP 指令许可则一律不进睡 */
+    /* 睡眠策略：MANUAL 下未经许可则不进睡（接收器恒供电，正常不会进 MODE_SLEEP） */
     if (!bridge_mode_sleep_permitted()) {
         return false;
     }
@@ -566,39 +401,13 @@ bool bridge_ch58x_can_sleep(void)
     if (bridge_mode_get() != MODE_SLEEP) {
         return false;
     }
-    if (port_uart_tx_busy()) {
-        return false;       /* 有帧待发（软件 TX 环残留或硬件 FIFO 未排空） */
-    }
-    /* 方案 A（深睡镜像）：睡眠窗口内被 RXD1 唤醒后，若立即再深睡，后续帧
-     * 字节全部随 UART 时钟停摆而丢失；须与 shallow_ok 同判据——接收活动后
-     * 在 BRIDGE_RX_HOLD_AWAKE_MS 内禁止深睡，使主机连发/周期性 PING 中紧跟
-     * 的完整帧得以收下并触发"休眠中被唤醒"逻辑。 */
-    if (bridge_uart_rx_gap_ms() < BRIDGE_RX_HOLD_AWAKE_MS) {
-        return false;
-    }
     return true;
 }
 
-/* 统一进睡出口：RXD1 下降沿唤醒源只在睡眠窗口内开启（清醒期关闭，
- * 否则每个字节的起始位都会触发一次 GPIO 中断）。 */
+/* 统一进睡出口 */
 static void port_sleep_enter(uint32_t ms)
 {
-#if !BRIDGE_BOARD_IS_DONGLE
-    sdk_uart1_rx_wake_enable(true);
-#endif
     sdk_sleep(ms);
-#if !BRIDGE_BOARD_IS_DONGLE
-    sdk_uart1_rx_wake_enable(false);
-    /* 方案 A：睡眠窗口内 RXD1 被唤醒 = 有下行数据到达，但帧首字节已随唤醒
-     * 延迟丢失；此处续期"接收活动保持清醒"窗口，使紧跟其后的连续帧得以
-     * 完整收下（break-in 后保持清醒）。 */
-    if (sdk_uart1_rx_woke()) {
-        bridge_uart_note_rx_activity();
-    }
-#endif
-    /* 无论是否检测到唤醒，都强制一段清醒监听窗口：睡眠期间进入的帧首字节
-     * 已随唤醒延迟丢失，靠这段窗口让主机的下一次完整重发落到 UART 上电期。 */
-    s_listen_until_ms = port_millis() + BRIDGE_POST_SLEEP_LISTEN_MS;
 }
 
 void bridge_ch58x_sleep(void)
@@ -606,57 +415,17 @@ void bridge_ch58x_sleep(void)
     BRIDGE_DBG(0x20);           /* 深睡入口 */
     sdk_wdog_suspend();         /* 睡眠 1s > 看门狗周期（约 557ms 上限）：先停复位使能 */
     BRIDGE_DBG(0x21);
-    port_sleep_enter(1000u);    /* 至少 1s 后唤醒，与 1s 心跳周期对齐 */
+    port_sleep_enter(1000u);    /* 至少 1s 后唤醒 */
     BRIDGE_DBG(0x22);           /* 深睡唤醒返回 */
     sdk_wdog_resume();          /* 唤醒后重挂并喂狗 */
     BRIDGE_DBG(0x23);
 }
 
-/* 浅睡（IDLE，保持链路）：主循环空闲时的 20ms 有界窗口。
- * 串口数据靠 RXD1 唤醒；注意 HAL_SleepInit() 只使能 RTC 唤醒，射频中断
- * 并不能唤醒，故 BLE 模式不能浅睡（见下方守卫）。 */
+/* 浅睡（IDLE，保持链路）：接收器由 USB 总线常供电且 USB 需持续服务，
+ * 浅睡会停 CPU 时钟导致 USB 掉线，故一律不进浅睡。 */
 bool bridge_ch58x_shallow_ok(void)
 {
-    /* 睡眠窗口后的强制清醒监听期：此时不许再进睡，等主机帧落进上电窗口 */
-    if ((int32_t)(port_millis() - s_listen_until_ms) < 0) {
-        return false;
-    }
-    if (bridge_test_is_active()) {
-        return false;           /* SRRC 定频发射期间禁止休眠 */
-    }
-    if (bridge_ota_active()) {
-        return false;           /* OTA 传输期间保持清醒（Flash 写 + 高频收帧） */
-    }
-    if (port_uart_tx_busy()) {
-        return false;           /* 有帧待发（软件 TX 环残留或硬件 FIFO 未排空） */
-    }
-#if BRIDGE_BOARD_IS_DONGLE
-    return false;               /* Dongle 常供电接收，禁睡 */
-#else
-    /* 方案 A：近期有接收活动（唤醒事件或收到合法帧）则保持清醒，避免在浅睡
-     * 期间吞掉下行帧首字节。注意判据用 bridge_uart_rx_gap_ms()（仅由 UART
-     * 接收刷新），不可用 bridge_mode_idle_ms()——BLE 连接事件会持续刷新后者，
-     * 会导致浅睡被完全抑制。 */
-    if (bridge_uart_rx_gap_ms() < BRIDGE_RX_HOLD_AWAKE_MS) {
-        return false;
-    }
-    /* BLE 模式禁止浅睡：BLE 连接/广播事件由协议栈按固定间隔（本工程请求
-     * 10ms）精确调度，靠 RTC 定时唤醒维持。本工程浅睡是"盲睡固定
-     * BRIDGE_SHALLOW_SLEEP_MS"，会调用 RTC_SetTignTime() 覆写协议栈为下一射频
-     * 事件排定的 RTC 触发时刻；且 HAL_SleepInit() 只使能 RTC 唤醒（无射频中断
-     * 唤醒），睡眠期间无法被连接/广播事件唤醒 → 睡过 TX/RX 窗口，基带留下未
-     * 完成的收发事务，下一轮 LL_ProcessEvent → ll_tx_wait_finish 永久忙等 →
-     * 主循环停摆（面包屑卡 0x11）→ 看门狗 WTR 复位。低功耗交由深睡
-     * （MODE_SLEEP）承担。 */
-    if (bridge_mode_get() == MODE_BLE || bridge_mode_get() == MODE_BLE_PAIR) {
-        return false;
-    }
-    /* 睡眠策略与时间门限：MANUAL 下未经 CMD_SLEEP(IDLE/DEEP) 指令许可则不自动浅睡，
-     * 使模块保持清醒（亦便于 SDI 调试口常连，避免误判"砖"）；AUTO 下还需距最近一次
-     * 串口接收活动达 cfg->sleep_idle_s 秒（见 bridge_mode_shallow_permitted）。
-     * 注：上方 BRIDGE_RX_HOLD_AWAKE_MS 硬下限始终生效，故有效门限取其与 idle_s 之大者。 */
-    return bridge_mode_shallow_permitted();
-#endif
+    return false;
 }
 
 void bridge_ch58x_idle(void)

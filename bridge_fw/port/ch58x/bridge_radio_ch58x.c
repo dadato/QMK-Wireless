@@ -4,7 +4,7 @@
  * 因此可在 PC 上用 test_host/sdk_stub.c 顶替后编译运行（见 test_host/port_test.c）。
  *
  * 射频策略（D11）：2.4G 一律转调厂商用例，本层只做
- *   （1）HID 报文进出，（2）厂商回调 → EVT_* 翻译；不改射频时序与跳频算法。
+ *   （1）HID 报文进出，（2）厂商回调 → core 模式事件；不改射频时序与跳频算法。
  */
 #include <string.h>
 
@@ -15,7 +15,6 @@
 #include "bridge_config.h"
 #include "bridge_types.h"
 #include "bridge_mode.h"
-#include "bridge_proto.h"
 #include "bridge_cfg.h"
 #include "bridge_log.h"
 
@@ -323,31 +322,14 @@ void bridge_ch58x_radio_hid_in(const uint8_t *payload, uint8_t len)
     }
 
 #if BRIDGE_BOARD_IS_DONGLE
-    /* Dongle：键盘经 2.4G 上报的 HID 报文 → USB HID 转发主机 */
+    /* 接收器：键盘经 2.4G 上报的 HID 报文 → USB HID 转发主机 */
     if (sdk_usb_hid_send(payload, len) != BRIDGE_OK) {
         LOG_W(BRIDGE_MOD_RADIO, "usb hid send failed len=%u", len);
     }
 #else
-    /* 键盘侧：射频收到的只有主机下发的 Output Report（LED 状态，1 字节） */
     if (len == BRIDGE_RADIO_LED_LEN) {
-        bridge_evt_leds(payload[0]);    /* 回传 SK32，由其驱动指示灯 */
         port_on_leds(payload[0]);
     }
-#endif
-}
-
-void bridge_ch58x_radio_host_in(uint8_t state)
-{
-    if (state != BRIDGE_HOST_AWAKE && state != BRIDGE_HOST_SUSPEND) {
-        return;
-    }
-
-#if BRIDGE_BOARD_IS_DONGLE
-    /* Dongle 侧主机电源状态由本地上报，键盘不会下发；忽略 */
-    (void)state;
-#else
-    /* 键盘侧：Dongle 转发的主机挂起/恢复 → 更新主机电源状态并上报 SK32 */
-    bridge_mode_set_host_awake(state == BRIDGE_HOST_AWAKE);
 #endif
 }
 
@@ -386,8 +368,10 @@ void bridge_ch58x_radio_tunnel_in(uint8_t kind, const uint8_t *payload, uint8_t 
     (void)kind;
     (void)sdk_usb_tunnel_send(payload, len);
 #else
-    /* 键盘侧：射频收到的透传 → 上报 SK32 */
-    bridge_evt_tunnel(kind, payload, len);
+    /* 键盘侧射频收到的透传已随键盘目标移除（改用 FR800x 模组方案） */
+    (void)kind;
+    (void)payload;
+    (void)len;
 #endif
 }
 
@@ -408,47 +392,16 @@ int port_set_name(uint8_t target, const uint8_t *name, uint8_t len)
     if (target == BRIDGE_NAME_TARGET_USB) {
         return sdk_usb_set_product_name(name, len);     /* 重建字符串描述符并重枚举 */
     }
-    return BRIDGE_ERR_UNSUPPORTED;      /* Dongle 无 BLE 广播 */
+    return BRIDGE_ERR_UNSUPPORTED;
 #else
     if (target == BRIDGE_NAME_TARGET_BLE) {
         return sdk_ble_set_adv_name(name, len);         /* 更新 Scan Response 名 */
     }
-    return BRIDGE_ERR_UNSUPPORTED;      /* 键盘侧 USB 名由 Dongle 负责（core 会中继） */
+    return BRIDGE_ERR_UNSUPPORTED;
 #endif
 }
 
 int port_set_usb_ids(uint16_t vid, uint16_t pid)
 {
-#if BRIDGE_BOARD_IS_DONGLE
     return sdk_usb_set_ids(vid, pid);
-#else
-    /* 键盘侧无 USB，但 BLE HOGP 的 VID/PID 取自 DIS 的 PnP ID 特征值：
-     * 一并写入，使主机/VIA 识别到与键盘定义一致的标识。
-     * 仍返回 UNSUPPORTED，让 core 把该命令中继给 Dongle 改写其 USB 描述符。 */
-    (void)sdk_ble_set_ids(vid, pid);
-    return BRIDGE_ERR_UNSUPPORTED;
-#endif
-}
-
-int port_radio_cfg_send(const uint8_t *frame, uint8_t len)
-{
-    if (frame == 0 || len == 0u) {
-        return BRIDGE_ERR_PARAM;
-    }
-#if BRIDGE_BOARD_IS_DONGLE
-    (void)frame;
-    (void)len;
-    return BRIDGE_ERR_UNSUPPORTED;      /* Dongle 是配置的接收端，无下游 */
-#else
-    return sdk_rf24_send_cfg(frame, len);   /* [CMD][payload...] → 2.4G 到 Dongle */
-#endif
-}
-
-/* Dongle：收到键盘中继的配置帧 → 本地生效（不回调 SK32） */
-void bridge_ch58x_radio_cfg_in(const uint8_t *payload, uint8_t len)
-{
-    if (payload == 0 || len < 1u) {
-        return;
-    }
-    (void)bridge_proto_apply_remote(payload[0], &payload[1], (uint8_t)(len - 1u));
 }

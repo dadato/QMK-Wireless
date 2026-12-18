@@ -1,5 +1,9 @@
 # FR2012A 迁移到厂商 SDK v2.2（FR8000U）—— 键盘模组 + 接收器
 
+> 状态说明（更新）：键盘模组目标已停用并移除，`bridge_fw` 现仅构建接收器。
+> 文中 `make keyboard CHIP=fr2012a` 等键盘侧验证项属历史记录，当前命令为
+> `make dongle CHIP=fr2012a`。
+
 ## 1. 目标与范围
 
 把 `wireless/bridge_fw/port/fr2012a` 从旧 SDK（`Dongle-TGK621-V1.0.0`）整体迁移到新 SDK

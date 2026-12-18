@@ -776,16 +776,19 @@ static void usb_ota_get_info(void)
 
 /* GET_DIAG2：2.4G 上行丢帧取证（32 位计数，不饱和/不回绕，适合 10 万帧长跑）。
  * 布局（usb_ota_reply 前置 1B status 之后）：[0..3]=ep3_pushed LE32
- * [4..7]=ep3_q_drop LE32 [8]=ep3_q_hwm u8 [9..12]=rf24_rx_overwrite LE32。 */
+ * [4..7]=ep3_q_drop LE32 [8]=ep3_q_hwm u8 [9..12]=rf24_rx_overwrite LE32
+ * [13..16]=hid_q_drop LE32（EP1/EP2 队满丢帧，追加字段，前 13B 布局不变）。 */
 static void usb_ota_get_diag2(void)
 {
     uint32_t pushed = 0u, qdrop = 0u;
     uint8_t  hwm = 0u;
     uint32_t ovw;
-    uint8_t  r[13];
+    uint32_t hdrop;
+    uint8_t  r[17];
 
     sdk_usb_ep3_stats(&pushed, &qdrop, &hwm);
-    ovw       = sdk_rf24_rx_overwrite();
+    ovw   = sdk_rf24_rx_overwrite();
+    hdrop = sdk_usb_hid_q_drop();
     r[0]  = (uint8_t)(pushed & 0xFFu);
     r[1]  = (uint8_t)((pushed >> 8) & 0xFFu);
     r[2]  = (uint8_t)((pushed >> 16) & 0xFFu);
@@ -799,6 +802,10 @@ static void usb_ota_get_diag2(void)
     r[10] = (uint8_t)((ovw >> 8) & 0xFFu);
     r[11] = (uint8_t)((ovw >> 16) & 0xFFu);
     r[12] = (uint8_t)((ovw >> 24) & 0xFFu);
+    r[13] = (uint8_t)(hdrop & 0xFFu);
+    r[14] = (uint8_t)((hdrop >> 8) & 0xFFu);
+    r[15] = (uint8_t)((hdrop >> 16) & 0xFFu);
+    r[16] = (uint8_t)((hdrop >> 24) & 0xFFu);
     usb_ota_reply(0u, r, (uint8_t)sizeof(r));
 }
 
@@ -1100,6 +1107,22 @@ int sdk_usb_hid_send(const uint8_t *d, uint8_t len)
     return usb_hid_push(d, len);
 }
 
+void port_hid_release_all(void)
+{
+    /* 断链/切模式/复位前的主机侧全键释放：每种报表类型各推一帧全 0。
+     * 未枚举或总线挂起时主机不接收报文，直接跳过（恢复后由状态同步兜底）。 */
+    static const uint8_t zeros[BRIDGE_REPORT_NKRO_LEN] = {0};
+
+    if (s_dev_config == 0u || sdk_usb_is_suspended()) {
+        return;
+    }
+    (void)usb_hid_push(zeros, BRIDGE_REPORT_KEYBOARD_LEN);
+    (void)usb_hid_push(zeros, BRIDGE_REPORT_NKRO_LEN);
+    (void)usb_hid_push(zeros, BRIDGE_REPORT_CONSUMER_LEN);
+    (void)usb_hid_push(zeros, BRIDGE_REPORT_MOUSE_LEN);
+    (void)usb_hid_push(zeros, BRIDGE_REPORT_SYSTEM_LEN);
+}
+
 bool sdk_usb_is_configured(void)
 {
     return (s_dev_config != 0u);
@@ -1171,6 +1194,13 @@ void sdk_usb_ep3_stats(uint32_t *pushed, uint32_t *q_drop, uint8_t *hwm)
     if (pushed != 0) { *pushed = s_ep3_pushed; }
     if (q_drop != 0) { *q_drop = s_ep3_q_drop; }
     if (hwm != 0)    { *hwm    = s_ep3_q_hwm; }
+}
+
+/* HID（EP1/EP2）队满丢帧累计：主机取走速率低于上报速率时为“真丢”，
+ * 与射频侧 rx_overwrite 一起构成「主机侧丢键」的取证链。 */
+uint32_t sdk_usb_hid_q_drop(void)
+{
+    return s_hid_q_drop;
 }
 
 /* ============================ 运行时改 USB 标识（CMD_SET_NAME / CMD_SET_USB_ID） ============================ */

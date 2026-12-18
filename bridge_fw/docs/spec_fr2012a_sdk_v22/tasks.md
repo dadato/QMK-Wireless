@@ -1,5 +1,8 @@
 # Tasks —— FR2012A 迁移到 SDK v2.2
 
+> 历史记录：本文中的 `make keyboard CHIP=fr2012a` 对应已移除的键盘模组目标；
+> 当前仅保留接收器，验证命令为 `make dongle CHIP=fr2012a`。
+
 对应规格：[spec.md](spec.md)
 
 ## T1 替换厂商 SDK

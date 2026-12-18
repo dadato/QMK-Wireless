@@ -12,6 +12,24 @@
 
 #include "bridge_config.h"
 
+#define FR_FRAME_MAX 64u
+#define FR_FRAME_HID 0x21u
+#define FR_FRAME_RAW 0x27u
+#define FR_FRAME_LED 0x25u
+#define FR_FRAME_STATUS 0x20u
+
+static inline uint32_t bridge_fr_frame_crc(const uint8_t *data, uint8_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    while (len-- != 0u) {
+        crc ^= *data++;
+        for (uint8_t bit = 0u; bit < 8u; bit++) {
+            crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 /* ---------------- 连接状态（BLE 适配层维护，port 层查询） ---------------- */
 void bridge_fr2012a_set_connected(bool on);
 bool bridge_fr2012a_connected(void);

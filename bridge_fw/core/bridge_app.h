@@ -11,10 +11,7 @@
 
 void     bridge_app_init(void);
 
-/* 执行一次主循环体（协议收帧、心跳、模式/电量轮询、排队重发） */
+/* 执行一次主循环体（模式/电量轮询） */
 void     bridge_app_poll(void);
-
-/* 中断/事件侧入口：若有字节到达，由 port 层把字节喂给 core 后调用 */
-void     bridge_app_on_uart_rx(void);
 
 #endif /* BRIDGE_APP_H */

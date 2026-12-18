@@ -14,24 +14,14 @@
 /* HID OTA GET_INFO 回读的数值版本（u16，供上位机比对）；与 BRIDGE_FW_VERSION 同步维护 */
 #define BRIDGE_FW_REV                0x0001u
 
-/* ---------------- 桥↔SK32 串口（D2 / D14） ---------------- */
-#define BRIDGE_UART_BAUD             921600u
+/* ---------------- 数据面缓冲 / HID ---------------- */
 #define BRIDGE_MAX_PAYLOAD           64
-/* 921600 时序约束：16B 帧占线约 174µs（10 bit/B）；5ms 为兼容低速/主控
- * 帧间处理开销的保守上界，不随波特率下调。 */
-#define BRIDGE_FRAME_MIN_GAP_MS      5u
 #define BRIDGE_TX_LATEST_ONLY        1
 #define BRIDGE_HID_DEDUP             1
 
-/* ---------------- 协议超时 ---------------- */
-#define BRIDGE_PING_PERIOD_MS        1000u
-#define BRIDGE_LINK_LOST_CNT         3u
+/* ---------------- 超时 ---------------- */
 #define BRIDGE_IDLE_TO_SLEEP_S       30u
 #define BRIDGE_PAIR_TIMEOUT_S        60u
-#define BRIDGE_RX_HALF_FRAME_MS      5u
-#define BRIDGE_ACK_TIMEOUT_MS        300u
-#define BRIDGE_ACK_MAX_RETRY         3u
-#define BRIDGE_CRC_ERR_MAX           10u
 
 /* ---------------- 看门狗（M6） ----------------
  * CH58x WDOG 计数 = Fsys/131072（60MHz → 1 count ≈ 2.185ms，8bit），
@@ -44,38 +34,13 @@
 #endif
 
 /* ---------------- 浅睡（IDLE，保持链路） ----------------
- * 主循环空闲时的有界休眠窗口：链路保持（射频中断唤醒），串口数据由
- * RXD1 下降沿 GPIO 唤醒（sdk_uart1_rx_wake_enable）。
+ * 主循环空闲时的有界休眠窗口。接收器恒禁睡（见 port/ch58x），
  * 深睡（MODE_SLEEP，射频关闭、1s 窗口）另见 BRIDGE_IDLE_TO_SLEEP_S。 */
 #define BRIDGE_SHALLOW_SLEEP_MS      20u
 
-/* ---------------- 接收活动后保持清醒（方案 A） ----------------
- * LIGHT sleep 会停 Fsys → UART1 波特率时钟停，睡眠期间不采样；RXD1 下降沿
- * 只能把内核从 Sleep 唤醒，无法保回**唤醒延迟内已过去的帧首字节**（@921600
- * 单字节 ≈10.9µs），故浅睡期间进入的帧整帧丢失（实测命中率约 0.4%~1%）。
- * 对策：一旦检测到接收活动（RXD1 唤醒事件或收到合法帧），在此时长内禁止
- * 睡眠（浅睡 + 深睡），让主机连续帧得以完整收下——即"break-in 后保持清醒"。
- * 取值必须 > BRIDGE_PING_PERIOD_MS（1000ms）：SK32 主机按 1s 周期发 CMD_PING，
- * 若窗口小于心跳周期，则每次唤醒后都会在下一个 PING 到达前重新入睡，PING 的
- * 帧首字节永远丢失 → 对端 PING 永远收不到 → 链路永远无法恢复（自锁死）。
- * 1500ms 覆盖 1s 心跳 + 抖动与帧间隔背压。 */
-#define BRIDGE_RX_HOLD_AWAKE_MS      1500u
-
-/* ---------------- 睡眠窗口后的强制清醒监听窗口 ----------------
- * 每次睡眠（浅睡/深睡）结束后，无论 RXD1 唤醒标志是否置位，都必须再保持清醒
- * 至少该时长才允许下一次进睡。
- * 原因：RXD1 下降沿唤醒存在"唤醒延迟"（GPIO 唤醒 Long_Delay ≈ 3590 cycles），
- * 睡眠期间进入的帧首字节在唤醒延迟内即被丢掉 → 收不到完整帧；若此时唤醒标志
- * 也未置位（ISR 未服务/边沿太窄），rx_gap 不回落 → 设备立刻再睡 → 主机帧永远
- * 落在睡眠窗口里 → 自锁死（实测清醒占空比 <1%，应答率 0%）。
- * 强制监听窗口保证：主机只要在重发（无论是否被 GPIO 唤醒），总会有一次完整帧
- * 落在 UART 已上电的窗口内，从而刷新 BRIDGE_RX_HOLD_AWAKE_MS 并解除自锁。
- * 取值须 ≥ 921600 下一整帧占线时长（8+64=72B ≈ 0.78ms）并留余量。 */
-#define BRIDGE_POST_SLEEP_LISTEN_MS  40u
-
-/* ---------------- 键盘侧 UART OTA（WCH IAP 分区） ----------------
+/* ---------------- 固件升级（接收器 USB HID OTA，WCH IAP 分区） ----------------
  * 分区与标志位布局见 port/ch58x/bridge_ota_layout.h（ImageA/ImageB/ImageIAP）。
- * 镜像上限 = ImageB 暂存区大小（216K）；FW_DATA 单帧净荷 = 64B 帧 - 4B offset。 */
+ * 镜像上限 = ImageB 暂存区大小（216K）；单块净荷见 bridge_ota.h。 */
 #define BRIDGE_FW_MAX_LEN            (216u * 1024u)
 #define BRIDGE_FW_CHUNK_MAX          60u
 
@@ -108,10 +73,6 @@
 #define BRIDGE_LOG_BAUD              921600u
 #define BRIDGE_LOG_BUF_SIZE          256
 
-/* ---------------- 缓冲 ---------------- */
-#define BRIDGE_RX_RING_SIZE          300
-#define BRIDGE_TX_RING_SIZE          96
-
 /* ---------------- 应用 NV 全槽分配（port 层 4KB = 64 槽 × 64B） ----------------
  *   1..3    配置 / 名称 / 2.4G 绑定记录（bridge_cfg / bridge_rf24pair）
  *   4       多主机槽索引表（bridge_ble_multihost.h）
@@ -129,7 +90,7 @@
 #define BRIDGE_NV_UNITS_PER_SLOT     (BRIDGE_NV_SLOT_SIZE / BRIDGE_NV_UNIT)
 #define BRIDGE_NV_USER_UNITS         ((BRIDGE_NV_SNV_LO - BRIDGE_NV_USER_BASE) * BRIDGE_NV_UNITS_PER_SLOT)
 
-/* ---------------- 可改写名称 / USB 标识（CMD_SET_NAME / CMD_SET_USB_ID） ----------------
+/* ---------------- 可改写名称 / USB 标识（NV 持久化） ----------------
  * 名称单独占一个 NV 槽（见 bridge_cfg.c）。
  * 上限取 21：BLE 侧受 GAP_DEVICE_NAME_LEN(=21) 约束（GGS 设备名与广播内
  * 完整本地名同源），且广播包内 flags(3)+appearance(4)+名结构(2+N) 不超过
@@ -161,9 +122,6 @@
 /* ---------------- 编译期自检 ---------------- */
 #if BRIDGE_MAX_PAYLOAD > 64
 #error "BRIDGE_MAX_PAYLOAD 不得超过 64"
-#endif
-#if BRIDGE_FRAME_MIN_GAP_MS < 5
-#error "D14：两帧最小间隔不得小于 5ms（921600 下 16B 帧占线约 174µs）"
 #endif
 #if defined(BRIDGE_LOG_ENABLE) && BRIDGE_LOG_ENABLE && (BRIDGE_LOG_LEVEL > 4)
 #error "BRIDGE_LOG_LEVEL 取值 0..4"

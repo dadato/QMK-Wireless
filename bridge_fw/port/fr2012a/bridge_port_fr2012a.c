@@ -12,103 +12,13 @@
 #include "bridge_usb_fr2012a.h"
 #include "bridge_fr2012a.h"
 #include "bridge_config.h"
-#include "bridge_ringbuf.h"
 #include "bridge_log.h"
 #include "bridge_types.h"
 #include "bridge_mode.h"
-#include "bridge_proto.h"
 #include "bridge_app.h"
 #include "bridge_board.h"
 
 #define BRIDGE_MOD_PORT "port"
-
-/* ============================ UART0 数据面 ============================ */
-
-static uint8_t          s_tx_buf[BRIDGE_TX_RING_SIZE];
-static bridge_ringbuf_t s_tx;
-
-void port_uart_init(uint32_t baudrate)
-{
-    bridge_ringbuf_init(&s_tx, s_tx_buf, (uint16_t)sizeof(s_tx_buf));
-#if !BRIDGE_BOARD_IS_DONGLE
-    sdk_data_uart_mux(BRIDGE_PIN_UART_RX_PORT, BRIDGE_PIN_UART_RX_NUM,
-                      BRIDGE_PIN_UART_TX_PORT, BRIDGE_PIN_UART_TX_NUM);
-    sdk_data_uart_init(baudrate);
-    LOG_I(BRIDGE_MOD_PORT, "uart0 %.0lu 8N1 (rx=%c%u tx=%c%u)",
-          (unsigned long)baudrate,
-          BRIDGE_PIN_UART_RX_PORT, BRIDGE_PIN_UART_RX_NUM,
-          BRIDGE_PIN_UART_TX_PORT, BRIDGE_PIN_UART_TX_NUM);
-#else
-    (void)baudrate;
-    LOG_I(BRIDGE_MOD_PORT, "uart0 disabled (dongle uses usb path)");
-#endif
-}
-
-/* 主循环把软件环灌入硬件 FIFO（不阻塞） */
-static void port_uart_tx_drain(void)
-{
-#if !BRIDGE_BOARD_IS_DONGLE
-    uint8_t guard = 64u;
-    uint8_t b;
-
-    while ((bridge_ringbuf_count(&s_tx) > 0u) && (guard-- > 0u)) {
-        if (!bridge_ringbuf_pop(&s_tx, &b)) {
-            break;
-        }
-        if (!sdk_data_uart_write_byte(b)) {
-            LOG_W(BRIDGE_MOD_PORT, "uart0 tx stalled, drop 1B");
-            break;
-        }
-    }
-#endif
-}
-
-void port_uart_write(const uint8_t *data, uint16_t len)
-{
-    if (data == 0 || len == 0u) {
-        return;
-    }
-#if BRIDGE_BOARD_IS_DONGLE
-    return;
-#else
-    uint16_t n = bridge_ringbuf_write(&s_tx, data, len);
-    if (n < len) {
-        LOG_W(BRIDGE_MOD_PORT, "tx ring full, drop %u/%u",
-              (unsigned)(len - n), len);
-    }
-#endif
-}
-
-bool port_uart_tx_busy(void)
-{
-#if BRIDGE_BOARD_IS_DONGLE
-    return false;
-#else
-    return (bridge_ringbuf_count(&s_tx) > 0u) || !sdk_data_uart_tx_empty();
-#endif
-}
-
-void port_uart_tx_flush(void)
-{
-#if !BRIDGE_BOARD_IS_DONGLE
-    for (uint8_t i = 0u; i < 200u; i++) {
-        port_uart_tx_drain();
-        if (!port_uart_tx_busy()) {
-            return;
-        }
-        sdk_delay_ms(1u);
-    }
-#endif
-}
-
-void port_uart_irq_enable(bool en)
-{
-#if !BRIDGE_BOARD_IS_DONGLE
-    sdk_data_uart_irq_enable(en);
-#else
-    (void)en;
-#endif
-}
 
 /* ============================ 时间 ============================ */
 
@@ -368,13 +278,6 @@ bool port_is_dongle(void)
     return BRIDGE_BOARD_IS_DONGLE != 0;
 }
 
-int port_radio_cfg_send(const uint8_t *frame, uint8_t len)
-{
-    (void)frame;
-    (void)len;
-    return BRIDGE_ERR_UNSUPPORTED;
-}
-
 int port_chip_get_mac(uint8_t mac[6])
 {
     return (sdk_mac_get(mac) == 0) ? BRIDGE_OK : BRIDGE_ERR_IO;
@@ -432,7 +335,7 @@ void port_reset(void)
 
 void port_on_leds(uint8_t led_state)
 {
-    /* 键盘侧 LED 由 SK32 驱动；Dongle 的 LED 在 port_gpio_set_link 处理 */
+    /* 接收器 LED 在 port_gpio_set_link 处理，这里无需额外动作 */
     (void)led_state;
 }
 
@@ -440,8 +343,7 @@ void port_on_leds(uint8_t led_state)
 
 void bridge_chip_poll(void)
 {
-    /* 串口 TX 排空 → BLE 链路维护 → USB(Dongle) → core 主循环 */
-    port_uart_tx_drain();
+    /* BLE 链路维护 → USB(Dongle) → core 主循环 */
     bridge_fr_ble_poll();
 #if BRIDGE_BOARD_IS_DONGLE
     bridge_usb_fr2012a_poll();
@@ -469,7 +371,12 @@ void bridge_fr2012a_radio_evt(uint8_t evt)
         (evt != BRIDGE_RADIO_EVT_DISCONNECTED) && (evt != BRIDGE_RADIO_EVT_PAIR_FAILED)) {
         return;
     }
-    /* core 的模式状态机负责防卡键（断链先 release_all）与 EVT_STATE 上报 */
+#if BRIDGE_BOARD_IS_DONGLE
+    if (evt == BRIDGE_RADIO_EVT_DISCONNECTED) {
+        /* core只清自身无线缓存，端口直送USB的报告须在本地清键。 */
+        bridge_usb_fr2012a_link_disconnected();
+    }
+#endif
     bridge_mode_on_radio_event(evt);
 }
 
@@ -480,14 +387,52 @@ void bridge_fr2012a_hid_in(const uint8_t *payload, uint8_t len)
     }
 
 #if BRIDGE_BOARD_IS_DONGLE
-    /* 接收器：键盘上报的 HID 报文 → USB HID 转发主机 */
-    if (bridge_usb_fr2012a_send(payload, len) != BRIDGE_OK) {
-        LOG_W(BRIDGE_MOD_PORT, "usb hid send failed len=%u", len);
+    uint8_t size;
+    uint32_t crc;
+    if (len < 10u || len > FR_FRAME_MAX || payload[0] != 0xD3u ||
+        payload[1] != 0x91u || payload[2] != 3u) {
+        return;
+    }
+    size = payload[5];
+    if ((uint16_t)size + 10u != len) {
+        return;
+    }
+    crc = bridge_fr_frame_crc(payload + 2, size + 4u);
+    for (uint8_t i = 0; i < 4u; i++) {
+        if (payload[6u + size + i] != (uint8_t)(crc >> (8u * i))) {
+            return;
+        }
+    }
+    switch (payload[3]) {
+    case FR_FRAME_HID:
+        if (size >= 3u && payload[7] == 0u && payload[8] == size - 3u) {
+            int result = bridge_usb_fr2012a_send_report(payload[6], payload + 9, payload[8]);
+            if (result != BRIDGE_OK) {
+                LOG_W(BRIDGE_MOD_PORT, "wire HID rejected rid=%u len=%u result=%d", payload[6], payload[8], result);
+            }
+        } else {
+            LOG_W(BRIDGE_MOD_PORT, "wire HID invalid flags or length");
+        }
+        break;
+    case FR_FRAME_RAW:
+        if (size == 32u) {
+            int result = bridge_usb_fr2012a_raw_in(payload + 6, size);
+            if (result != BRIDGE_OK) {
+                LOG_W(BRIDGE_MOD_PORT, "wire Raw rejected result=%d", result);
+            }
+        }
+        break;
+    case FR_FRAME_STATUS:
+        if (size == 8u && payload[10] <= 100u) {
+            LOG_I(BRIDGE_MOD_PORT, "peer battery=%u state=%u", payload[10], payload[11]);
+        }
+        break;
+    default: break;
     }
 #else
-    /* 键盘侧：主机下发的 Output Report（LED，1 字节）→ 回传 SK32 */
+    /* 键盘侧主机 Output Report 路径已随键盘目标移除 */
+    (void)payload;
     if (len == 1u) {
-        bridge_evt_leds(payload[0]);
         port_on_leds(payload[0]);
     }
 #endif
@@ -503,12 +448,9 @@ void bridge_fr2012a_link_rx(const uint8_t *payload, uint8_t len)
     /* 接收器是下行帧的发起方，不处理对端下行帧 */
     bridge_fr2012a_hid_in(payload, len);
 #else
-    /* 私有桥下行帧：[0x01][leds] / [0x02][host_power] */
-    if ((len == 2u) && (payload[0] == 0x01u)) {
-        bridge_fr2012a_hid_in(&payload[1], 1u);
-    } else if ((len == 2u) && (payload[0] == 0x02u)) {
-        bridge_mode_set_host_awake(payload[1] != 0u);
-    }
+    /* 本基线键盘端私有服务不接收旧式下行协议。 */
+    (void)payload;
+    (void)len;
 #endif
 }
 

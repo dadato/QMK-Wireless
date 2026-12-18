@@ -137,13 +137,13 @@ int      sdk_rf24_pair_start(void);
 int      sdk_rf24_pair_stop(void);            /* 停配对窗口的周期重发 */
 int      sdk_rf24_unpair(void);
 int      sdk_rf24_set_report_period_ms(uint16_t ms);
-int      sdk_rf24_send_cfg(const uint8_t *d, uint8_t len); /* 配置中继（键盘 → Dongle） */
 int      sdk_rf24_send_pair(const uint8_t *d, uint8_t len); /* 配对帧（Dongle 应答） */
 int      sdk_rf24_send_host(uint8_t state);   /* 主机电源状态（Dongle → 键盘，BRIDGE_HOST_*） */
 uint8_t  sdk_rf24_protocol_ver(void);
-/* 建链取证快照（24B，仅诊断用）：[0]=up [1]=conn [2]=bound [3]=tx_busy [4]=tx_q_cnt
- * [5]=hb_miss [6..7]=report_period LE16，随后 8 个 LE16 计数依次为
- * tx_submit_ok/tx_submit_fail/tx_done_ok/tx_done_fail/tx_drop/rx_any/rx_pair/rx_data_bad。*/
+/* 建链取证快照（42B，仅诊断用）：[0]=up [1]=conn [2]=bound [3]=tx_busy [4]=tx_q_cnt
+ * [5]=距最近有效帧的静默秒数（饱和） [6..7]=report_period LE16，随后 8 个 LE16 计数依次为
+ * tx_submit_ok/tx_submit_fail/tx_done_ok/tx_done_fail/tx_drop/rx_any/rx_pair/rx_data_bad；
+ * [24..27]=tx_drop LE32 [28..31]=rx_overwrite LE32 [32]=conn [33]=静默秒 [34..37]=last_rx_ms LE32。*/
 int      sdk_rf24_diag(uint8_t *out, uint8_t *out_len);
 /* 接收邮箱覆写（静默丢帧）累计次数（32 位，供 Dongle OTA GET_DIAG2 读取）。 */
 uint32_t sdk_rf24_rx_overwrite(void);
@@ -160,6 +160,8 @@ int      sdk_usb_tunnel_send(const uint8_t *d, uint8_t len);
 /* EP3 上行软件队列取证计数：入队总数 / 队满丢帧 / 队列占用高水位（任一指针可为 NULL）。
  * 高水位 ≥2 即证明曾有「上一包未被主机取走又来一帧」——旧实现会在此静默丢帧。 */
 void     sdk_usb_ep3_stats(uint32_t *pushed, uint32_t *q_drop, uint8_t *hwm);
+/* HID（EP1/EP2）队满丢帧累计（32 位）：主机取走速率低于上报速率时为“真丢”。 */
+uint32_t sdk_usb_hid_q_drop(void);
 
 /* USB 远程唤醒（2.4G Dongle → 主机）：主机关闭 USB 前会先下发
  * SET_FEATURE(DEVICE_REMOTE_WAKEUP)；挂起期间收到键盘报文且已获许可时，

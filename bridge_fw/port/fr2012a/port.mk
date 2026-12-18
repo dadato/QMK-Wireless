@@ -6,7 +6,7 @@
 #
 # 工具链：arm-none-eabi-（Arm GNU Toolchain，本机默认装在
 #   C:\ChibiStudio\tools\GNU Tools ARM Embedded\11.3 2022.08\bin）
-#   命令行覆盖示例：make keyboard CHIP=fr2012a CROSS=/d/gcc-arm/bin/arm-none-eabi-
+#   命令行覆盖示例：make dongle CHIP=fr2012a CROSS=/d/gcc-arm/bin/arm-none-eabi-
 #
 # 厂商 SDK 目录（可覆盖）：wireless/vendor/FREQCHIP/FR8000U-SDK-v2.2
 #   components/driver            外设驱动 + USB 栈（driver_pmu/gpio/uart_ex/flash、
@@ -33,9 +33,9 @@ CHIP_CDEFS   := -DFLASH_CAPACITY=0x00080000
 # 角色入口：厂商 ROM 的 main() 调用 user_main()，故不用 app/main.c
 CHIP_APP_MAIN := $(ROOT)/port/fr2012a/bridge_fr2012a_boot.c
 
-# 板级头：本芯片把 keyboard/dongle 的 bridge_board.h 放在 port/fr2012a/board/ 下，
-# 必须排在 -Iapp/$(TARGET) 之前，避免误用 CH58x 的同名板级头。
-CHIP_INCS := -I$(ROOT)/port/fr2012a/board/$(TARGET)
+# 板级头：本芯片把 dongle 的 bridge_board.h 放在 port/fr2012a/board/dongle 下，
+# 必须排在 -Iapp/dongle 之前，避免误用 CH58x 的同名板级头。
+CHIP_INCS := -I$(ROOT)/port/fr2012a/board/dongle
 
 # 输出目录后缀：与 ch58x 的 build/<target>/ 分开，避免不同架构目标文件混用
 CHIP_OUT_SUFFIX := -fr2012a
@@ -53,16 +53,10 @@ CHIP_SDK_SRC := $(FR_COMP)/driver/driver_pmu.c \
                 $(FR_COMP)/modules/common/src/co_log.c \
                 $(FR_COMP)/toolchain/gcc/boot_vectors.c
 
-# 角色相关
-ifeq ($(TARGET),dongle)
-# 接收器：SDK 的 USB 设备栈 + 本工程的复合 HID 描述符实现
+# 角色相关（仅接收器）：SDK 的 USB 设备栈 + 本工程的复合 HID 描述符实现
 CHIP_SDK_SRC += $(FR_COMP)/driver/usb_core.c \
                 $(FR_COMP)/driver/usb_dev.c \
                 $(ROOT)/port/fr2012a/usb/usb_hid_user.c
-else
-# 模组：HOGP HID 服务（键盘 / 多媒体 / 鼠标报表）
-CHIP_SDK_SRC += $(ROOT)/port/fr2012a/hid/hid_service.c
-endif
 
 CHIP_SDK_LIBS := $(FR_COMP)/ble/library/libfr800x_stack.a
 

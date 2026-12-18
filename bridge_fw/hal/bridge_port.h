@@ -10,17 +10,6 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* ---------------- 串口（桥数据面 UART1） ---------------- */
-void     port_uart_init(uint32_t baudrate);
-/* 非阻塞写：拷入 TX 环，满则丢弃多余字节（配合 core 的背压策略） */
-void     port_uart_write(const uint8_t *data, uint16_t len);
-bool     port_uart_tx_busy(void);
-/* 阻塞排空：把软件 TX 环灌入硬件 FIFO 并等待其发完（带上限）。
- * 仅用于"应答后立即复位/重启"的路径，确保已排入软件环的帧真正上线。 */
-void     port_uart_tx_flush(void);
-/* 由 ISR 调用（目标侧）；主机侧由测试直接调用 core 的 bridge_uart_isr_feed */
-void     port_uart_irq_enable(bool en);
-
 /* ---------------- 时间 ---------------- */
 uint32_t port_millis(void);
 void     port_delay_ms(uint32_t ms);
@@ -70,41 +59,43 @@ int      port_ble_slots(uint8_t out[5]);
  * 板级决定出口：键盘侧经射频送到 Dongle/手机；Dongle 侧经 USB 送给上位机。 */
 int      port_tunnel_send(uint8_t kind, const uint8_t *payload, uint8_t len);
 
-/* ---------------- 名称 / USB 标识（CMD_SET_NAME / CMD_SET_USB_ID） ----------------
- * target = BRIDGE_NAME_TARGET_*。本板无法生效的 target 返回 BRIDGE_ERR_UNSUPPORTED，
- * 由 core 决定是否经 2.4G 中继给 Dongle（键盘侧改 Dongle USB 名 / VID-PID）。 */
+/* ---------------- HID（接收器 → 主机） ----------------
+ * 断链 / 切模式 / USB 复位前由 core 调用：所有报表类型各推一帧全 0，防主机卡键。
+ * 键盘侧无此方向（其 HID 走射频），实现为空。 */
+void     port_hid_release_all(void);
+
+/* ---------------- 名称 / USB 标识 ----------------
+ * target = BRIDGE_NAME_TARGET_*。本板无法生效的 target 返回 BRIDGE_ERR_UNSUPPORTED。 */
 int      port_set_name(uint8_t target, const uint8_t *name, uint8_t len);
 int      port_set_usb_ids(uint16_t vid, uint16_t pid);
 
-/* 本板是否为 USB 接收器（Dongle）：决定配置命令本地生效还是中继 */
+/* 本板是否为 USB 接收器（Dongle） */
 bool     port_is_dongle(void);
-
-/* 配置中继（仅键盘侧有意义）：帧 = [CMD][payload...]，经 2.4G 送 Dongle */
-int      port_radio_cfg_send(const uint8_t *frame, uint8_t len);
 
 /* ---------------- 芯片信息 / SRRC 定频 ---------------- */
 int      port_chip_get_mac(uint8_t mac[6]);
 int      port_radio_test_mode(uint8_t mode, uint8_t channel, uint8_t power);
 
-/* ---------------- 固件升级（键盘侧 UART OTA，WCH IAP 分区） ----------------
- * 由 core/bridge_ota.c 状态机驱动；Dongle 侧 port_fw_begin 返回 UNSUPPORTED。 */
+/* ---------------- 固件升级（接收器 USB HID OTA，WCH IAP 分区） ----------------
+ * 由 core/bridge_ota.c 状态机驱动（接收器经 USB HID 收包写 Stage）。
+ * 无常驻 BOOT 的平台（fr2012a v1）port_fw_begin 返回 UNSUPPORTED。 */
 int      port_fw_begin(uint32_t total_len);                       /* 校验长度、准备暂存区 */
 int      port_fw_write(uint32_t offset, const uint8_t *d, uint16_t len); /* 顺序写（4 对齐） */
 void     port_fw_finish(uint16_t crc);   /* 写升级标志（IAP）+ 复位，正常不复返 */
 void     port_fw_abort(void);            /* 放弃（暂存区残留由下次 begin 覆盖） */
 
-/* ---------------- 日志（独立 UART0，严禁走 UART1） ---------------- */
+/* ---------------- 日志（独立 UART，仅 TX） ---------------- */
 void     port_log_write(const char *s, uint16_t len);
 
 /* ---------------- GPIO ---------------- */
 void     port_gpio_init(void);
 void     port_gpio_set_wake(bool active);
-/* 链路指示：仅 Dongle 的 LED_STAT 有效；键盘侧无该信号（空实现）。 */
+/* 链路指示：LED_STAT */
 void     port_gpio_set_link(bool connected);
 
 /* ---------------- 电源 / 检测 ----------------
  * 本板不接电池 ADC 与充电检测线：电量百分比与充电状态只由
- * CMD_SET_BATTERY(0x1C) 命令输入（见 core/bridge_power.c）。 */
+ * bridge_power_set_external() 输入（见 core/bridge_power.c）。 */
 bool     port_vbus_present(void);
 
 /* ---------------- 系统控制 ---------------- */

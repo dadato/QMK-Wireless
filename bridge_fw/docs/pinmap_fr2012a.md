@@ -2,7 +2,7 @@
 
 > 芯片：FreqChip FR2012A（FR800x 系列，ARM Cortex-M3）
 > 厂商资料：`wireless/vendor/FREQCHIP/FR8000U-SDK-v2.2`（厂商 SDK v2.2 / FR8000U）
-> 构建：`make keyboard CHIP=fr2012a` / `make dongle CHIP=fr2012a`
+> 构建：`make dongle CHIP=fr2012a`（键盘侧模组已移除，仅保留接收器）
 >
 > **引脚为初版默认值，投板前须对照 `FR201x-U_GPIO复用功能表` 与 EVB 原理图核对。**
 
@@ -134,15 +134,12 @@ SK32 通过桥协议下发后立即生效并重新枚举：
 ## 6. 构建与产物
 
 ```bash
-make keyboard CHIP=fr2012a       # 模组
 make dongle   CHIP=fr2012a       # 接收器
-make both     CHIP=fr2012a
 make images   CHIP=fr2012a       # v1 无常驻 BOOT：只构建 App
 ```
 
 | 产物 | 路径 |
 | --- | --- |
-| 模组 | `build/keyboard-fr2012a/bridge_keyboard.{elf,hex,bin}` |
 | 接收器 | `build/dongle-fr2012a/bridge_dongle.{elf,hex,bin}` |
 
 工具链默认 `arm-none-eabi-`（本机 `C:\ChibiStudio\tools\GNU Tools ARM Embedded\11.3 2022.08\bin`），
