@@ -1,10 +1,10 @@
 /* 芯片适配层（port/fr2012a）对上层暴露的**唯一**入口。
  *
- * 与 port/ch58x/bridge_chip.h 同名同签名，因此 app/、core/、web/ 均无需改动：
+ * 芯片适配层对上层暴露的**唯一**入口；app/、core/、web/ 均不感知芯片差异：
  *
  *   app/main.c（或本端口自带的 user_main）──bridge_chip.h──► port/fr2012a ──► core/
  *
- * FR2012A（FreqChip FR800x，Cortex-M3）与 CH58x 的差异只在 port 层：
+ * FR2012A（FreqChip FR800x，Cortex-M3）实现要点：
  *   - 厂商 ROM 启动流程要求用户实现 `user_main()`（而非 `main()`），
  *     由 port/fr2012a/bridge_fr2012a_boot.c 提供；
  *   - BLE 协议栈是闭源库 libfr800x_stack.a，需 jump_table 段描述镜像与栈顶；

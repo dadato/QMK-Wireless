@@ -1,5 +1,7 @@
 # CH582F OTA 升级 Web 应用 —— 规格文档
 
+> **历史文档（CH582F / AA55 / CRC16）**：当前 FR2012A 实现已切换为统一 v3 帧与标准 CRC32，OTA 镜像与 BOOT 元数据同样使用 CRC32，BOOT 版本要求 ≥ v0.3.0。现行实现请以 [README.md](README.md)、[模组协议](../../docs/module/protocol.md) 与 [web/ota/js](js/) 为准；本文仅保留早期 CH582F 设计记录。
+
 | 项目 | 内容 |
 | --- | --- |
 | 文档 | OTA 升级 Web 应用规格（含通讯协议） |

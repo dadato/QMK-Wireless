@@ -1,7 +1,7 @@
 # FR2012A 端口（port/fr2012a）引脚与构建说明
 
 > 芯片：FreqChip FR2012A（FR800x 系列，ARM Cortex-M3）
-> 厂商资料：`wireless/vendor/FREQCHIP/FR8000U-SDK-v2.2`（厂商 SDK v2.2 / FR8000U）
+> 厂商资料：`wireless/vendor/FREQCHIP/sdk_v2.2/fr8000u-customer`（厂商 SDK v2.2 / FR8000U）
 > 构建：`make dongle CHIP=fr2012a`（键盘侧模组已移除，仅保留接收器）
 >
 > **引脚为初版默认值，投板前须对照 `FR201x-U_GPIO复用功能表` 与 EVB 原理图核对。**
@@ -51,7 +51,7 @@
 | DBG_TX | PA1 | 输出 | UART0_TXD，仅日志发送 |
 
 USB 标识（可在运行时改）：`port/fr2012a/board/dongle/bridge_board.h` 里的
-`BRIDGE_USB_VID`/`BRIDGE_USB_PID`（默认 `0x0194`/`0x0463`）只是 **NV 首次初始化的默认值**。
+`BRIDGE_USB_VID`/`BRIDGE_USB_PID`（默认 `0x3A27`/`0xFFC1`）只是 **NV 首次初始化的默认值**。
 
 SK32 通过桥协议下发后立即生效并重新枚举：
 

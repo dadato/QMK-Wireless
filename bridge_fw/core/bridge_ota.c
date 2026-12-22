@@ -1,12 +1,12 @@
 #include "bridge_ota.h"
-#include "bridge_crc16.h"
+#include "bridge_crc32.h"
 #include "bridge_port.h"
 
 static bool     s_active;
 static uint32_t s_total;
 static uint32_t s_written;
-static uint16_t s_crc_exp;
-static uint16_t s_crc_run;
+static uint32_t s_crc_exp;
+static uint32_t s_crc_run;
 
 static uint32_t rd_u32(const uint8_t *p)
 {
@@ -18,7 +18,7 @@ int bridge_ota_begin(const uint8_t *payload, uint8_t len)
 {
     uint32_t total;
 
-    if (payload == 0 || len != 6u) {
+    if (payload == 0 || len != 8u) {
         return BRIDGE_ERR_PARAM;
     }
     total = rd_u32(payload);
@@ -36,8 +36,8 @@ int bridge_ota_begin(const uint8_t *payload, uint8_t len)
 
     s_total   = total;
     s_written = 0u;
-    s_crc_run = 0xFFFFu;
-    s_crc_exp = (uint16_t)((uint16_t)payload[4] | ((uint16_t)payload[5] << 8));
+    s_crc_run = 0xFFFFFFFFu;
+    s_crc_exp = rd_u32(&payload[4]);
     s_active  = true;
     return BRIDGE_OK;
 }
@@ -46,7 +46,6 @@ int bridge_ota_data(const uint8_t *payload, uint8_t len)
 {
     uint32_t off;
     uint8_t  dlen;
-    uint16_t i;
     int      rc;
 
     if (!s_active) {
@@ -76,9 +75,7 @@ int bridge_ota_data(const uint8_t *payload, uint8_t len)
         return rc;
     }
 
-    for (i = 0u; i < dlen; i++) {
-        s_crc_run = bridge_crc16_update(s_crc_run, payload[4u + i]);
-    }
+    s_crc_run = bridge_crc32_update(s_crc_run, &payload[4], (uint32_t)dlen);
     s_written += dlen;
     return BRIDGE_OK;
 }
@@ -96,7 +93,7 @@ int bridge_ota_end(const uint8_t *payload, uint8_t len)
     if (s_written != s_total) {
         return BRIDGE_ERR_STATE;            /* 数据不完整 */
     }
-    if (s_crc_run != s_crc_exp) {
+    if ((s_crc_run ^ 0xFFFFFFFFu) != s_crc_exp) {
         return BRIDGE_ERR_CRC;
     }
     return BRIDGE_OK;
@@ -105,7 +102,7 @@ int bridge_ota_end(const uint8_t *payload, uint8_t len)
 void bridge_ota_apply(void)
 {
     /* 置 IAP 标志并复位；目标侧 SDK 实现不复返。测试桩返回后清理状态。 */
-    port_fw_finish(s_crc_run);
+    port_fw_finish(s_crc_run ^ 0xFFFFFFFFu);
     s_active = false;
 }
 

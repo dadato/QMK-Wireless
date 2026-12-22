@@ -2,7 +2,7 @@
 #include "bridge_rf24pair.h"
 #include "bridge_types.h"
 #include "bridge_port.h"
-#include "bridge_crc16.h"
+#include "bridge_crc32.h"
 #include "bridge_config.h"
 #include "bridge_log.h"
 #include <string.h>
@@ -10,7 +10,7 @@
 #define BRIDGE_MOD_PAIR "pair"
 
 #define RF24_BOND_MAGIC   0x5232u   /* "R2" */
-#define RF24_BOND_VERSION 1u
+#define RF24_BOND_VERSION 2u
 #define RF24_ID_LEN       4u
 
 static bridge_rf24_bond_t s_bond;
@@ -32,8 +32,7 @@ static void chip_id4(uint8_t out[RF24_ID_LEN])
 
 static int bond_store(void)
 {
-    s_bond.crc = bridge_crc16_ccitt((const uint8_t *)&s_bond,
-                                    (uint16_t)(sizeof(s_bond) - sizeof(s_bond.crc)));
+    s_bond.crc = bridge_crc32(&s_bond, (uint32_t)(sizeof(s_bond) - sizeof(s_bond.crc)));
     return port_nv_write(BRIDGE_NV_ID_RF24_BOND, &s_bond, (uint16_t)sizeof(s_bond));
 }
 
@@ -48,8 +47,7 @@ void bridge_rf24pair_init(void)
 
     memset(&tmp, 0, sizeof(tmp));
     if (port_nv_read(BRIDGE_NV_ID_RF24_BOND, &tmp, (uint16_t)sizeof(tmp)) == BRIDGE_OK) {
-        uint16_t crc = bridge_crc16_ccitt((const uint8_t *)&tmp,
-                                          (uint16_t)(sizeof(tmp) - sizeof(tmp.crc)));
+        uint32_t crc = bridge_crc32(&tmp, (uint32_t)(sizeof(tmp) - sizeof(tmp.crc)));
         if (tmp.magic == RF24_BOND_MAGIC && tmp.version == RF24_BOND_VERSION &&
             crc == tmp.crc) {
             s_bond = tmp;
@@ -68,7 +66,7 @@ uint16_t bridge_rf24pair_link_id(void)
     if (!s_bond.bound) {
         return 0u;
     }
-    return bridge_crc16_ccitt(s_bond.key, RF24_ID_LEN);
+    return (uint16_t)(bridge_crc32(s_bond.key, RF24_ID_LEN) & 0xFFFFu);
 }
 
 const bridge_rf24_bond_t *bridge_rf24pair_get(void)

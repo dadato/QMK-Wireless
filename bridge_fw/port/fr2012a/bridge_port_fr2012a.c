@@ -16,6 +16,7 @@
 #include "bridge_types.h"
 #include "bridge_mode.h"
 #include "bridge_app.h"
+#include "bridge_cfg.h"
 #include "bridge_board.h"
 
 #define BRIDGE_MOD_PORT "port"
@@ -58,6 +59,7 @@ int port_nv_read(uint16_t id, void *buf, uint16_t len)
 int port_nv_write(uint16_t id, const void *buf, uint16_t len)
 {
     uint16_t off;
+    uint8_t verify[NV_SLOT_SIZE] __attribute__((aligned(4)));
 
     if (buf == 0 || len > NV_SLOT_SIZE || id >= NV_SLOT_MAX) {
         return BRIDGE_ERR_PARAM;
@@ -72,6 +74,12 @@ int port_nv_write(uint16_t id, const void *buf, uint16_t len)
     }
     if (sdk_flash_write(NV_BASE, s_nv_sector, NV_SECTOR_SIZE) != 0) {
         return BRIDGE_ERR_IO;
+    }
+    for (off = 0u; off < NV_SECTOR_SIZE; off += NV_SLOT_SIZE) {
+        if (sdk_flash_read(NV_BASE + off, verify, sizeof(verify)) != 0 ||
+            memcmp(verify, &s_nv_sector[off], sizeof(verify)) != 0) {
+            return BRIDGE_ERR_IO;
+        }
     }
     return BRIDGE_OK;
 }
@@ -251,6 +259,10 @@ int port_set_name(uint8_t target, const uint8_t *name, uint8_t len)
         /* 立即替换产品名字符串描述符并重新枚举 */
         return bridge_usb_fr2012a_set_name(name, len);
     }
+    if (target == BRIDGE_NAME_TARGET_USB_MANUFACTURER) {
+        /* 立即替换厂商名字符串描述符并重新枚举 */
+        return bridge_usb_fr2012a_set_manufacturer(name, len);
+    }
     return BRIDGE_ERR_UNSUPPORTED;
 #else
     if (target == BRIDGE_NAME_TARGET_BLE) {
@@ -307,7 +319,7 @@ int port_fw_write(uint32_t offset, const uint8_t *d, uint16_t len)
     return BRIDGE_ERR_UNSUPPORTED;
 }
 
-void port_fw_finish(uint16_t crc)
+void port_fw_finish(uint32_t crc)
 {
     (void)crc;
 }
@@ -349,6 +361,8 @@ void bridge_chip_poll(void)
     bridge_usb_fr2012a_poll();
 #endif
     bridge_app_poll();
+    /* 5 秒看门狗：每轮主循环喂狗，任一环节卡死超过超时即复位恢复。 */
+    sdk_wdt_feed();
 }
 
 /* ============================ BLE 层 → core 上抛 ============================ */
@@ -380,6 +394,114 @@ void bridge_fr2012a_radio_evt(uint8_t evt)
     bridge_mode_on_radio_event(evt);
 }
 
+#if BRIDGE_BOARD_IS_DONGLE
+#define FR_FRAME_COMMAND        0x22u
+#define FR_CMD_USB_NAME         0x44u
+#define FR_CMD_USB_IDS          0x45u
+#define FR_CMD_USB_MANUFACTURER 0x4Fu
+
+typedef struct {
+    uint8_t type;
+    uint8_t seq;
+    uint8_t len;
+    uint8_t payload[FR_FRAME_MAX - 10u];
+} fr_command_t;
+
+static fr_command_t s_command;
+static fr_command_t s_last_success;
+static bool s_command_pending;
+static bool s_command_done;
+static bool s_last_success_valid;
+static uint8_t s_command_status;
+
+static uint8_t fr_command_validate(const uint8_t *data, uint8_t len)
+{
+    bool non_space = false;
+    if (len < 2u || data[1] != len - 2u) {
+        return 2u;
+    }
+    if (data[0] == FR_CMD_USB_NAME || data[0] == FR_CMD_USB_MANUFACTURER) {
+        if (len < 3u || len > BRIDGE_NAME_MAX + 2u) {
+            return 2u;
+        }
+        for (uint8_t i = 2u; i < len; i++) {
+            if (data[i] < 0x20u || data[i] > 0x7Eu) {
+                return 2u;
+            }
+            if (data[i] != 0x20u) {
+                non_space = true;
+            }
+        }
+        return non_space ? 0u : 2u;
+    }
+    if (data[0] == FR_CMD_USB_IDS && len == 6u && data[1] == 4u &&
+        (data[2] != 0u || data[3] != 0u) &&
+        (data[4] != 0u || data[5] != 0u)) {
+        return 0u;
+    }
+    return 2u;
+}
+
+void bridge_fr2012a_command_poll(void)
+{
+    int rc;
+    if (!s_command_pending) {
+        return;
+    }
+    if (!s_command_done) {
+        if (s_last_success_valid && s_command.type == s_last_success.type &&
+            s_command.seq == s_last_success.seq && s_command.len == s_last_success.len &&
+            memcmp(s_command.payload, s_last_success.payload, s_command.len) == 0) {
+            s_command_status = 0u;
+        } else if (s_command_status == 0u) {
+            uint8_t nlen = (uint8_t)(s_command.len - 2u);
+            if (s_command.payload[0] == FR_CMD_USB_NAME) {
+                bool same = (bridge_cfg_usb_name_len() == nlen) &&
+                            (memcmp(bridge_cfg_usb_name(), s_command.payload + 2, nlen) == 0);
+                rc = bridge_cfg_set_name(BRIDGE_NAME_TARGET_USB,
+                                         s_command.payload + 2, nlen);
+                if (rc == BRIDGE_OK && !same) {
+                    rc = port_set_name(BRIDGE_NAME_TARGET_USB,
+                                       s_command.payload + 2, nlen);
+                }
+            } else if (s_command.payload[0] == FR_CMD_USB_MANUFACTURER) {
+                bool same = (bridge_cfg_usb_manufacturer_len() == nlen) &&
+                            (memcmp(bridge_cfg_usb_manufacturer(), s_command.payload + 2, nlen) == 0);
+                rc = bridge_cfg_set_usb_manufacturer(s_command.payload + 2, nlen);
+                if (rc == BRIDGE_OK && !same) {
+                    rc = port_set_name(BRIDGE_NAME_TARGET_USB_MANUFACTURER,
+                                       s_command.payload + 2, nlen);
+                }
+            } else if (s_command.payload[0] == FR_CMD_USB_IDS) {
+                uint16_t vid = (uint16_t)(s_command.payload[2] |
+                                         ((uint16_t)s_command.payload[3] << 8));
+                uint16_t pid = (uint16_t)(s_command.payload[4] |
+                                         ((uint16_t)s_command.payload[5] << 8));
+                const bridge_cfg_t *cfg = bridge_cfg_get();
+                bool same = (cfg->usb_vid == vid) && (cfg->usb_pid == pid);
+                rc = bridge_cfg_set_usb_ids(vid, pid);
+                if (rc == BRIDGE_OK && !same) {
+                    rc = port_set_usb_ids(vid, pid);
+                }
+            } else {
+                rc = BRIDGE_ERR_PARAM;
+            }
+            s_command_status = (rc == BRIDGE_OK) ? 0u : 7u;
+            if (s_command_status == 0u) {
+                s_last_success = s_command;
+                s_last_success_valid = true;
+            }
+        }
+        s_command_done = true;
+    }
+    /* 完成结果未进 FIFO 前仍占槽，重试只发 ACK，不再写 Flash/重枚举。 */
+    if (bridge_fr_ble_send_ack(s_command.type, s_command.seq,
+                               s_command_status) == BRIDGE_OK) {
+        s_command_pending = false;
+    }
+}
+#endif
+
 void bridge_fr2012a_hid_in(const uint8_t *payload, uint8_t len)
 {
     if (payload == 0 || len == 0u) {
@@ -404,6 +526,17 @@ void bridge_fr2012a_hid_in(const uint8_t *payload, uint8_t len)
         }
     }
     switch (payload[3]) {
+    case FR_FRAME_COMMAND:
+        if (!s_command_pending) {
+            s_command.type = payload[3];
+            s_command.seq = payload[4];
+            s_command.len = size;
+            memcpy(s_command.payload, payload + 6, size);
+            s_command_status = fr_command_validate(payload + 6, size);
+            s_command_done = false;
+            s_command_pending = true;
+        }
+        break;
     case FR_FRAME_HID:
         if (size >= 3u && payload[7] == 0u && payload[8] == size - 3u) {
             int result = bridge_usb_fr2012a_send_report(payload[6], payload + 9, payload[8]);

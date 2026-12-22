@@ -13,8 +13,8 @@
 
 MEMORY
 {
-    /* App 区 256KB：与厂商 ldscript 一致（OTA 镜像大小也按 0x32000 报给 ROM） */
-    FLASH (rx)    : ORIGIN = 0x10000000, LENGTH = 256K
+    /* APP_A 与 BOOT 分区一致，避免合并镜像的绝对地址落入 BOOT。 */
+    FLASH (rx)    : ORIGIN = 0x10020000, LENGTH = 176K
     RST_MEM (xrw) : ORIGIN = 0x11000000, LENGTH = 0x100
     /* 0x1100C000 以上留给 BLE 闭源栈（其符号表里 __initial_sp = 0x1100C000），
      * 应用只使用 0x11001000..0x1100C000。 */
@@ -358,24 +358,20 @@ SECTIONS
     } >RAM
 
 
-    .heap_ke (NOLOAD) : ALIGN(4)
-    {
-        KEEP(*(heap_ke))
-        *(heap_ke)
-    } > RAM
-
-    /* ROM 启动用栈：`jump_table_3.stack_top_address` 指向本段末尾
-     * （见 port/fr2012a/bridge_fr2012a_boot.c 的 s_stack）。
-     * 显式贴到 RAM 顶端（= 库里 __initial_sp = 0x1100C000），
-     * 使栈向下增长时有 .bss 之后的整段空闲可缓冲。 */
+    /* 活动栈必须在 BLE 动态堆之前，避免初始化清填堆时覆盖栈。 */
     .stack_section (NOLOAD) : ALIGN(8)
     {
-        . = ORIGIN(RAM) + LENGTH(RAM) - 0x800;
         __stack_start__ = .;
         KEEP(*(stack_section))
         . = ALIGN(8);
         __stack_end__ = .;
     } >RAM
+
+    .heap_ke (NOLOAD) : ALIGN(4)
+    {
+        KEEP(*(heap_ke))
+        *(heap_ke)
+    } > RAM
 
     /* Mandatory to be word aligned, _sbrk assumes this */
     PROVIDE ( end = _end_noinit ); /* was _ebss */

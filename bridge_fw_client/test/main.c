@@ -125,6 +125,13 @@ static void framing(void) {
         n = wb_encode(b,sizeof(b),WB_TYPE_RAW,1,pl,len); assert(n == len+10);
         assert(decode(b,n,&f) && f.len == len);
     }
+    for (uint8_t t = WB_TYPE_STATUS; t <= WB_TYPE_MAX; ++t) {
+        n = wb_encode(b, sizeof(b), t, 1, pl, 2);
+        assert(n == 12);
+        wb_rx_reset();
+        assert(decode(b, n, &f) && f.type == t && f.len == 2);
+    }
+    assert(!wb_encode(b, sizeof(b), (uint8_t)(WB_TYPE_MAX + 1u), 1, pl, 2));
     assert(!wb_encode(b,sizeof(b),WB_TYPE_RAW,1,pl,65));
     assert(!wb_encode(b,9,WB_TYPE_RAW,1,NULL,0));
     assert(!wb_encode(b,sizeof(b),WB_TYPE_RAW,1,NULL,1));
@@ -367,6 +374,34 @@ int main(void) {
     driver->send_raw_hid(raw,32); driver->send_keyboard(&pressed);
     wb_mode_request(WB_MODE_USB); drain();
     assert(count==6 && sent[count-1].payload[0]==WB_CMD_SET_MODE);
-    puts("PASS: CRC32/resync, ACK stop-and-wait/BUSY, permanent-error probe recovery + blocked, deferred mode switch, link-loss detect, dual long-frame slots, HID/mouse/RAW backlog, STATUS/LED/OFFLINE");
+    /* USB ID/名称/厂商名/自动同步：命令白名单、载荷编码与非法参数拒绝。 */
+    settle(); count=0;
+    assert(wb_set_usb_name("SK32 Wireless", 13));
+    assert(wb_set_usb_ids(0x3A27u, 0xFFC1u));
+    assert(wb_set_usb_manufacturer("3Thihk", 6));
+    assert(wb_set_usb_auto_sync(true));
+    assert(wb_set_usb_auto_sync(false));
+    drain();
+    assert(count==5);
+    for (unsigned i=0;i<5;++i) assert(sent[i].type==WB_TYPE_COMMAND);
+    assert(sent[0].len==15 && !memcmp(sent[0].payload,(uint8_t[]){WB_CMD_SET_USB_NAME,13,'S','K','3','2',' ','W','i','r','e','l','e','s','s'},15));
+    assert(sent[1].len==6 && !memcmp(sent[1].payload,(uint8_t[]){WB_CMD_SET_USB_IDS,4,0x27,0x3A,0xC1,0xFF},6));
+    assert(sent[2].len==8 && !memcmp(sent[2].payload,(uint8_t[]){WB_CMD_SET_USB_MANUFACTURER,6,'3','T','h','i','h','k'},8));
+    assert(sent[3].len==3 && !memcmp(sent[3].payload,(uint8_t[]){WB_CMD_SET_USB_AUTO_SYNC,1,1},3));
+    assert(sent[4].len==3 && !memcmp(sent[4].payload,(uint8_t[]){WB_CMD_SET_USB_AUTO_SYNC,1,0},3));
+    unsigned before_usb=count;
+    uint32_t usb_id_drops=wb_command_dropped;
+    assert(!wb_set_usb_name(NULL,1));
+    assert(!wb_set_usb_name("   ",3));
+    assert(!wb_set_usb_name("1234567890123456789012",22));
+    assert(!wb_set_usb_name("a\n",2));
+    assert(!wb_set_usb_manufacturer(NULL,1));
+    assert(!wb_set_usb_manufacturer(" ",1));
+    assert(!wb_set_usb_manufacturer("1234567890123456789012",22));
+    assert(!wb_set_usb_ids(0,1));
+    assert(!wb_set_usb_ids(1,0));
+    assert(!wb_cmd_enqueue(0x51,raw,1));
+    assert(wb_command_dropped==usb_id_drops+10 && count==before_usb);
+    puts("PASS: CRC32/resync, ACK stop-and-wait/BUSY, permanent-error probe recovery + blocked, deferred mode switch, link-loss detect, dual long-frame slots, HID/mouse/RAW backlog, STATUS/LED/OFFLINE, USB identity/auto-sync");
     return 0;
 }

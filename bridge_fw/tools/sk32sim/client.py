@@ -1,4 +1,7 @@
 """新协议主控客户端；不提供旧OTA/NV/心跳指令。"""
+import struct
+import time
+from .link import BridgeError, BridgeTimeout
 from . import proto
 
 class BridgeClient:
@@ -37,6 +40,117 @@ class BridgeClient:
         if not 0 <= percent <= 100 or not 0 <= state <= 7:
             raise ValueError("电量0..100，状态位0..7")
         return self.link.request(proto.CMD_SET_BATTERY, bytes((percent, state)))
+    def config_battery_sample(self, period_ms, divider_ratio):
+        if not 20 <= period_ms <= 60000 or not 10 <= divider_ratio <= 640:
+            raise ValueError("采样周期20..60000ms，分压比倍率×10为10..640（55表示1:5.5）")
+        return self.link.request(proto.CMD_CONFIG_BATTERY_SAMPLE, struct.pack("<HH", period_ms, divider_ratio))
+    def set_battery_source(self, source):
+        if source not in (0, 1):
+            raise ValueError("电池来源必须0外部 / 1自采样")
+        return self.link.request(proto.CMD_SET_BATTERY_SOURCE, bytes((source,)))
+    def get_battery_voltage(self):
+        deferred = []
+        while not self.link.events.empty():
+            frame = self.link.events.get_nowait()
+            if frame.type != proto.TYPE_BATTERY_VOLTAGE:
+                deferred.append(frame)
+        for frame in deferred:
+            self.link.events.put(frame)
+        self.link.request(proto.CMD_GET_BATTERY_VOLTAGE)
+        return proto.parse_battery_voltage(self.link.wait_event(proto.TYPE_BATTERY_VOLTAGE).payload)
+    def get_build_time(self):
+        deferred = []
+        while not self.link.events.empty():
+            frame = self.link.events.get_nowait()
+            if frame.type != proto.TYPE_BUILD_TIME:
+                deferred.append(frame)
+        for frame in deferred:
+            self.link.events.put(frame)
+        self.link.request(proto.CMD_GET_BUILD_TIME)
+        return proto.parse_build_time(self.link.wait_event(proto.TYPE_BUILD_TIME).payload)
+    def _usb_config(self, command, params):
+        ack = self.link.request(command, params)
+        sequence = ack.payload[1]
+        deadline = time.monotonic() + 8
+        deferred = []
+        try:
+            while time.monotonic() < deadline:
+                frame = self.link.wait_event(proto.TYPE_EVENT, max(0, deadline - time.monotonic()))
+                if len(frame.payload) == 5 and frame.payload[:4] == bytes((proto.EVT_USB_CONFIG_RESULT, 3, command, sequence)):
+                    if frame.payload[4]:
+                        raise BridgeError(frame.payload[4])
+                    return frame
+                deferred.append(frame)
+            raise BridgeTimeout("未收到接收器USB配置完成事件")
+        finally:
+            for frame in deferred:
+                self.link.events.put(frame)
+    def set_usb_name(self, name):
+        data = name.encode("ascii")
+        if not 1 <= len(data) <= 21 or any(b < 32 or b > 126 for b in data) or not data.strip():
+            raise ValueError("USB产品名为1..21字节可打印ASCII，不能全为空格")
+        return self._usb_config(proto.CMD_SET_USB_NAME, data)
+    def set_usb_ids(self, vid, pid):
+        if not 1 <= vid <= 65535 or not 1 <= pid <= 65535:
+            raise ValueError("VID/PID必须1..65535")
+        return self._usb_config(proto.CMD_SET_USB_IDS, struct.pack("<HH", vid, pid))
+    def set_usb_manufacturer(self, name):
+        data = name.encode("ascii")
+        if not 1 <= len(data) <= 21 or any(b < 32 or b > 126 for b in data) or not data.strip():
+            raise ValueError("USB厂商名为1..21字节可打印ASCII，不能全为空格")
+        return self._usb_config(proto.CMD_SET_USB_MANUFACTURER, data)
+    def set_usb_auto_sync(self, enabled):
+        if enabled not in (0, 1, False, True):
+            raise ValueError("USB自动同步开关必须为0或1")
+        return self.link.request(proto.CMD_SET_USB_AUTO_SYNC,
+                                 bytes((1 if enabled else 0,)))
+    def set_ble_ids(self, vid, pid):
+        if not 1 <= vid <= 65535 or not 1 <= pid <= 65535:
+            raise ValueError("VID/PID必须1..65535")
+        return self.link.request(proto.CMD_SET_BLE_IDS, struct.pack("<HH", vid, pid))
+    def set_ble_battery_report(self, enabled):
+        if enabled not in (0, 1, False, True):
+            raise ValueError("蓝牙电量上报开关必须为0或1")
+        return self.link.request(proto.CMD_SET_BLE_BATTERY_REPORT,
+                                 bytes((1 if enabled else 0,)))
+    def factory_reset(self):
+        return self.link.request(proto.CMD_FACTORY_RESET)
+    def _set_ble_text(self, command, value, label):
+        if not isinstance(value, str):
+            raise ValueError(label + "必须为字符串")
+        data = value.encode("ascii", errors="strict") if all(ord(c) < 128 for c in value) else b""
+        if len(value) != len(data) or len(data) > proto.BLE_TEXT_MAX or any(b < 32 or b > 126 for b in data):
+            raise ValueError(f"{label}最多{proto.BLE_TEXT_MAX}字节可打印ASCII")
+        if data and not data.strip():
+            raise ValueError(label + "不能全为空格")
+        return self.link.request(command, data)
+    def set_ble_manufacturer(self, name):
+        return self._set_ble_text(proto.CMD_SET_BLE_MANUFACTURER, name, "制造商名称")
+    def set_ble_product_name(self, name):
+        return self._set_ble_text(proto.CMD_SET_BLE_PRODUCT_NAME, name, "产品名称")
+    def rf_test_start(self, mode, channel, power_dbm, duration_ms):
+        if mode != proto.RF_TEST_MODE_CW:
+            raise ValueError("当前仅支持mode=1 CW未调制连续波")
+        if not 0 <= channel < 40:
+            raise ValueError("BLE射频通道必须0..39")
+        if not -10 <= power_dbm <= 10:
+            raise ValueError("发射功率必须-10..10 dBm")
+        if not 100 <= duration_ms <= 60000:
+            raise ValueError("测试时长必须100..60000ms")
+        params = bytes((mode, channel)) + struct.pack("<bH", power_dbm, duration_ms)
+        return self.link.request(proto.CMD_RF_TEST_START, params)
+    def rf_test_stop(self):
+        return self.link.request(proto.CMD_RF_TEST_STOP)
+    def get_rf_test_status(self):
+        deferred = []
+        while not self.link.events.empty():
+            frame = self.link.events.get_nowait()
+            if frame.type != proto.TYPE_RF_TEST_STATUS:
+                deferred.append(frame)
+        for frame in deferred:
+            self.link.events.put(frame)
+        self.link.request(proto.CMD_RF_TEST_GET_STATUS)
+        return proto.parse_rf_test_status(self.link.wait_event(proto.TYPE_RF_TEST_STATUS).payload)
     def set_name(self, name):
         data = name.encode("ascii")
         if len(data) > 12 or any(b < 32 or b > 126 for b in data):

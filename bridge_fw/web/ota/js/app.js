@@ -1,14 +1,12 @@
 /* OTA 升级 Web 应用 —— 流程编排（UI / 固件解析 / 状态机 / 进度 / 日志）
- *
- * 通路 B｜键盘模组：SerialOta（WebSerial，AA55 桥帧）
- * 通路 A｜接收器 Dongle：HidOta（WebHID，"OTA"+SUB，方案A：App 内收包，仅 FW_END 后复位一次）
- * 规格见同目录 SPEC.md
+ * 模组：SerialOta（WebSerial，v3指令口，ENTER_BOOT进入BOOT后升级）
+ * 接收器：HidOta（WebHID，BOOT EP4 64B内承载v3 COMMAND/ACK/STATUS）
  */
 (function () {
   'use strict';
 
   var F = window.OtaFrame;
-  var MAX_IMAGE = 216 * 1024;
+  var MAX_IMAGE = 180224;
 
   /* ============================ DOM 工具 ============================ */
 
@@ -65,7 +63,10 @@
     badge(window.isSecureContext ? '安全上下文' : '非安全上下文',
       window.isSecureContext ? 'ok' : 'warn');
 
-    if (!hasSerial) { $('kbConnect').disabled = true; $('kbBaudSel').disabled = true; $('tabKb').classList.add('muted'); }
+    $('kbConnect').disabled = !hasSerial;
+    $('kbBaudSel').disabled = !hasSerial;
+    $('kbChunk').disabled = true; /* 分片由BOOT STATUS协商：模组56B/接收器48B */
+    if (!hasSerial) { $('tabKb').classList.add('muted'); }
     if (!hasHid) { $('dgConnect').disabled = true; $('tabDg').classList.add('muted'); }
     if (!window.isSecureContext) {
       log('WARN', '当前不是安全上下文，WebHID/WebSerial 可能被拒绝；请用 localhost 或 file:// 打开');
@@ -88,8 +89,7 @@
   /* ============================ 阶段指示 ============================ */
 
   var KB_STAGES = ['IDLE', 'PORT_OPEN', 'BEGIN', 'TRANSFERRING', 'END', 'DONE'];
-  var DG_STAGES = ['IDLE', 'APP_OPEN', 'ENTER_OTA', 'WAIT_IAP', 'IAP_OPEN', 'BEGIN',
-    'TRANSFERRING', 'END', 'WAIT_APP', 'VERIFY', 'DONE'];
+  var DG_STAGES = ['IDLE', 'BOOT_OPEN', 'BEGIN', 'TRANSFERRING', 'END', 'DONE'];
 
   function buildStages(container, names) {
     container.innerHTML = '';
@@ -179,9 +179,15 @@
       var line = lines[i].trim();
       if (!line || line.charAt(0) !== ':') { continue; }
       var hex = line.slice(1);
+      if (!/^[0-9a-f]+$/i.test(hex) || hex.length % 2 || hex.length < 10) {
+        throw new Error('HEX 记录格式错误（行 ' + (i + 1) + '）');
+      }
       var bytes = [];
       for (var j = 0; j + 1 < hex.length; j += 2) { bytes.push(parseInt(hex.substr(j, 2), 16)); }
       var len = bytes[0];
+      if (bytes.length !== len + 5 || bytes.reduce(function (sum, b) { return sum + b; }, 0) % 256) {
+        throw new Error('HEX 长度或校验和错误（行 ' + (i + 1) + '）');
+      }
       var addr = (bytes[1] << 8) | bytes[2];
       var type = bytes[3];
       var data = bytes.slice(4, 4 + len);
@@ -201,6 +207,9 @@
       if (s.addr < lo) { lo = s.addr; }
       if (s.addr + s.data.length > hi) { hi = s.addr + s.data.length; }
     });
+    if (lo !== 0x10020000 || hi - lo > MAX_IMAGE) {
+      throw new Error('HEX 必须是 0x10020000 开始的 APP，不超过176KiB；不能使用 BOOT/整机镜像');
+    }
     var out = new Uint8Array(hi - lo);
     out.fill(0xFF);
     segs.forEach(function (s) { out.set(s.data, s.addr - lo); });
@@ -231,16 +240,16 @@
           log('INFO', '已解析 Intel HEX → bin ' + raw.length + 'B');
         }
         if (raw.length > MAX_IMAGE) {
-          throw new Error('镜像 ' + raw.length + 'B 超过 216KB 上限');
+          throw new Error('镜像 ' + raw.length + 'B 超过176KiB（180224B）上限');
         }
-        var prepared = window.OtaSerial.SerialOta.prepare(raw);
+        var prepared = window.OtaHid.HidOta.prepare(raw);
         firmware = { name: file.name, raw: raw, prepared: prepared };
         $('fwInfo').className = 'fw-info fine';
         $('fwInfo').textContent = file.name + '　原始 ' + prepared.rawLen + ' B → 补齐 ' + prepared.total +
-          ' B　CRC 0x' + prepared.crc.toString(16).toUpperCase().padStart(4, '0') +
-          '　帧数 串口 ' + Math.ceil(prepared.total / 60) + ' / HID ' + Math.ceil(prepared.total / 24);
-        log('OK', '已加载固件 ' + file.name + '（' + prepared.total + 'B，CRC 0x' +
-          prepared.crc.toString(16).toUpperCase().padStart(4, '0') + '）');
+          ' B　CRC32 0x' + prepared.crc.toString(16).toUpperCase().padStart(8, '0') +
+          '　分片由 BOOT STATUS 协商（模组56B / 接收器48B）';
+        log('OK', '已加载固件 ' + file.name + '（' + prepared.total + 'B，CRC32 0x' +
+          prepared.crc.toString(16).toUpperCase().padStart(8, '0') + '）');
       } catch (e) {
         firmware = null;
         $('fwInfo').className = 'fw-info reject';
@@ -265,99 +274,100 @@
 
   var kb = { ota: null, state: 'idle' };  /* idle | connected | busy */
 
-  /** 读取连接区所选波特率（默认 921600） */
-  function selectedBaud() {
-    var el = $('kbBaudSel');
-    var v = el ? parseInt(el.value, 10) : 921600;
-    return (v > 0) ? v : 921600;
-  }
-
-  function kbSetState(s) {
-    kb.state = s;
-    $('kbConnect').disabled = (s === 'busy') || !hasSerial;
-    $('kbConnect').textContent = (s === 'connected' || s === 'busy') ? '断开串口' : '连接串口';
-    $('kbAbort').disabled = (s !== 'busy');
-    $('kbBaudSel').disabled = (s === 'connected' || s === 'busy') || !hasSerial;
-    refreshStartButtons();
-  }
-
   function refreshStartButtons() {
     $('kbStart').disabled = !(firmware && kb.state === 'connected');
     $('dgStart').disabled = !(firmware && dg.state === 'connected');
   }
 
+  function kbSetState(s) {
+    kb.state = s;
+    $('kbConnect').disabled = (s === 'busy') || !hasSerial;
+    $('kbConnect').textContent = (s === 'connected' || s === 'busy') ? '断开串口' : '选择串口';
+    $('kbAbort').disabled = (s !== 'busy');
+    $('kbBaudSel').disabled = (s !== 'idle') || !hasSerial;
+    refreshStartButtons();
+  }
+
+  function kbDescribe(s) {
+    if (!s) { return '未读取状态'; }
+    if (s.boot) {
+      return 'BOOT模式　' + s.roleName + '　v' + s.version + '　分片 ' + s.chunkMax + 'B';
+    }
+    return 'APP模式 mode=' + s.mode + '　channel=' + s.channel + '　电量=' + s.battery;
+  }
+
   $('kbConnect').addEventListener('click', async function () {
-    if (kb.state === 'connected') {
-      try { await kb.ota.close(); } catch (e) { /* ignore */ }
+    if (kb.state === 'connected' || kb.state === 'busy') {
+      if (kb.ota) { try { await kb.ota.close(); } catch (e) { /* ignore */ } }
       kb.ota = null;
       $('kbDev').className = 'dev-info muted';
       $('kbDev').textContent = '未连接';
       resetStages($('kbStages'));
       setStage($('kbStages'), 'IDLE', 'active');
       kbSetState('idle');
-      log('INFO', '串口已断开');
+      log('INFO', '模组串口已断开');
       return;
     }
     try {
+      var baud = parseInt($('kbBaudSel').value, 10) || 921600;
       kb.ota = new window.OtaSerial.SerialOta({
-        baud: selectedBaud(),
-        log: log,
-        onProgress: kbProgress.update,
+        baud: baud, log: log, onProgress: kbProgress.update,
         onDisconnect: function () {
-          log('WARN', '串口断开（设备复位搬运中）');
-          kbSetState('idle');
+          if (kb.state !== 'busy') {
+            $('kbDev').className = 'dev-info muted';
+            $('kbDev').textContent = '串口已断开';
+            kbSetState('idle');
+          }
         }
       });
-      var port = await kb.ota.connect();
+      await kb.ota.connect();
       setStage($('kbStages'), 'IDLE', 'done');
       setStage($('kbStages'), 'PORT_OPEN', 'active');
-      var info = port.getInfo ? port.getInfo() : {};
-      var desc = 'COM 已打开（' + kb.ota.baud + ' 8N1）' +
-        (info.usbVendorId ? '  USB ' + hex16(info.usbVendorId) + ':' + hex16(info.usbProductId) : '');
       $('kbDev').className = 'dev-info fine';
-      $('kbDev').textContent = desc;
-      log('OK', desc);
+      $('kbDev').textContent = '串口已打开 @' + baud + ' 8N1；尚未读取设备状态';
       kbSetState('connected');
+      log('OK', '模组串口已打开 @' + baud + '；升级时会自动检测 APP/BOOT 并进入 BOOT');
       try {
-        var v = await kb.ota.getVersion();
-        log('OK', '模组版本 ' + v[0] + '.' + v[1] + '.' + v[2]);
+        var st = await kb.ota.getStatus(900, 1);
+        $('kbDev').textContent = kbDescribe(st);
+        log('INFO', '模组当前状态：' + kbDescribe(st));
       } catch (e) {
-        log('WARN', 'GET_VERSION 未响应：' + e.message + '（请确认 USB-TTL 已直连模组 UART1）');
+        log('WARN', '读取模组状态失败：' + e.message);
       }
     } catch (e) {
+      if (kb.ota) { try { await kb.ota.close(); } catch (ce) { /* ignore */ } }
       kb.ota = null;
       kbSetState('idle');
-      $('kbDev').className = 'dev-info';
-      $('kbDev').textContent = '未连接';
-      log(e && e.name === 'NotFoundError' ? 'WARN' : 'ERR',
-        (e && e.name === 'NotFoundError') ? '未选择串口' : '串口打开失败：' + e.message);
+      var canceled = e && e.name === 'NotFoundError';
+      log(canceled ? 'WARN' : 'ERR', canceled ? '未选择串口' : ('串口打开失败：' + e.message));
     }
   });
 
   $('kbStart').addEventListener('click', async function () {
-    if (!firmware || !kb.ota) { return; }
-    var chunk = parseInt($('kbChunk').value, 10) || 60;
+    if (!firmware || !kb.ota || kb.state !== 'connected') { return; }
+    var ota = kb.ota;
     kbSetState('busy');
     kbProgress.reset();
     resetStages($('kbStages'));
     setStage($('kbStages'), 'IDLE', 'done');
     setStage($('kbStages'), 'PORT_OPEN', 'done');
     setStage($('kbStages'), 'BEGIN', 'active');
-    log('INFO', '======== 开始串口 OTA（分片 ' + chunk + 'B） ========');
+    log('INFO', '======== 开始模组 OTA ========');
     try {
-      await kb.ota.flash(firmware.raw, { chunk: chunk });
+      var r = await ota.flash(firmware.raw, {});
       kbProgress.done();
       setStage($('kbStages'), 'BEGIN', 'done');
       setStage($('kbStages'), 'TRANSFERRING', 'done');
       setStage($('kbStages'), 'END', 'done');
       setStage($('kbStages'), 'DONE', 'active');
-      log('OK', '======== 升级完成：模组将复位并搬运镜像 ========');
+      $('kbDev').textContent = kbDescribe(r.appStatus);
+      log('OK', '======== 模组升级完成，新 APP 已应答 STATUS ========');
     } catch (e) {
       setStage($('kbStages'), 'DONE', 'fail');
-      log('ERR', '升级失败：' + e.message);
+      log('ERR', '模组升级失败：' + e.message);
     } finally {
-      kb.ota.abortRequested = false;
-      kbSetState(kb.ota.isConnected() ? 'connected' : 'idle');
+      ota.abortRequested = false;
+      kbSetState(ota.isConnected() ? 'connected' : 'idle');
     }
   });
 
@@ -390,9 +400,10 @@
   }
 
   function dgDescribe(info) {
-    if (!info) { return '已连接（未获取到版本信息）'; }
+    if (!info) { return '未通过 BOOT 信息校验'; }
     return window.OtaHid.modeName(info.mode) + ' 模式' +
-      '　版本 ' + info.fwRev +
+      '　' + info.roleName + ' BOOT v' + info.version +
+      '　分片 ' + info.chunkMax + 'B' +
       '　USB ' + hex16(info.vid) + ':' + hex16(info.pid);
   }
 
@@ -414,20 +425,18 @@
       dg.hid = new window.OtaHid.HidOta({
         log: log,
         onProgress: dgProgress.update,
-        onDisconnect: function () { /* 方案A 全程无中途重枚举（复位仅在 FW_END 后），此处仅记录 */ }
+        onDisconnect: function () {
+          dg.info = null;
+          $('dgDev').className = 'dev-info muted';
+          $('dgDev').textContent = '设备已断开';
+          if (dg.state !== 'busy') { dgSetState('idle'); }
+        }
       });
       var dev = await dg.hid.requestDevice();
       log('INFO', '已选择设备：' + (dev.productName || '(未命名)'));
       dg.info = await dg.hid.open(dev);
       setStage($('dgStages'), 'IDLE', 'done');
-      setStage($('dgStages'), 'APP_OPEN', 'active');
-      if (dg.info && dg.info.mode === window.OtaHid.MODE_IAP) {
-        log('WARN', '设备当前已在 IAP/OTA 模式，可直接开始升级');
-        setStage($('dgStages'), 'APP_OPEN', 'done');
-        setStage($('dgStages'), 'ENTER_OTA', 'done');
-        setStage($('dgStages'), 'WAIT_IAP', 'done');
-        setStage($('dgStages'), 'IAP_OPEN', 'active');
-      }
+      setStage($('dgStages'), 'BOOT_OPEN', 'active');
       $('dgDev').className = 'dev-info fine';
       $('dgDev').textContent = dgDescribe(dg.info);
       log('OK', '设备已连接：' + dgDescribe(dg.info));
@@ -448,6 +457,10 @@
       log('OK', '设备信息：' + dgDescribe(info));
     } catch (e) {
       log('ERR', '读取设备信息失败：' + e.message);
+      try { await dg.hid.close(); } catch (closeError) { /* ignore */ }
+      dg.info = null;
+      $('dgDev').textContent = 'BOOT 信息校验失败，已断开';
+      dgSetState('idle');
     }
   });
 
@@ -460,24 +473,10 @@
     setStage($('dgStages'), 'IDLE', 'done');
     log('INFO', '======== 开始 Dongle OTA ========');
     try {
-      /* 1) 确认当前阶段。
-       * 方案A：固件由 **App 直接收包**（FW_BEGIN/DATA/END 写 Stage），全程 USB 无
-       * 断连，不再切到 IAP 模式。故这里不再 waitForMode(IAP)——Chrome WebHID 在
-       * 设备复位重枚举后不会把设备交回 getDevices()，那条路必然超时。 */
-      var info = dg.info;
-      try { info = await hid.getInfo(1000, 0); } catch (e) { /* 沿用连接时结果 */ }
-
-      setStage($('dgStages'), 'APP_OPEN', 'done');
-      setStage($('dgStages'), 'ENTER_OTA', 'active');
-      log('INFO', '发送 ENTER_OTA（App 直接收包，设备不复位）…');
-      await hid.enterOta();
-      setStage($('dgStages'), 'ENTER_OTA', 'done');
-      setStage($('dgStages'), 'WAIT_IAP', 'done');   /* 无模式切换：直接略过 */
-      setStage($('dgStages'), 'IAP_OPEN', 'done');
-      dg.info = info;
-      $('dgDev').textContent = dgDescribe(info);
-
-      /* 2) 传输（同一连接，无中途重枚举） */
+      dg.info = await hid.getInfo(1000, 0);
+      $('dgDev').textContent = dgDescribe(dg.info);
+      setStage($('dgStages'), 'BOOT_OPEN', 'done');
+      log('INFO', '已确认接收器 BOOT 模式与 v3 STATUS；直接向 BOOT 传输');
       setStage($('dgStages'), 'BEGIN', 'active');
       setStage($('dgStages'), 'TRANSFERRING', 'active');
       await hid.flash(firmware.raw);
@@ -486,18 +485,14 @@
       setStage($('dgStages'), 'TRANSFERRING', 'done');
       setStage($('dgStages'), 'END', 'done');
 
-      /* 3) FW_END 已应答即成功：固件随后写 IAP 标志 + 复位，由常驻 BOOT 把
-       *    Stage 搬到 APP_A 并跳新 App。此处不再依赖静默重连（见上），
-       *    避免误报「等待设备进入 App 模式超时」。 */
-      setStage($('dgStages'), 'WAIT_APP', 'done');
-      setStage($('dgStages'), 'VERIFY', 'done');
       setStage($('dgStages'), 'DONE', 'active');
-      log('OK', '======== 升级完成（FW_END 已确认，设备将自动复位并运行新固件） ========');
-      log('INFO', '如需确认新版本号，请点「选择设备」重新连接后查看');
+      log('OK', '======== BOOT 已确认 FW_END，设备将搬运并复位 ========');
+      log('INFO', '网页不支持查询 APP；请手动验证新固件运行情况');
+      await hid.close();
     } catch (e) {
       setStage($('dgStages'), 'DONE', 'fail');
       log('ERR', '升级失败：' + e.message);
-      log('WARN', '若设备停留在 IAP：可断电重启后重试，或用 PB22 进 ROM ISP（WCHISPTool）重烧');
+      log('WARN', '未收到 FW_END 成功 ACK 不能判定升级成功；必要时用 FR2012A ROM 工具重新烧录 BOOT/固件');
     } finally {
       hid.abortRequested = false;
       dgSetState(hid.isConnected() ? 'connected' : 'idle');
@@ -522,7 +517,7 @@
 
   setStage($('kbStages'), 'IDLE', 'active');
   setStage($('dgStages'), 'IDLE', 'active');
-  log('INFO', 'OTA 升级工具就绪；请先选择固件文件，再连接对应通道');
+  log('INFO', 'BOOT 升级工具就绪：模组走串口自动进入BOOT并升级；接收器需先进入BOOT再选择其HID接口。');
   if (!hasSerial && !hasHid) {
     log('ERR', '当前浏览器不支持 WebSerial / WebHID，请使用 Chrome 或 Edge');
   }
@@ -531,7 +526,7 @@
   window.OtaDebug = {
     SerialOta: window.OtaSerial.SerialOta,
     HidOta: window.OtaHid.HidOta,
-    crc16: window.OtaCrc.crc16,
+    crc32: window.OtaFrame.crc32,
     frame: F
   };
 

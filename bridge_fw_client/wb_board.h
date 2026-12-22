@@ -49,8 +49,8 @@ typedef struct wb_board_config_s {
     ioline_t nreset_line;  /* output active-low module reset, or PAL_NOLINE */
     uint32_t uart_pal_mode; /* USART TX/RX pin alternate-function PAL mode; 0 -> default */
     uint32_t baud;         /* USART baud; 0 -> WB_BAUD default */
-    uint16_t usb_vid;      /* 保留板级字段；v3不发送USB身份 */
-    uint16_t usb_pid;      /* 保留板级字段；USB直接连接QMK主控 */
+    uint16_t usb_vid;      /* 保留板级字段；接收器USB ID用 wb_set_usb_ids 下发 */
+    uint16_t usb_pid;      /* 保留板级字段；接收器默认 PID 0xFFC1 */
     uint8_t  max_ble_profile; /* BLE槽上限1..3；其他值默认3 */
     uint8_t  batt_low_pct;    /* SK32-side low threshold; 0 -> WB_BATT_LOW_PCT */
     uint8_t  batt_crit_pct;   /* SK32-side crit threshold; 0 -> WB_BATT_CRIT_PCT */

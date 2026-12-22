@@ -42,3 +42,8 @@ void wb_profile_next(void);
 void wb_profile_prev(void);
 void wb_profile_unpair(void);
 void wb_pair(void);
+/* 接收器USB ID/名称/厂商名与配对后自动同步开关（默认开启）。 */
+bool wb_set_usb_name(const char *name, uint8_t len);
+bool wb_set_usb_ids(uint16_t vid, uint16_t pid);
+bool wb_set_usb_manufacturer(const char *name, uint8_t len);
+bool wb_set_usb_auto_sync(bool enabled);

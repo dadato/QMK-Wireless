@@ -1,4 +1,4 @@
-"""FR2012 UART 921600 8N1，默认 PD6 RX / PD7 TX。ACK仅表示接收确认。"""
+"""FR2012 UART 921600 8N1，默认 PA0 RX / PA1 TX（与ROM烧录共用）。ACK仅表示接收确认。"""
 import queue
 import threading
 import time
@@ -22,6 +22,8 @@ class Transport:
 
 class SerialTransport(Transport):
     def __init__(self, port, baud=921600):
+        if not 0 < baud <= 921600:
+            raise ValueError("本轮串口波特率必须在 1..921600 范围内")
         import serial
         self._ser = serial.Serial(port, baud, bytesize=8, parity="N", stopbits=1,
                                   timeout=0.01, write_timeout=2)

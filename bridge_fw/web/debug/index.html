@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CH582F 键盘模组测试/调试工具</title>
+<title>FR2012A 键盘模组测试/调试工具</title>
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
 
 <header class="topbar">
-  <h1>CH582F 键盘模组测试/调试工具</h1>
+  <h1>FR2012A 键盘模组测试/调试工具</h1>
   <div id="compat" class="compat"></div>
 </header>
 
@@ -20,7 +20,7 @@
     <button id="portBtn" class="btn primary" type="button">选择串口</button>
     <span id="portInfo" class="dev muted">未连接</span>
     <span class="sep"></span>
-    <label class="field" title="模组 UART1 协议默认 921600 8N1；连接后锁定，断开后可改">波特率
+    <label class="field" title="模组业务 UART 921600 8N1（默认 PA0/PA1 共用UART0或可选 PD6/PD7）；连接后锁定，断开后可改">波特率
       <select id="baudSel">
         <option value="19200">19200</option>
         <option value="38400">38400</option>
@@ -32,9 +32,6 @@
         <option value="230400">230400</option>
         <option value="460800">460800</option>
         <option value="921600" selected>921600</option>
-        <option value="1843200">1843200</option>
-        <option value="3686400">3686400</option>
-        <option value="7372800">7372800</option>
       </select>
     </label>
     <span class="sep"></span>
@@ -60,15 +57,15 @@
   <section class="card panel" id="panelStatus">
     <div class="card-title">
       <span>状态仪表盘</span>
-      <span class="hint">USB-TTL 直连模组 UART1（PA8/PA9），921600 8N1；事件驱动自动更新</span>
+      <span class="hint">USB-TTL 直连模组业务UART（默认 PA0 RX / PA1 TX，可选 PD6/PD7），921600 8N1；事件驱动自动更新</span>
     </div>
     <div class="grid">
       <div class="stat" id="statVersion"><div class="k">版本</div><div class="v small" id="stVersion">--</div></div>
-      <div class="stat" id="statMac"><div class="k">MAC</div><div class="v small" id="stMac">--</div></div>
+      <div class="stat" id="statMac"><div class="k">协议</div><div class="v small" id="stMac">UART v3</div></div>
       <div class="stat" id="statMode"><div class="k">模式</div><div class="v" id="stMode">--</div></div>
       <div class="stat" id="statConn"><div class="k">连接态</div><div class="v" id="stConnected">--</div></div>
       <div class="stat" id="statProfile"><div class="k">BLE 槽位</div><div class="v" id="stProfile">--</div></div>
-      <div class="stat" id="statBleSlots"><div class="k">BLE 槽绑定</div><div class="v small" id="stBleSlots">--</div></div>
+      <div class="stat" id="statBleSlots"><div class="k">配置指纹 / 意图</div><div class="v small" id="stBleSlots">--</div></div>
       <div class="stat" id="statBattery"><div class="k">电量</div><div class="v" id="stBattery">--</div></div>
       <div class="stat" id="statLeds"><div class="k">LED</div><div class="v small" id="stLeds">--</div></div>
     </div>
@@ -117,29 +114,29 @@
   <section class="card panel hidden" id="panelConsole">
     <div class="card-title">
       <span>命令台</span>
-      <span class="hint">全命令表单（自动递增 SEQ）· 危险操作二次确认</span>
+      <span class="hint">当前 FR2012A UART v3 全命令表单（自动递增 SEQ）· USB配置另等完成事件 · 危险操作二次确认</span>
     </div>
     <div id="localHbBar" style="margin:4px 0 10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <label class="chk" title="单向心跳：桥每 1s 发 PING，Web 回 PONG 即保活。勾选（默认）后 Web 不再主动发 CMD_PING；仅影响本端，不改桥侧 SET_HEARTBEAT 状态">
-        <input type="checkbox" id="localHbToggle" checked>停发本机心跳
+      <label class="chk" title="v3 无 PING/PONG 心跳，旧心跳控件已禁用">
+        <input type="checkbox" id="localHbToggle" checked disabled>停发本机心跳
       </label>
-      <span class="hint" id="localHbHint">本机（Web）侧心跳：默认停发（单向，回 PONG 即保活）</span>
+      <span class="hint" id="localHbHint">v3 无 PING/PONG：心跳控件已禁用，健康度仅看有效接收帧</span>
     </div>
     <div id="cmdGroups"></div>
 
     <div class="cmd-item" style="margin-top:6px">
-      <div class="cmd-head"><span class="lbl">原始帧编辑器</span><span class="code">任意 CMD / SEQ / FLAGS / PAYLOAD</span></div>
-      <div class="cmd-desc">用于非常规或负向测试；可手动指定 SEQ，可选是否按 (cmd,seq) 等待应答。</div>
+      <div class="cmd-head"><span class="lbl">原始帧编辑器</span><span class="code">任意 TYPE / SEQ / PAYLOAD（v3 无 FLAGS）</span></div>
+      <div class="cmd-desc">用于非常规或负向测试；可手动指定 TYPE/SEQ 与完整 PAYLOAD，可选是否按 ACK 载荷 (type,seq) 等待应答。</div>
       <div class="cmd-fields">
-        <label class="f">CMD(hex)<input type="text" id="rawCmd" class="hex" value="02"></label>
+        <label class="f">TYPE(hex)<input type="text" id="rawCmd" class="hex" value="22"></label>
         <label class="f">SEQ(hex)<input type="text" id="rawSeq" class="hex" value="00"></label>
-        <label class="f">FLAGS(hex)<input type="text" id="rawFlags" class="hex" value="00"></label>
-        <label class="f">PAYLOAD(hex)<input type="text" id="rawPayload" class="hex" value=""></label>
+        <label class="f">v3无FLAGS<input type="text" id="rawFlags" class="hex" value="00" disabled></label>
+        <label class="f">PAYLOAD(hex)<input type="text" id="rawPayload" class="hex" value="38 00"></label>
         <label class="chk"><input type="checkbox" id="rawWaitAck">等待应答</label>
       </div>
       <div class="row">
         <button id="rawSend" class="btn" type="button">组帧发送</button>
-        <button id="rawRelease" class="btn ghost small" type="button">HID_RELEASE（全键释放）</button>
+        <button id="rawRelease" class="btn ghost small" type="button">全键释放（5类零报告）</button>
       </div>
       <div id="rawResult" class="cmd-result"></div>
     </div>
@@ -149,7 +146,7 @@
   <section class="card panel hidden" id="panelHid">
     <div class="card-title">
       <span>HID 数据流模拟</span>
-      <span class="hint">经射频（BLE/2.4G）送出，无 ACK；相同报文会被固件去重（DUP）</span>
+      <span class="hint">经射频（BLE/2.4G）送出；网页单发不等待ACK，仅表示模组受理；最近一条完全相同帧会被去重</span>
     </div>
     <div class="subtabs">
       <button class="subtab active" data-sub="subType">文本打字</button>
@@ -160,7 +157,7 @@
 
     <!-- 文本打字 -->
     <div class="hid-panel" id="subType">
-      <textarea id="hidText" rows="3" placeholder="输入要打字的文本…">Hello, CH582F!</textarea>
+      <textarea id="hidText" rows="3" placeholder="输入要打字的文本…">Hello, FR2012A!</textarea>
       <div class="row">
         <label class="field">字符/秒<input type="number" id="hidRate" value="12" min="1" max="200"></label>
         <label class="field">按键保持(ms)<input type="number" id="hidHold" value="15" min="1" max="500"></label>
@@ -182,23 +179,23 @@
         <div class="hint">键盘 · 按键 usage（最多 6 个，如 0x04='a'）</div>
         <div class="cmd-fields" id="hidKeys"></div>
         <div class="row">
-          <button id="hidKbSend" class="btn small" type="button">发送 HID_KEYBOARD</button>
+          <button id="hidKbSend" class="btn small" type="button">发送 HID_INPUT（6KRO）</button>
           <button id="hidKbClear" class="btn ghost small" type="button">清空</button>
         </div>
       </div>
       <div>
-        <div class="hint">NKRO · 16B 位图（bit n → usage n+4；勾选 usage）</div>
+        <div class="hint">NKRO · 31B 位图（bit n → usage n+4；完整 248 个 usage）</div>
         <div class="keygrid" id="hidNkroGrid"></div>
         <div class="row">
-          <button id="hidNkroSend" class="btn small" type="button">发送 HID_NKRO</button>
+          <button id="hidNkroSend" class="btn small" type="button">发送 HID_INPUT（NKRO 31B）</button>
           <button id="hidNkroClear" class="btn ghost small" type="button">清空位图</button>
         </div>
       </div>
       <div class="cmd-fields">
         <label class="f">多媒体(2B hex)<input type="text" id="hidConsumer" class="hex" value="0000"></label>
-        <button id="hidConsumerSend" class="btn small" type="button">发送 HID_CONSUMER</button>
+        <button id="hidConsumerSend" class="btn small" type="button">发送 HID_INPUT（Consumer）</button>
         <label class="f">系统键(hex)<input type="text" id="hidSystem" class="hex" value="00"></label>
-        <button id="hidSystemSend" class="btn small" type="button">发送 HID_SYSTEM</button>
+        <button id="hidSystemSend" class="btn small" type="button">发送 HID_INPUT（System）</button>
       </div>
       <div class="cmd-fields">
         <div class="f">鼠标按键
@@ -211,10 +208,10 @@
         <label class="f">dx<input type="number" id="hidDx" value="0" min="-128" max="127"></label>
         <label class="f">dy<input type="number" id="hidDy" value="0" min="-128" max="127"></label>
         <label class="f">wheel<input type="number" id="hidWheel" value="0" min="-128" max="127"></label>
-        <button id="hidMouseSend" class="btn small" type="button">发送 HID_MOUSE</button>
+        <button id="hidMouseSend" class="btn small" type="button">发送 HID_INPUT（Mouse）</button>
       </div>
       <div class="row">
-        <button id="hidReleaseBtn" class="btn danger small" type="button">一键 HID_RELEASE（全键释放）</button>
+        <button id="hidReleaseBtn" class="btn danger small" type="button">一键全键释放（发送5类零报告）</button>
       </div>
       <div id="hidReportResult" class="progress-line"></div>
     </div>
@@ -265,7 +262,8 @@ release</textarea>
       <span class="hint">逐项 PASS/FAIL · 破坏性场景默认不参与「全部运行」</span>
     </div>
     <div class="row" style="margin-bottom:12px">
-      <button id="scnRunAll" class="btn primary" type="button">全部运行（非破坏性）</button>
+      <button id="scnRunAll" class="btn primary" type="button">全部运行（仅UART查询）</button>
+      <button id="scnExport" class="btn ghost small" type="button">导出结果 JSON</button>
       <span id="scnSummary" class="hint"></span>
     </div>
     <div class="scn-list" id="scnList"></div>
@@ -293,8 +291,8 @@ release</textarea>
       <div class="cmd-head"><span class="lbl">设备标识｜WebHID 过滤器（通路 A / B 共用）</span></div>
       <div class="cmd-desc">配置通路 A（Dongle）与通路 B（BLE 模组）调用 <code>navigator.hid.requestDevice</code> 时使用的 VID / PID 过滤器，可自由填写以匹配任意设备。输入为 1~4 位十六进制（可带或不带 <code>0x</code> 前缀）。修改后重新点击「连接 Dongle / 连接 BLE 模组」即生效。</div>
       <div class="cmd-fields">
-        <label class="f">VID<input type="text" id="viaVid" class="hex mono" value="0x0194"></label>
-        <label class="f">PID<input type="text" id="viaPid" class="hex mono" value="0x0464"></label>
+        <label class="f">VID<input type="text" id="viaVid" class="hex mono" value="0x3A27"></label>
+        <label class="f">PID<input type="text" id="viaPid" class="hex mono" value="0xFFC1"></label>
       </div>
     </div>
 
@@ -320,7 +318,7 @@ release</textarea>
         <span class="lbl">通路 A｜WebHID → 接收器 Dongle → 2.4G</span>
         <span class="scn-badge" id="viaHidState">未连接</span>
       </div>
-      <div class="cmd-desc">选择 2.4G 接收器（usagePage 0xFF60 的 VIA Raw HID 接口，VID/PID 取上方「设备标识」输入，默认 0x0194 / 0x0464，无 Report ID）。下行 EP3 OUT → 2.4G → 键盘模组 → UART EVT_TUNNEL_USB(0x85) → SK32 raw_hid_receive；上行原路返回。</div>
+      <div class="cmd-desc">选择 2.4G 接收器（usagePage 0xFF60 的 VIA Raw HID 接口，VID/PID 取上方「设备标识」输入，默认 0x3A27 / 0xFFC1，无 Report ID）。下行 EP3 OUT → 2.4G → 键盘模组 → UART EVT_TUNNEL_USB(0x85) → SK32 raw_hid_receive；上行原路返回。</div>
       <div class="row">
         <button id="viaHidConn" class="btn" type="button">连接 Dongle</button>
         <button id="viaHidRun" class="btn primary small" type="button" disabled>运行自检</button>
@@ -336,7 +334,7 @@ release</textarea>
         <span class="lbl">通路 B｜WebHID → 键盘模组 BLE（HOGP RID 5）</span>
         <span class="scn-badge" id="viaBleState">未连接</span>
       </div>
-      <div class="cmd-desc">先在系统蓝牙里配对键盘，再在此选择键盘模组（usagePage 0xFF60 的 HOGP vendor 集合，VID/PID 取上方「设备标识」输入，默认 0x0194 / 0x0464，Report ID 5）。下行写 vendor OUT → 模组 → UART EVT_TUNNEL_BLE(0x86) → SK32 raw_hid_receive；上行经 vendor IN 通知返回。<br>注意：两条通路 VID/PID 现已相同（均为 LD7 键盘标识），浏览器选择框会同时列出二者，靠 Report ID 区分（Dongle=RID0 / BLE=RID5）。<br>模组 BLE HID 服务注册取证（RID5 IN/OUT 属性 handle 等）可在「命令台」执行 HID_DIAG(0x2B)（需串口直连模组）。</div>
+      <div class="cmd-desc">先在系统蓝牙里配对键盘，再在此选择键盘模组（usagePage 0xFF60 的 HOGP vendor 集合，VID/PID 取上方「设备标识」输入，接收器默认 0x3A27 / 0xFFC1；BLE 模组默认 0x3A27 / 0xFFC0，按需改上方 PID，Report ID 5）。下行写 vendor OUT → 模组 → UART EVT_TUNNEL_BLE(0x86) → SK32 raw_hid_receive；上行经 vendor IN 通知返回。<br>注意：接收器 APP 默认 0xFFC1，BLE 模组默认 0xFFC0，选不同通路时请按上方默认值修改 PID；Report ID 区分通路（Dongle=RID0 / BLE=RID5）。<br>模组 BLE HID 服务注册取证（RID5 IN/OUT 属性 handle 等）可在「命令台」执行 HID_DIAG(0x2B)（需串口直连模组）。</div>
       <div class="row">
         <button id="viaBleConn" class="btn" type="button">连接 BLE 模组</button>
         <button id="viaBleRun" class="btn primary small" type="button" disabled>运行自检</button>
@@ -360,6 +358,7 @@ release</textarea>
         <button id="viaSoakRunA" class="btn primary small" type="button" disabled>测通路 A（2.4G）</button>
         <button id="viaSoakRunB" class="btn primary small" type="button" disabled>测通路 B（BLE）</button>
         <button id="viaSoakStop" class="btn danger small" type="button" disabled>停止</button>
+        <button id="viaSoakExport" class="btn ghost small" type="button">导出两通路 JSON</button>
       </div>
       <div class="progress-wrap">
         <div class="progress-bar"><div class="progress-fill" id="viaSoakBar"></div></div>
@@ -393,16 +392,15 @@ release</textarea>
 
 </main>
 
-<script src="js/crc16.js?v=2"></script>
-<script src="js/frame.js?v=2"></script>
-<script src="js/decode.js?v=2"></script>
-<script src="js/link.js?v=2"></script>
-<script src="js/commands.js?v=2"></script>
-<script src="js/hid_sim.js?v=2"></script>
-<script src="js/scenarios.js?v=2"></script>
-<script src="js/monitor.js?v=2"></script>
-<script src="js/via_test.js?v=2"></script>
-<script src="js/via_sim.js?v=2"></script>
-<script src="js/app.js?v=2"></script>
+<script src="js/frame.js?v=3"></script>
+<script src="js/decode.js?v=3"></script>
+<script src="js/link.js?v=3"></script>
+<script src="js/commands.js?v=3"></script>
+<script src="js/hid_sim.js?v=3"></script>
+<script src="js/scenarios.js?v=3"></script>
+<script src="js/monitor.js?v=3"></script>
+<script src="js/via_test.js?v=3"></script>
+<script src="js/via_sim.js?v=3"></script>
+<script src="js/app.js?v=3"></script>
 </body>
 </html>

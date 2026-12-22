@@ -1,5 +1,5 @@
 #include "bridge_cfg.h"
-#include "bridge_crc16.h"
+#include "bridge_crc32.h"
 #include "bridge_port.h"
 #include "bridge_log.h"
 #include "bridge_mode.h"
@@ -12,6 +12,8 @@ static bridge_cfg_t s_cfg;
 /* 名称在 RAM 中保持 '\0' 结尾，落盘 blob 不带结尾符（长度另存） */
 static char s_ble_name[BRIDGE_NAME_MAX + 1u];
 static char s_usb_name[BRIDGE_NAME_MAX + 1u];
+static char s_usb_manufacturer[BRIDGE_NAME_MAX + 1u];
+static uint8_t s_usb_manufacturer_len;
 
 static void names_set_defaults(void)
 {
@@ -32,6 +34,48 @@ static void names_set_defaults(void)
     s_usb_name[ul] = '\0';
     s_cfg.ble_name_len = bl;
     s_cfg.usb_name_len = ul;
+}
+
+static void usb_manufacturer_set_defaults(void)
+{
+    const char *m = BRIDGE_USB_MANUFACTURER_DEFAULT;
+    uint8_t     ml = (uint8_t)strlen(m);
+
+    if (ml > BRIDGE_NAME_MAX) {
+        ml = BRIDGE_NAME_MAX;
+    }
+    memcpy(s_usb_manufacturer, m, ml);
+    s_usb_manufacturer[ml] = '\0';
+    s_usb_manufacturer_len = ml;
+}
+
+/* 厂商名 blob（NV 槽 4，64B）：[0]=len [1..len]=ASCII */
+static int usb_manufacturer_store(void)
+{
+    uint8_t blob[BRIDGE_NV_SLOT_SIZE];
+
+    memset(blob, 0, sizeof(blob));
+    blob[0] = s_usb_manufacturer_len;
+    memcpy(&blob[1], s_usb_manufacturer, s_usb_manufacturer_len);
+    return port_nv_write(BRIDGE_NV_ID_USB_MANUFACTURER, blob, (uint16_t)sizeof(blob));
+}
+
+static bool usb_manufacturer_load(void)
+{
+    uint8_t blob[BRIDGE_NV_SLOT_SIZE];
+    uint8_t len;
+
+    if (port_nv_read(BRIDGE_NV_ID_USB_MANUFACTURER, blob, (uint16_t)sizeof(blob)) != BRIDGE_OK) {
+        return false;
+    }
+    len = blob[0];
+    if (len == 0u || len > BRIDGE_NAME_MAX) {
+        return false;
+    }
+    memcpy(s_usb_manufacturer, &blob[1], len);
+    s_usb_manufacturer[len] = '\0';
+    s_usb_manufacturer_len = len;
+    return true;
 }
 
 /* 名称 blob（NV 槽 64B）：[0]=ble_len [1]=usb_len
@@ -88,12 +132,12 @@ static void cfg_defaults(void)
     s_cfg.usb_vid          = (uint16_t)BRIDGE_USB_VID;
     s_cfg.usb_pid          = (uint16_t)BRIDGE_USB_PID;
     names_set_defaults();
+    usb_manufacturer_set_defaults();
 }
 
 static void cfg_seal(void)
 {
-    s_cfg.crc = bridge_crc16_ccitt((const uint8_t *)&s_cfg,
-                                   (uint16_t)(sizeof(s_cfg) - sizeof(s_cfg.crc)));
+    s_cfg.crc = bridge_crc32(&s_cfg, (uint32_t)(sizeof(s_cfg) - sizeof(s_cfg.crc)));
 }
 
 static bool cfg_valid(const bridge_cfg_t *c)
@@ -101,8 +145,7 @@ static bool cfg_valid(const bridge_cfg_t *c)
     if (c->magic != BRIDGE_CFG_MAGIC || c->version != BRIDGE_CFG_VERSION) {
         return false;
     }
-    uint16_t crc = bridge_crc16_ccitt((const uint8_t *)c,
-                                      (uint16_t)(sizeof(*c) - sizeof(c->crc)));
+    uint32_t crc = bridge_crc32(c, (uint32_t)(sizeof(*c) - sizeof(c->crc)));
     return (crc == c->crc);
 }
 
@@ -128,6 +171,12 @@ int bridge_cfg_init(void)
             (void)cfg_store();
             (void)names_store();
         }
+        if (!usb_manufacturer_load()) {
+            /* 旧版本无厂商名槽：默认 3Thihk 并补齐 NV，不影响既有配置 */
+            LOG_W(BRIDGE_MOD_CFG, "usb manufacturer absent/invalid, write default");
+            usb_manufacturer_set_defaults();
+            (void)usb_manufacturer_store();
+        }
         LOG_I(BRIDGE_MOD_CFG, "loaded mode=%u profile=%u log=%u report=%ums vid=%04X pid=%04X",
               s_cfg.last_mode, s_cfg.ble_profile, s_cfg.log_level, s_cfg.rf24_report_ms,
               (unsigned)s_cfg.usb_vid, (unsigned)s_cfg.usb_pid);
@@ -137,6 +186,7 @@ int bridge_cfg_init(void)
     LOG_W(BRIDGE_MOD_CFG, "invalid/absent cfg (rc=%d), write defaults", rc);
     (void)cfg_store();
     (void)names_store();
+    (void)usb_manufacturer_store();
     return BRIDGE_OK;
 }
 
@@ -251,6 +301,9 @@ int bridge_cfg_set_name(uint8_t target, const uint8_t *name, uint8_t len)
 {
     char   *dst;
     uint8_t *plen;
+    char old_name[BRIDGE_NAME_MAX + 1u];
+    bridge_cfg_t old_cfg;
+    int rc;
 
     if (name == 0 || len == 0u || len > BRIDGE_NAME_MAX) {
         return BRIDGE_ERR_PARAM;
@@ -268,14 +321,21 @@ int bridge_cfg_set_name(uint8_t target, const uint8_t *name, uint8_t len)
     if (*plen == len && memcmp(dst, name, len) == 0) {
         return BRIDGE_OK;       /* 幂等：内容未变不落盘 */
     }
+    old_cfg = s_cfg;
+    memcpy(old_name, dst, sizeof(old_name));
     memcpy(dst, name, len);
     dst[len] = '\0';
     *plen    = len;
 
-    if (cfg_store() != BRIDGE_OK) {
-        return BRIDGE_ERR_IO;
+    rc = cfg_store();
+    if (rc == BRIDGE_OK) {
+        rc = names_store();
     }
-    return names_store();
+    if (rc != BRIDGE_OK) {
+        s_cfg = old_cfg;
+        memcpy(dst, old_name, sizeof(old_name));
+    }
+    return rc;
 }
 
 const char *bridge_cfg_ble_name(void)
@@ -298,17 +358,60 @@ uint8_t bridge_cfg_usb_name_len(void)
     return s_cfg.usb_name_len;
 }
 
+int bridge_cfg_set_usb_manufacturer(const uint8_t *name, uint8_t len)
+{
+    char old_name[BRIDGE_NAME_MAX + 1u];
+    uint8_t old_len = s_usb_manufacturer_len;
+    int rc;
+
+    if (name == 0 || len == 0u || len > BRIDGE_NAME_MAX) {
+        return BRIDGE_ERR_PARAM;
+    }
+    if (s_usb_manufacturer_len == len &&
+        memcmp(s_usb_manufacturer, name, len) == 0) {
+        return BRIDGE_OK;
+    }
+    memcpy(old_name, s_usb_manufacturer, sizeof(old_name));
+    memcpy(s_usb_manufacturer, name, len);
+    s_usb_manufacturer[len] = '\0';
+    s_usb_manufacturer_len = len;
+    rc = usb_manufacturer_store();
+    if (rc != BRIDGE_OK) {
+        memcpy(s_usb_manufacturer, old_name, sizeof(old_name));
+        s_usb_manufacturer_len = old_len;
+    }
+    return rc;
+}
+
+const char *bridge_cfg_usb_manufacturer(void)
+{
+    return s_usb_manufacturer;
+}
+
+uint8_t bridge_cfg_usb_manufacturer_len(void)
+{
+    return s_usb_manufacturer_len;
+}
+
 int bridge_cfg_set_usb_ids(uint16_t vid, uint16_t pid)
 {
+    bridge_cfg_t old_cfg;
+    int rc;
+
     if (vid == 0u || pid == 0u) {
         return BRIDGE_ERR_PARAM;
     }
     if (s_cfg.usb_vid == vid && s_cfg.usb_pid == pid) {
         return BRIDGE_OK;
     }
+    old_cfg = s_cfg;
     s_cfg.usb_vid = vid;
     s_cfg.usb_pid = pid;
-    return cfg_store();
+    rc = cfg_store();
+    if (rc != BRIDGE_OK) {
+        s_cfg = old_cfg;
+    }
+    return rc;
 }
 
 int bridge_cfg_apply(uint8_t key, const uint8_t *value, uint8_t len)

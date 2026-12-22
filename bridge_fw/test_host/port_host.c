@@ -1,6 +1,6 @@
 /* bridge_port.h 的主机实现：全部用可注入的内存模型，供 PC 上验证 core/
  *
- * 固件只保留接收器（Dongle）角色：本文件不含 UART 数据面（AA55/CRC16）与配置中继，
+ * 固件只保留接收器（Dongle）角色：本文件不含 UART 数据面（旧 AA55 帧）与配置中继，
  * 只实现 core 仍会调用的 port_* 接口。
  */
 #include "bridge_port.h"
@@ -24,8 +24,12 @@ void port_delay_ms(uint32_t ms) { g_host_ms += ms; }
 #define NV_BLOCKS 4
 typedef struct { uint16_t id; uint16_t len; uint8_t data[64]; bool used; } nv_blk_t;
 static nv_blk_t s_nv[NV_BLOCKS];
+static int s_nv_fail_after = -1;
 
-void host_nv_clear(void) { memset(s_nv, 0, sizeof(s_nv)); }
+void host_nv_clear(void) { memset(s_nv, 0, sizeof(s_nv)); s_nv_fail_after = -1; }
+void host_nv_fail_after(int writes) { s_nv_fail_after = writes; }
+
+void bridge_fr2012a_command_poll(void) {}
 
 int port_nv_read(uint16_t id, void *buf, uint16_t len)
 {
@@ -40,6 +44,13 @@ int port_nv_read(uint16_t id, void *buf, uint16_t len)
 
 int port_nv_write(uint16_t id, const void *buf, uint16_t len)
 {
+    if (s_nv_fail_after == 0) {
+        s_nv_fail_after = -1;
+        return BRIDGE_ERR_IO;
+    }
+    if (s_nv_fail_after > 0) {
+        s_nv_fail_after--;
+    }
     if (len > sizeof(s_nv[0].data)) {
         return -1;
     }
@@ -332,7 +343,8 @@ int port_set_name(uint8_t target, const uint8_t *name, uint8_t len)
     if (name == 0 || len == 0u) {
         return BRIDGE_ERR_PARAM;
     }
-    if (target != BRIDGE_NAME_TARGET_USB) {
+    if (target != BRIDGE_NAME_TARGET_USB &&
+        target != BRIDGE_NAME_TARGET_USB_MANUFACTURER) {
         return BRIDGE_ERR_UNSUPPORTED;      /* 接收器无 BLE 广播名 */
     }
     while ((n < len) && (n < HOST_NAME_BUF)) {
@@ -413,7 +425,7 @@ void port_on_leds(uint8_t led_state) { (void)led_state; }
 static bool     s_fw_active;
 static uint32_t s_fw_total;
 static uint32_t s_fw_written;
-static uint16_t s_fw_crc;
+static uint32_t s_fw_crc;
 static uint32_t s_fw_finish_cnt;
 static uint32_t s_fw_abort_cnt;
 static uint8_t  s_fw_buf[HOST_FW_BUF];
@@ -432,7 +444,7 @@ void host_fw_reset(void)
 
 uint32_t host_fw_total(void) { return s_fw_total; }
 uint32_t host_fw_written(void) { return s_fw_written; }
-uint16_t host_fw_finish_crc(void) { return s_fw_crc; }
+uint32_t host_fw_finish_crc(void) { return s_fw_crc; }
 uint32_t host_fw_finish_count(void) { return s_fw_finish_cnt; }
 uint32_t host_fw_abort_count(void) { return s_fw_abort_cnt; }
 
@@ -475,7 +487,7 @@ int port_fw_write(uint32_t offset, const uint8_t *d, uint16_t len)
     return BRIDGE_OK;
 }
 
-void port_fw_finish(uint16_t crc)
+void port_fw_finish(uint32_t crc)
 {
     s_fw_crc = crc;
     s_fw_finish_cnt++;

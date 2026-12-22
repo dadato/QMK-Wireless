@@ -45,7 +45,7 @@
 #define BRIDGE_BOARD_HAS_PAIR_KEY    1
 
 /* ---- USB 设备描述符标识（与目标键盘 via.json 一致） ---- */
-#define BRIDGE_USB_VID               0x0194u
-#define BRIDGE_USB_PID               0x0463u
+#define BRIDGE_USB_VID               0x3A27u
+#define BRIDGE_USB_PID               0xFFC1u
 
 #endif /* BRIDGE_BOARD_H */

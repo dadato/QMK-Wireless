@@ -14,4 +14,9 @@ void     bridge_app_init(void);
 /* 执行一次主循环体（模式/电量轮询） */
 void     bridge_app_poll(void);
 
+#if BRIDGE_BOARD_IS_DONGLE
+/* 接收器端口：在主循环处理无线配置命令与待发 ACK。 */
+void     bridge_fr2012a_command_poll(void);
+#endif
+
 #endif /* BRIDGE_APP_H */

@@ -23,8 +23,8 @@ bool     sdk_data_uart_write_byte(uint8_t b);
 bool     sdk_data_uart_tx_empty(void);
 void     sdk_data_uart_irq_enable(bool en);
 
-/* ---------------- 调试串口：printf 日志（仅 TX） ----------------
- * 键盘 = UART2(PA5)，接收器 = UART0(PA1)，由板级 BRIDGE_DBG_UART 选择。 */
+/* ---------------- 调试串口：printf 日志 ----------------
+ * 模组与接收器统一使用 UART2：PA4(RX)、PA5(TX)。 */
 void     sdk_dbg_uart_init(uint32_t baud);
 void     sdk_dbg_uart_write(const uint8_t *d, uint16_t len);
 
@@ -48,6 +48,11 @@ uint32_t sdk_flash_id(void);
 int      sdk_mac_get(uint8_t mac[6]);
 void     sdk_reset(void);
 void     sdk_enter_bootloader(void);
+
+/* ---------------- 看门狗（接收器 APP） ----------------
+ * 5 秒独立看门狗（32 kHz × 32000 × 5），到期直接复位；主循环每轮喂狗。 */
+void     sdk_wdt_enable(void);
+void     sdk_wdt_feed(void);
 
 /* ---------------- 低功耗（v1 保持常醒） ---------------- */
 void     sdk_sleep_disable(void);

@@ -93,7 +93,7 @@ def _dongle_diag2_raw():
 
     for d in hid.enumerate():
         p = d["path"].decode(errors="replace")
-        if d.get("vendor_id") == 0x0194 and d.get("product_id") == 0x0463 \
+        if d.get("vendor_id") == 0x3A27 and d.get("product_id") == 0xFFC0 \
                 and d.get("usage_page") == 0xFF60 and "mi_02" in p.lower():
             h = hid.device()
             h.open_path(d["path"])
@@ -221,7 +221,7 @@ def dongle_diag() -> None:
     dev = None
     for d in hid.enumerate():
         p = d["path"].decode(errors="replace")
-        if d.get("vendor_id") == 0x0194 and d.get("product_id") == 0x0463 \
+        if d.get("vendor_id") == 0x3A27 and d.get("product_id") == 0xFFC0 \
                 and d.get("usage_page") == 0xFF60 and "mi_02" in p.lower():
             dev = d
             break
@@ -339,7 +339,7 @@ def _dongle_diag_raw():
 
     for d in hid.enumerate():
         p = d["path"].decode(errors="replace")
-        if d.get("vendor_id") == 0x0194 and d.get("product_id") == 0x0463 \
+        if d.get("vendor_id") == 0x3A27 and d.get("product_id") == 0xFFC0 \
                 and d.get("usage_page") == 0xFF60 and "mi_02" in p.lower():
             h = hid.device()
             h.open_path(d["path"])
@@ -416,7 +416,7 @@ def do_verify(traffic_ms: int = 6000) -> None:
     dev = None
     for d in hid.enumerate():
         p = d["path"].decode(errors="replace")
-        if d.get("vendor_id") == 0x0194 and d.get("product_id") == 0x0463 \
+        if d.get("vendor_id") == 0x3A27 and d.get("product_id") == 0xFFC0 \
                 and d.get("usage_page") == 0xFF60 and "mi_02" in p.lower():
             dev = d
             break
@@ -602,7 +602,7 @@ def do_soak(count: int = 10000, wait_ms: int = 50) -> None:
     dev = None
     for d in hid.enumerate():
         p = d["path"].decode(errors="replace")
-        if d.get("vendor_id") == 0x0194 and d.get("product_id") == 0x0463 \
+        if d.get("vendor_id") == 0x3A27 and d.get("product_id") == 0xFFC0 \
                 and d.get("usage_page") == 0xFF60 and "mi_02" in p.lower():
             dev = d
             break

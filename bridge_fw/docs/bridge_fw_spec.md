@@ -436,8 +436,7 @@ Dongle 以**复合设备**枚举（3 接口 / EP1~EP3），使主机侧无需驱
 
 - 报文字节口径以对端 SK32 的 QMK `tmk_core/protocol/usb_descriptor.c` 为准
 - **VID/PID 必须与目标键盘的 `via.json` 一致**（VIA 据此匹配键盘定义）；
-  当前默认 `0x0194:0x0463`（KB17），配套 LD7_OLED 时在 `app/dongle/bridge_board.h`
-  覆盖为 `0x0194:0x0464`
+  当前默认 `0x3A27:0xFFC1`；可在 `port/fr2012a/board/dongle/bridge_board.h` 覆盖
 - 数据方向：键盘经 2.4G 上报的 HID/透传 → `sdk_usb_hid_send()` / `sdk_usb_tunnel_send()`；
   主机下发的 Raw HID（EP3 OUT）与 LED（EP0 `SET_REPORT`）→ 回传键盘
 

@@ -1,8 +1,8 @@
-/* CH582F/CH583 接收器（Dongle）—— 应用入口
+/* 接收器（Dongle）—— 通用应用入口（芯片无关）
  *
- * bridge_fw 仅构建接收器（make dongle），板级头取自 app/dongle/bridge_board.h
- * （BRIDGE_BOARD_IS_DONGLE / BRIDGE_BOARD_HAS_USB 由其给出，见 Makefile）。
- * 键盘侧无线模组已停用并改用 FR800x 方案（QMK 客户端 bridge_fw_client）。
+ * bridge_fw 仅构建接收器（make dongle）；板级头位于 port/<chip>/board/dongle/，
+ * 由 port.mk 通过 -I 指定（BRIDGE_BOARD_IS_DONGLE / BRIDGE_BOARD_HAS_USB）。
+ * FR2012A 由 ROM 约定入口，实际入口为 port/fr2012a/bridge_fr2012a_boot.c。
  *
  * 本文件**不引用任何芯片专有符号**：初始化与主循环全部经 port/<chip>/bridge_chip.h
  * 暴露的 bridge_chip_boot()/bridge_chip_poll() 入口（见该头分层说明）。

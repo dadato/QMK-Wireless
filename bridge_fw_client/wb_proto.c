@@ -17,7 +17,7 @@ uint16_t wb_encode(uint8_t *out, uint16_t cap, uint8_t type, uint8_t seq,
                    const uint8_t payload[], uint8_t len) {
     uint16_t total = WB_FRAME_OVERHEAD + len;
     if (!out || len > WB_MAX_PAYLOAD || cap < total || (len && !payload) ||
-        type < WB_TYPE_STATUS || type > WB_TYPE_RAW) {
+        type < WB_TYPE_STATUS || type > WB_TYPE_MAX) {
         return 0u;
     }
     out[0] = WB_SOF0;
@@ -56,7 +56,7 @@ bool wb_rx_byte(uint8_t b, wb_frame_t *out) {
         bool bad = s_rx_buf[0] != WB_SOF0 ||
                    (s_rx_idx > 1u && s_rx_buf[1] != WB_SOF1) ||
                    (s_rx_idx > 2u && s_rx_buf[2] != WB_VERSION) ||
-                   (s_rx_idx > 3u && (s_rx_buf[3] < WB_TYPE_STATUS || s_rx_buf[3] > WB_TYPE_RAW)) ||
+                   (s_rx_idx > 3u && (s_rx_buf[3] < WB_TYPE_STATUS || s_rx_buf[3] > WB_TYPE_MAX)) ||
                    (s_rx_idx > 5u && s_rx_buf[5] > WB_MAX_PAYLOAD);
         if (!bad) {
             if (s_rx_idx < 6u || s_rx_idx < WB_FRAME_OVERHEAD + s_rx_buf[5]) {

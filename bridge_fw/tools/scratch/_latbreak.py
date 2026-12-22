@@ -57,7 +57,7 @@ def dongle_hid_rtt(n=200):
     path = None
     for d in hid.enumerate():
         p = d["path"].decode(errors="replace")
-        if d.get("vendor_id") == 0x0194 and d.get("product_id") == 0x0463 \
+        if d.get("vendor_id") == 0x3A27 and d.get("product_id") == 0xFFC0 \
                 and d.get("usage_page") == 0xFF60 and "mi_02" in p.lower():
             path = d["path"]
             break

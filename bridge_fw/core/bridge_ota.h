@@ -1,7 +1,7 @@
-/* 固件 OTA 状态机（接收器：USB HID 收包 → Stage 区；WCH IAP 分区）
+/* 固件 OTA 状态机（接收器：USB HID 收包 → Stage 区；FR2012A 分区见 boot/fr2012a/layout.h）
  *
  * 协议（命令码见 bridge_types.h）：
- *   FW_BEGIN [total_len u32][crc16 u16] → 应答 [chunk_max u8]
+ *   FW_BEGIN [total_len u32][crc32 u32] → 应答 [chunk_max u8]
  *   FW_DATA  [offset u32][data ≤60B，4 对齐且顺序追加]
  *   FW_END   校验通过 → ACK → 置升级标志 + 复位（进 IAP 搬运）
  *   FW_ABORT 放弃本次传输

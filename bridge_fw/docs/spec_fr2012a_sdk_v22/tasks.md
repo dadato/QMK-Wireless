@@ -6,15 +6,15 @@
 对应规格：[spec.md](spec.md)
 
 ## T1 替换厂商 SDK
-- [x] 新建 `wireless/vendor/FREQCHIP/FR8000U-SDK-v2.2/`
-- [x] 复制 `components/`（排除 `modules/gui/`）
-- [x] 复制 `examples/none_evm/`（排除 `*.dis *.map *.hex *.bin *.txt *.uvgui* Objects/`）
-- [x] 复制 `tools/`
+- [x] 完整入库 `wireless/vendor/FREQCHIP/sdk_v2.2/fr8000u-customer/`（与 main 的 SDK 引用路径一致）
+- [x] 复制完整 `components/`（包含 `modules/gui/`）
+- [x] 复制完整 `examples/`（保留厂商随附文件）
+- [x] 复制完整 `tools/` 与 `docs/`
 - [x] 删除 `Dongle-TGK621-V1.0.0/` 与 `Dongle-TGK621-V1.0.0.zip`
 - 验证：新目录存在 `components/ble/library/libfr800x_stack.a`、`components/toolchain/gcc/ldscript.ld`
 
 ## T2 更新 `port/fr2012a/port.mk`
-- [x] `FR_ROOT` 指向 `FR8000U-SDK-v2.2`
+- [x] `FR_ROOT` 指向 `sdk_v2.2/fr8000u-customer`
 - [x] 源集合改为 `driver_pmu/driver_gpio/driver_uart_ex/driver_flash/co_log/boot_vectors`
 - [x] dongle 改用 SDK `usb_core.c`/`usb_dev.c` + port `usb_hid_user.c`
 - [x] 删除 `port/fr2012a/usb/usb_core.c`、`usb_dev.c`

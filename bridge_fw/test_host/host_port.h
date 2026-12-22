@@ -1,6 +1,6 @@
 /* 主机端验证用 port 层辅助接口（仅测试使用）
  *
- * 固件只保留接收器（Dongle）角色：UART 数据面（AA55/CRC16）与配置中继已随键盘目标
+ * 固件只保留接收器（Dongle）角色：UART 数据面（旧 AA55 帧）与配置中继已随键盘目标
  * 一并移除，故此处只保留接收器真正会用到的观测点。
  */
 #ifndef HOST_PORT_H
@@ -54,6 +54,7 @@ int      host_usb_pid(void);                /* -1 = 未调用 */
 
 /* ---- 非易失存储 ---- */
 void     host_nv_clear(void);
+void     host_nv_fail_after(int writes);
 
 /* ---- HID 全键释放（port_hid_release_all 调用计数） ---- */
 uint32_t host_hid_release_count(void);
@@ -63,7 +64,7 @@ void     host_hid_release_reset(void);
 void     host_fw_reset(void);
 uint32_t host_fw_total(void);
 uint32_t host_fw_written(void);
-uint16_t host_fw_finish_crc(void);
+uint32_t host_fw_finish_crc(void);
 uint32_t host_fw_finish_count(void);
 uint32_t host_fw_abort_count(void);
 const uint8_t *host_fw_data(uint32_t *len);

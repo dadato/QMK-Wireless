@@ -49,12 +49,12 @@
     return p;
   }
 
-  /** usage 列表 → NKRO 16B 位图（bit n → usage n+4） */
+  /** usage 列表 → NKRO 31B 位图（bit n → usage n+4，共248个usage） */
   function nkroFromUsages(usages) {
-    var p = new Uint8Array(16);
+    var p = new Uint8Array(31);
     (usages || []).forEach(function (u) {
       var idx = (u | 0) - 4;
-      if (idx >= 0 && idx < 128) { p[idx >> 3] |= (1 << (idx & 7)); }
+      if (idx >= 0 && idx < 248) { p[idx >> 3] |= (1 << (idx & 7)); }
     });
     return p;
   }

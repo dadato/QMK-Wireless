@@ -27,18 +27,18 @@
   var HID_USAGE_PAGE = 0xFF60;
 
   /* 两条通路的 HID 设备现在都上报 LD7 键盘的 VID/PID，以便桌面 VIA 命中同一份键盘定义：
-   *   Dongle   : VID 0x0194 / PID 0x0464（SET_USB_ID(0x20) 覆盖 USB 描述符后）
-   *   BLE HOGP : VID 0x0194 / PID 0x0464（SET_USB_ID(0x20) 同时改写 SDK DIS PnP ID 后）
+   *   Dongle   : VID 0x3A27 / PID 0xFFC1（APP 默认 USB 标识，可由 SET_USB_IDS 覆盖）
+   *   BLE HOGP : VID 0x3A27 / PID 0xFFC0（模组 BLE DIS PnP ID 默认值，可由 SET_BLE_IDS 覆盖）
    * 故两条通路的过滤器完全相同，仅靠 usagePage + VID/PID 已无法区分；改为用「是否存在
    * 键盘顶层集合」区分：Dongle IF2 为 vendor-only（无键盘集合），BLE HOGP 为单描述符复合
    * 设备（vendor 之外还有键盘 RID1/多媒体 RID2/系统 RID3）。本机同时存在两个 usagePage
    * 0xFF60 的集合，选择框会同时列出二者，按 HID 路径（Dongle 复合 IF2 vs BLE HOGP
    * service 00001812）选择亦可。
    */
-  var HID_VID_DONGLE = 0x0194;
-  var HID_PID_DONGLE = 0x0464;
-  var HID_VID_BLE    = 0x0194;
-  var HID_PID_BLE    = 0x0464;
+  var HID_VID_DONGLE = 0x3A27;
+  var HID_PID_DONGLE = 0xFFC1;
+  var HID_VID_BLE    = 0x3A27;
+  var HID_PID_BLE    = 0xFFC0;
 
   /* Dongle IF2 与键盘模组 BLE HOGP 的 VIA vendor 报表均为**隐式 Report ID 0**：
    *   Dongle   IF2 为只含 vendor 集合的独立 HID 接口，未声明任何 Report ID 项（USB 下合法）；
@@ -134,12 +134,12 @@
 
   /* ---------------- 自检报文 / 判定 ---------------- */
 
-  /** 32B 自检报文：byte0 = id_get_protocol_version，byte1/byte2 = VIA 协议版本（0x000D） */
+  /** 32B 自检报文：版本预置FFFF，只有VIA处理后改为000D才通过，纯回显不能通过。 */
   function buildSelfTest() {
     var buf = new Uint8Array(REPORT_LEN);
     buf[0] = VIA_ID_GET_PROTOCOL_VERSION;
-    buf[1] = (VIA_PROTOCOL_VERSION >> 8) & 0xFF;   /* 0x00 */
-    buf[2] = VIA_PROTOCOL_VERSION & 0xFF;          /* 0x0D */
+    buf[1] = 0xFF;
+    buf[2] = 0xFF;
     return buf;
   }
 
@@ -154,13 +154,14 @@
   }
 
   /** 判定 SK32 的 VIA 回包：byte0=0x01、byte1=0x00、byte2=0x0D */
-  function checkReply(u8) {
-    if (!u8 || u8.length < 3) {
+  function checkReply(u8, expected) {
+    if (!u8 || u8.length !== REPORT_LEN) {
       return { ok: false, detail: '回包长度不足（' + (u8 ? u8.length : 0) + 'B）' };
     }
     var hi = (VIA_PROTOCOL_VERSION >> 8) & 0xFF;
     var lo = VIA_PROTOCOL_VERSION & 0xFF;
     var ok = (u8[0] === VIA_ID_GET_PROTOCOL_VERSION) && (u8[1] === hi) && (u8[2] === lo);
+    if (expected) { for (var i = 3; i < REPORT_LEN; i++) { if (u8[i] !== expected[i]) { ok = false; break; } } }
     return {
       ok: ok,
       detail: (ok ? '回包合法' : ('回包不符：id=0x' + u8[0].toString(16).toUpperCase() +
@@ -235,6 +236,8 @@
     this.pending = null;
     /* 批量测试期间置 true：抑制无 waiter 时的 '←' 日志刷屏（每次回包一行会导致 10000 行） */
     this.quiet = false;
+    this.stats = { writes: 0, replies: 0, timeouts: 0, failures: 0, retries: 0, stale: 0 };
+    this.testSeq = 0;
   }
 
   ViaHid.isSupported = function () {
@@ -243,7 +246,7 @@
 
   /** 判断已授权设备是否命中本通路的筛选条件（usagePage + VID/PID + 键盘集合判别） */
   ViaHid.prototype._matches = function (dev) {
-    if (hasKeyboardCollection(dev) !== this.bleKind) { return false; }
+    /* 独立 BLE vendor 服务也可能无键盘集合，不能据此判定物理通路。 */
     for (var i = 0; i < this.filters.length; i++) {
       var f = this.filters[i];
       if (f.vendorId !== undefined && dev.vendorId !== f.vendorId) { continue; }
@@ -254,25 +257,22 @@
     return false;
   };
 
-  /** 本通路期望的设备标识（用于提示语）：VID 0x0194 / PID 0x0464 / RID（Dongle 0 / BLE 5）/ 键盘集合 */
+  /** 本通路期望的设备标识（用于提示语）：Dongle 默认 0x3A27/0xFFC1，BLE 默认 0x3A27/0xFFC0 / RID（0/5） */
   ViaHid.prototype._filterDesc = function () {
     var f = this.filters[0] || {};
     function h(v) { return '0x' + v.toString(16).toUpperCase().padStart(4, '0'); }
     return 'VID ' + h(f.vendorId) + ' / PID ' + h(f.productId) + ' / RID ' + this.reportId +
-      (this.bleKind ? '（含键盘集合的复合设备）' : '（vendor-only 集合）');
+      (this.bleKind ? '（请明确选择BLE设备）' : '（请明确选择2.4G接收器）');
   };
 
   /** 取本通路设备：优先复用本 origin 已授权的匹配设备（免弹框），否则按专属条件弹选择框 */
   ViaHid.prototype.requestDevice = async function () {
     if (!ViaHid.isSupported()) { throw new ViaError('当前浏览器不支持 WebHID'); }
-    var known = await navigator.hid.getDevices();
-    for (var i = 0; i < known.length; i++) {
-      if (this._matches(known[i])) { return known[i]; }
-    }
+    /* VID/PID相同且WebHID无总线属性：每条通路由用户明确选择，不自动复用猜测。 */
     var devices = await navigator.hid.requestDevice({ filters: this.filters });
     var picked = null;
     for (var j = 0; j < (devices ? devices.length : 0); j++) {
-      if (hasKeyboardCollection(devices[j]) === this.bleKind) { picked = devices[j]; break; }
+      if (this._matches(devices[j])) { picked = devices[j]; break; }
     }
     if (!picked) {
       throw new ViaError('未选择 ' + this._filterDesc() +
@@ -282,13 +282,16 @@
   };
 
   ViaHid.prototype.open = async function (dev) {
+    if (!this._matches(dev)) { throw new ViaError('设备不符合当前VID/PID/usagePage'); }
+    if (dev.opened) { throw new ViaError('设备已被另一通路打开，请先断开；WebHID不能自动识别BLE/USB总线'); }
     if (!dev.opened) { await dev.open(); }
     var self = this;
     this._detach();
     this.device = dev;
     this._onReport = function (e) { self._handleReport(e); };
     this._onDisconnect = function () {
-      self.log('WARN', 'Dongle HID 设备已断开');
+      self.log('WARN', 'HID 设备已断开');
+      if (self.pending) { self.pending.reject(new ViaError('HID设备已断开')); self._dropPending(null); }
       self.onDisconnect();
     };
     dev.addEventListener('inputreport', this._onReport);
@@ -313,6 +316,7 @@
   ViaHid.prototype.close = async function () {
     var dev = this.device;
     this._detach();
+    if (this.pending) { this.pending.reject(new ViaError('HID设备已关闭')); }
     this._dropPending(null);
     if (dev && dev.opened) { try { await dev.close(); } catch (e) { /* ignore */ } }
   };
@@ -324,15 +328,17 @@
    *  未命中的回包视作 stale（错序/重复）收集到 waiter.stale，不打断本次等待。 */
   ViaHid.prototype._handleReport = function (e) {
     if (e.reportId !== this.reportId || e.data.byteLength !== REPORT_LEN) { return; }
-    var u8 = new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength);
+    var u8 = new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength).slice();
     var waiter = this.pending;
     if (!waiter) { if (!this.quiet) { this.log('INFO', '← ' + hex(u8)); } return; }
     if (waiter.match && !waiter.match(u8)) {
+      this.stats.stale++;
       if (waiter.stale) { waiter.stale.push(u8); }
       return;
     }
     this.pending = null;
     clearTimeout(waiter.timer);
+    this.stats.replies++;
     waiter.resolve(u8);
   };
 
@@ -357,6 +363,8 @@
    *  返 { rx, stale }：stale 为等待期间收到的未命中回包（错序/重复）。供 soak 统计用。 */
   ViaHid.prototype.requestOnce = async function (buf, timeoutMs, matchFn) {
     if (!this.isConnected()) { throw new ViaError('HID 设备未连接'); }
+    if (!buf || buf.length !== REPORT_LEN) { throw new ViaError('VIA RAW必须32B'); }
+    if (this.pending) { throw new ViaError('已有VIA请求等待回包'); }
     timeoutMs = timeoutMs || DEFAULT_TIMEOUT_MS;
     var self = this;
     var stale = [];
@@ -368,30 +376,43 @@
       self.pending = { resolve: resolve, reject: reject, timer: timer, match: matchFn || null, stale: stale };
     });
     try {
-      await this.device.sendReport(this.reportId, buf);
+      this.stats.writes++;
+      var write = this.device.sendReport(this.reportId, buf);
+      await Promise.race([write, p]);
     } catch (e) {
       this._dropPending(p);
+      e.stale = stale.length;
+      if (e.name === 'ViaTimeout') { this.stats.timeouts++; } else { this.stats.failures++; }
       throw e;
     }
-    var rx = await p;
-    return { rx: rx, stale: stale };
+    try { var rx = await p; return { rx: rx, stale: stale }; }
+    catch (e) { e.stale = stale.length; this.stats.timeouts++; throw e; }
   };
 
   ViaHid.prototype.request = async function (buf, timeoutMs, retries) {
     if (!this.isConnected()) { throw new ViaError('HID 设备未连接'); }
+    if (!buf || buf.length !== REPORT_LEN) { throw new ViaError('VIA RAW必须32B'); }
+    if (this.pending) { throw new ViaError('已有VIA请求等待回包'); }
     timeoutMs = timeoutMs || DEFAULT_TIMEOUT_MS;
     retries = (retries === undefined) ? DEFAULT_RETRIES : retries;
     var lastErr = null;
     for (var attempt = 0; attempt <= retries; attempt++) {
-      var p = this._waitReply(timeoutMs);
+      if (attempt) { this.stats.retries++; }
+      var p = this._waitReply(timeoutMs); p.catch(function () {});
+      if (buf[0] === VIA_ID_GET_PROTOCOL_VERSION) {
+        this.pending.match = function (rx) { return rx[3] === buf[3] && rx[4] === buf[4]; };
+      }
       var wrote = true;
       try {
         this.log('INFO', '→ ' + hex(buf));
-        await this.device.sendReport(this.reportId, buf);
+        this.stats.writes++;
+      var write = this.device.sendReport(this.reportId, buf);
+      await Promise.race([write, p]);
       } catch (e) {
         wrote = false;
         this._dropPending(p);
         lastErr = e;
+        if (e.name === 'ViaTimeout') { this.stats.timeouts++; } else { this.stats.failures++; }
         this.log('WARN', '写 Raw HID（RID ' + this.reportId + '）失败（第 ' + (attempt + 1) + '/' + (retries + 1) + ' 次）：' + e.message);
       }
       if (wrote) {
@@ -399,6 +420,7 @@
           return await p;
         } catch (e) {
           lastErr = e;
+          this.stats.timeouts++;
           this.log('WARN', '第 ' + (attempt + 1) + '/' + (retries + 1) + ' 次无回包');
         }
       }
@@ -443,11 +465,12 @@
     opts = opts || {};
     var timeoutMs = opts.timeoutMs || DEFAULT_TIMEOUT_MS;
     var retries = (opts.retries === undefined) ? DEFAULT_RETRIES : opts.retries;
-    var tx = buildSelfTest();
+    transport.testSeq = ((transport.testSeq || 0) + 1) & 0xFFFF;
+    var tx = buildSelfTestSeq(transport.testSeq);
     var t0 = Date.now();
     var rx = await transport.request(tx, timeoutMs, retries);
     var elapsed = Date.now() - t0;
-    var verdict = checkReply(rx);
+    var verdict = checkReply(rx, tx);
     return { ok: verdict.ok, tx: tx, rx: rx, elapsedMs: elapsed, detail: verdict.detail };
   }
 
@@ -490,16 +513,20 @@
    *        stale=错序或重复的未命中回包数。 */
   async function soak(transport, opts) {
     opts = opts || {};
-    var total = opts.count || 10000;
+    var total = opts.count === undefined ? 10000 : opts.count;
     var gapMs = (opts.gapMs === undefined) ? 1 : opts.gapMs;
-    var timeoutMs = opts.timeoutMs || 800;
+    var timeoutMs = opts.timeoutMs === undefined ? 800 : opts.timeoutMs;
     var onProgress = opts.onProgress || function () {};
     var isCancelled = opts.isCancelled || function () { return false; };
 
+    if (!Number.isInteger(total) || total < 1 || total > 65536 || !Number.isFinite(gapMs) || gapMs < 0 || !Number.isFinite(timeoutMs) || timeoutMs < 1) {
+      throw new ViaError('测试次数1..65536、间隔非负、超时必须正数');
+    }
     var prevQuiet = transport.quiet;
     transport.quiet = true;   /* 抑制逐包 '←' 日志 */
     var rtts = [];
     var loss = 0, bad = 0, stale = 0, done = 0, cancelled = false;
+    var timeouts = 0, failures = 0, records = [];
     var t0 = nowMs();
     try {
       for (var i = 0; i < total; i++) {
@@ -512,13 +539,16 @@
             return u8[3] === (seq & 0xFF) && u8[4] === ((seq >> 8) & 0xFF);
           });
           stale += r.stale.length;
-          var v = checkReply(r.rx);
+          var v = checkReply(r.rx, tx);
           if (v.ok) { rtts.push(nowMs() - ts); } else { bad++; }
+          records.push({ seq: seq, outcome: v.ok ? 'pass' : 'bad_reply', tx: hex(tx), rx: hex(r.rx), elapsedMs: nowMs() - ts, stale: r.stale.length });
         } catch (e) {
-          loss++;
+          loss++; stale += e.stale || 0;
+          if (e.name === 'ViaTimeout') { timeouts++; } else { failures++; }
+          records.push({ seq: seq, outcome: e.name === 'ViaTimeout' ? 'timeout' : 'failure', tx: hex(tx), error: e.message, elapsedMs: nowMs() - ts });
         }
         done++;
-        onProgress({ done: done, total: total, ok: rtts.length, loss: loss, bad: bad, stale: stale });
+        onProgress({ done: done, total: total, ok: rtts.length, loss: loss, bad: bad, stale: stale, timeouts: timeouts, failures: failures, retries: 0 });
         if (gapMs > 0) { await sleep(gapMs); }
       }
     } finally {
@@ -534,7 +564,9 @@
       lossRate: done ? (loss / done) : 0,
       rtt: computeStats(rtts),
       elapsedMs: nowMs() - t0,
-      cancelled: cancelled
+      cancelled: cancelled, timeouts: timeouts, failures: failures, retries: 0, records: records,
+      path: transport.bleKind ? 'BLE' : '2.4G', timestamp: new Date().toISOString(),
+      device: transport.device ? { vendorId: transport.device.vendorId, productId: transport.device.productId, productName: transport.device.productName } : null
     };
   }
 
@@ -563,4 +595,5 @@
     percentile: percentile,
     hex: hex
   };
-})(typeof window !== 'undefined' ? window : this);
+  if (typeof module === 'object' && module.exports) { module.exports = global.DbgVia; }
+})(typeof window !== 'undefined' ? window : globalThis);

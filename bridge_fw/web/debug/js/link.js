@@ -1,18 +1,11 @@
-/* 链路层 —— WebSerial 收发 / 出帧间隔 / ACK 匹配 / 心跳 / 事件自动应答
- *
- * 行为对齐 tools/sk32sim/link.py（SK32 角色）：
- *   - 出帧间隔 >= max(5ms, 本帧线上时间 + 0.5ms)（8N1 → 10 bit/byte）
- *   - 每 1000ms 发 CMD_PING；收到桥的 PING（flags=0）回 EVT_PONG（flags=ACK, seq 取原帧）
- *   - 控制命令按 (cmd, seq) 匹配 ACK/ERR 应答；默认超时 600ms、重试 1 次
- *   - 事件帧（0x80..0x87）带 ACK_REQ 时自动回 ACK（cmd/seq 取原帧）
- *   - 统计：TX/RX/CRC 错/超时/ERR/事件··/PING··/DUP
- */
+/* WebSerial v3 链路：921600上限；ACK按payload TYPE/SEQ匹配，无旧心跳/事件自动ACK。
+ * ACK仅表示受理，真实无线回路由VIA输入回包验证。 */
 (function (global) {
   'use strict';
 
   var F = global.DbgFrame || require('./frame.js');
 
-  var BAUD = 921600;             /* 默认波特率（SPEC §4.1：模组默认 921600 8N1；可由 opts.baud 覆盖） */
+  var BAUD = 921600;             /* 默认及本轮允许的最高速率 */
   var MIN_GAP_MS = 5;           /* SPEC §4.5 */
   var HEALTH_WINDOW_MS = 3500;  /* SPEC §5.2：最近收到桥 PING 的窗口 */
 
@@ -52,7 +45,9 @@
     this.onEvent = opts.onEvent || function () {};
     this.onDisconnect = opts.onDisconnect || function () {};
 
-    this.baud = opts.baud || BAUD;
+    this.baud = opts.baud === undefined ? BAUD : opts.baud;
+    if (!Number.isInteger(this.baud) || this.baud < 1 || this.baud > BAUD) { throw new F.BridgeError('串口速率必须为 1..921600'); }
+    this.statsRetries = 0; this.lastRxMs = null; this._txQueue = Promise.resolve();
     this.gapMs = (opts.gapMs === undefined) ? MIN_GAP_MS : opts.gapMs;
     this.heartbeatMs = (opts.heartbeatMs === undefined) ? 1000 : opts.heartbeatMs;
     this.autoAck = (opts.autoAck === undefined) ? true : opts.autoAck;
@@ -95,6 +90,8 @@
   /* ---------------- 连接生命周期 ---------------- */
   /** 打开端口并挂上读/写流与 RX 循环（connect 与自动探测共用） */
   Link.prototype._attach = async function (p) {
+    if (!Number.isInteger(this.baud) || this.baud < 1 || this.baud > BAUD) { throw new F.BridgeError('串口速率必须为 1..921600'); }
+    this.parser = new F.Parser(this._onCrcError.bind(this)); this._eventQ = [];
     await p.open({ baudRate: this.baud, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none' });
     this.port = p;
     this.closed = false;
@@ -105,7 +102,7 @@
     this._rxTask = this._rxLoop();
   };
 
-  /** 免 OS 弹框：遍历已授权串口，用 GET_VERSION 探测桥协议；命中者保持打开并返回。
+  /** 免 OS 弹框：遍历已授权串口，用 GET_STATUS 探测 v3 协议；命中者保持打开并返回。
    *  思路对齐 via_test.js 用 navigator.hid.getDevices() 复用已授权 HID 设备。
    *  @returns {Promise<SerialPort|null>} */
   Link.prototype._pickAuthorized = async function () {
@@ -119,7 +116,8 @@
       var info = cand.getInfo ? cand.getInfo() : {};
       try {
         await this._attach(cand);
-        await this.request(F.CMD.GET_VERSION, null, 500, 1);
+        await this.request(F.CMD.GET_STATUS, null, 500, 0);
+        await this.waitEvent(500, F.TYPE.STATUS);
         this.log('OK', '串口 #' + i + ' 应答桥协议（VID 0x' +
           ((info.usbVendorId || 0)).toString(16) + ' / PID 0x' + ((info.usbProductId || 0)).toString(16) + '），选用该端口');
         return cand;
@@ -159,7 +157,8 @@
   /** 启停本机心跳（Web 侧周期 PING）。仅影响本端发心跳，不改桥侧 SET_HEARTBEAT 状态。
    *  @returns {boolean} 当前是否启用 */
   Link.prototype.setLocalHeartbeat = function (enabled) {
-    this.localHbEnabled = (enabled !== false);
+    if (enabled) { throw new F.BridgeError('v3 无 PING/PONG 心跳命令'); }
+    this.localHbEnabled = false;
     if (!this.localHbEnabled) {
       if (this._hbTimer) { clearInterval(this._hbTimer); this._hbTimer = null; }
       this.log('WARN', '本机心跳已停发（不再周期发送 PING）');
@@ -188,10 +187,17 @@
   Link.prototype.isConnected = function () { return !this.closed && !!this.port; };
 
   /* ---------------- 发送 ---------------- */
-  Link.prototype._writeFrame = async function (cmd, seq, flags, payload, timeoutMs) {
+  Link.prototype._writeFrame = function (cmd, seq, flags, payload, timeoutMs) {
+    var self = this;
+    var p = this._txQueue.then(function () { return self._writeFrameNow(cmd, seq, flags, payload, timeoutMs); });
+    this._txQueue = p.catch(function () {}); return p;
+  };
+  Link.prototype._writeFrameNow = async function (cmd, seq, flags, payload, timeoutMs) {
     if (this.closed || !this.writer) { throw new F.BridgeError('串口已关闭'); }
     var p = payload || new Uint8Array(0);
-    var raw = F.encode(cmd, seq, flags, p);
+    if (flags) { throw new F.BridgeError('v3 不含 FLAGS'); }
+    if (!F.validPayload(cmd, p)) { throw new F.BridgeError('v3 TYPE 或载荷结构不合法'); }
+    var raw = F.encode(cmd, seq, p);
     /* D14：出帧间隔 >= max(5ms, 线上时间 + 0.5ms) */
     var wireMs = raw.length * 10 / this.baud * 1000;
     var need = Math.max(this.gapMs, wireMs + 0.5);
@@ -222,20 +228,24 @@
 
   /** 心跳 PING（不等待 PONG；PONG 计数在 RX 处理） */
   Link.prototype.ping = function () {
-    return this._writeFrame(F.CMD.PING, this.nextSeq(), 0, new Uint8Array(0));
+    throw new F.BridgeError('v3 不支持 PING/PONG');
   };
 
   /** 控制命令：发送并等待 (cmd,seq) 匹配的 ACK/ERR 帧 */
   Link.prototype.request = async function (cmd, payload, timeoutMs, retries) {
     timeoutMs = timeoutMs || 600;
     retries = (retries === undefined) ? 1 : retries;
+    var params = payload || new Uint8Array(0);
+    var body = new Uint8Array(params.length + 2); body.set([cmd, params.length]); body.set(params, 2);
+    if (!Number.isInteger(cmd) || !F.validPayload(F.TYPE.COMMAND, body)) { throw new F.BridgeError('v3 不支持该命令或参数格式'); }
     var seq = this.nextSeq();
-    var key = cmd + ':' + seq;
+    var key = F.TYPE.COMMAND + ':' + seq;
     var lastErr = null;
     for (var attempt = 0; attempt <= retries; attempt++) {
-      var p = this._waitReply(key, timeoutMs);
+      if (attempt) { this.statsRetries++; }
+      var p = this._waitReply(key, timeoutMs); p.catch(function () {});
       try {
-        await this._writeFrame(cmd, seq, 0, payload || new Uint8Array(0));
+        await Promise.race([this._writeFrame(F.TYPE.COMMAND, seq, 0, body), p.catch(function () {})]);
       } catch (e) {
         this._dropPending(key);
         throw e;
@@ -263,7 +273,8 @@
     var key = cmd + ':' + seq;
     var lastErr = null;
     for (var attempt = 0; attempt <= retries; attempt++) {
-      var p = this._waitReply(key, timeoutMs);
+      if (attempt) { this.statsRetries++; }
+      var p = this._waitReply(key, timeoutMs); p.catch(function () {});
       try {
         await this._writeFrame(cmd, seq, flags || 0, payload || new Uint8Array(0));
       } catch (e) {
@@ -293,6 +304,7 @@
    * @param {number} gapMs   连发间隔（默认 1ms）
    */
   Link.prototype.requestBurst = async function (cmd, payload, totalMs, gapMs) {
+    throw new F.BridgeError('v3 已禁用旧穿窗/OTA命令路径');
     totalMs = totalMs || 3000;
     gapMs = (gapMs === undefined) ? 1 : gapMs;
     var seq = this.nextSeq();
@@ -378,7 +390,7 @@
     return rec;
   };
 
-  Link.prototype._handle = function (fr) {
+  Link.prototype._handleLegacyUnused = function (fr) {
     this.stats.rxFrames++;
 
     /* 桥的心跳 PING（flags=0）→ 回 PONG（镜像 SK32 行为） */
@@ -418,6 +430,19 @@
     this._emit('RX', fr, null, 'RX');
     this.log('WARN', '未处理帧 cmd=' + fr.name() + ' seq=' + fr.seq +
       ' flags=0x' + fr.flags.toString(16) + ' payload=' + fr.hex());
+  };
+
+  Link.prototype._handle = function (fr) {
+    this.stats.rxFrames++; this.lastRxMs = this.nowMs();
+    this._emit('RX', fr, F.encode(fr.type, fr.seq, fr.payload), fr.kind());
+    if (fr.type === F.TYPE.ACK) {
+      if (fr.isErr()) { this.stats.errorsRx++; }
+      var key = fr.payload[0] + ':' + fr.payload[1], w = this.pending[key];
+      if (w) { clearTimeout(w.timer); delete this.pending[key]; w.resolve(fr); }
+      return;
+    }
+    this.stats.events++; this._pushEvent(fr);
+    try { this.onEvent(fr); } catch (e) { this.log('ERR', e.message); }
   };
 
   /* ---------------- 事件等待 ---------------- */
@@ -468,8 +493,8 @@
   /* ---------------- 健康度 ---------------- */
   Link.prototype.healthOk = function (windowMs) {
     var win = (windowMs === undefined) ? HEALTH_WINDOW_MS : windowMs;
-    if (this.lastPingRxMs === null) { return false; }
-    return (this.nowMs() - this.lastPingRxMs) <= win;
+    if (this.lastRxMs === null) { return false; }
+    return (this.nowMs() - this.lastRxMs) <= win;
   };
 
   Link.prototype.statsSnapshot = function () {
@@ -477,7 +502,8 @@
     return {
       txFrames: s.txFrames, rxFrames: s.rxFrames, crcErrors: s.crcErrors,
       pingRx: s.pingRx, pongRx: s.pongRx, events: s.events,
-      timeouts: s.timeouts, errorsRx: s.errorsRx
+      timeouts: s.timeouts, errorsRx: s.errorsRx, retries: this.statsRetries,
+      parserTimeouts: this.parser.timeouts, invalidPayloads: this.parser.invalidPayloads
     };
   };
 

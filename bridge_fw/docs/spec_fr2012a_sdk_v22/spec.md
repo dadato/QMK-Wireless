@@ -81,16 +81,16 @@ USB DP=PA4 / DM=PA5（func 0x05）、LED=PB1、PAIR=PB0、调试 TX=PA1（UART0�
 ## 4. 实施方案
 
 ### 4.1 SDK 目录
-- 新增 `wireless/vendor/FREQCHIP/FR8000U-SDK-v2.2/`，从新 SDK 复制：
-  - `components/`（**排除** `components/modules/gui/`，LVGL 约 194MB，键盘不用）
-  - `examples/none_evm/`（排除 `*.dis *.map *.hex *.bin *.txt *.uvgui* Objects/`）
+- 完整纳入 `wireless/vendor/FREQCHIP/sdk_v2.2/fr8000u-customer/`（与 main 的 SDK 引用路径一致），从指定 SDK 原样复制：
+  - `components/`（包含 `components/modules/gui/`）
+  - `examples/`（包含全部示例及厂商随附文件）
   - `tools/`
-  - 不复制 `docs/*.pdf`（原始资料已在 `FR2012资料`）
+  - `docs/`（包含 PDF 文档）
 - 删除 `wireless/vendor/FREQCHIP/Dongle-TGK621-V1.0.0/` 与 `Dongle-TGK621-V1.0.0.zip`。
 - 旧 `FR201x-U资料打包`/`SK32...` 目录与本任务无关，不动。
 
 ### 4.2 `port/fr2012a/port.mk`
-- `FR_ROOT ?= $(ROOT)/../vendor/FREQCHIP/FR8000U-SDK-v2.2`
+- `FR_ROOT ?= $(ROOT)/../vendor/FREQCHIP/sdk_v2.2/fr8000u-customer`
 - `CHIP_SDK_SRC` 改为：`driver_pmu.c driver_gpio.c driver_uart_ex.c driver_flash.c
   co_log.c boot_vectors.c`
 - dongle：`$(FR_COMP)/driver/usb_core.c $(FR_COMP)/driver/usb_dev.c

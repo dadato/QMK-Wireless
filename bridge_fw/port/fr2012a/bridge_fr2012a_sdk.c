@@ -84,6 +84,37 @@ void sdk_delay_ms(uint32_t ms)
     co_delay_100us(ms * 10u);
 }
 
+/* ============================ 看门狗（接收器 APP） ============================
+ * 32 kHz × 5 秒独立看门狗，关闭中断，到期直接复位整机；主循环每轮喂狗。
+ * 必须调用 wdt_init() 而不能只 wdt_Enable()：只有 wdt_init() 会设置计数/超时
+ * 并清除 PMU_REG_RST_CTRL 中的 PMU_WTD_RST_DIS，否则看门狗无法真正复位芯片。 */
+#define SDK_WDT_COUNT    (32000u * 5u)
+#define SDK_WDT_TIMEOUT  0xFFu
+
+static bool s_sdk_wdt_started;
+
+void sdk_wdt_enable(void)
+{
+    if (!s_sdk_wdt_started) {
+        wdt_Init_t cfg;
+
+        cfg.WdtCount   = SDK_WDT_COUNT;
+        cfg.Timeout    = SDK_WDT_TIMEOUT;
+        cfg.IRQ_Enable = WDT_IRQ_DISABLE;
+        wdt_init(cfg);
+        s_sdk_wdt_started = true;
+    } else {
+        wdt_Enable();
+    }
+}
+
+void sdk_wdt_feed(void)
+{
+    if (s_sdk_wdt_started) {
+        wdt_Refresh();
+    }
+}
+
 /* ============================ UART0（桥数据面） ============================
  * 板级引脚见 board/$(TARGET)/bridge_board.h：PA0=UART0_RXD、PA1=UART0_TXD。
  * 注：PA0/PA1 同时是 ROM 串口烧录口（FREQCHIP_Download TX→PA0、RX→PA1）。
@@ -171,9 +202,9 @@ void sdk_data_uart_irq_enable(bool en)
 /* UART0 中断向量说明：键盘侧 UART 数据面（AA55 协议）已随键盘目标移除，
  * uart0_isr 不再提供；接收器与主机走 USB（port/fr2012a/usb/）。 */
 
-/* ============================ 调试串口（仅 TX） ============================
- * 键盘：PA5 = UART2_TXD（复用号 0x0B，见 FR201x-U 参考手册 附录 I）
- * 接收器：PA1 = UART0_TXD（复用号 0x04；PA5 已被 USB_DM 占用）
+/* ============================ 调试串口 ============================
+ * 模组与接收器统一使用 UART2：PA4 = UART2_RXD、PA5 = UART2_TXD（复用号 0x0B）。
+ * PA0/PA1 保留给芯片自带 BOOT UART 烧录。
  */
 static UART_HandleTypeDef s_dbg_uart;
 static bool               s_dbg_uart_ready;
@@ -186,6 +217,10 @@ void sdk_dbg_uart_init(uint32_t baud)
 
     memset(&s_dbg_uart, 0, sizeof(s_dbg_uart));
 #if BRIDGE_DBG_UART == 2
+    pmu_set_pin_to_CPU((enum system_port_t)(BRIDGE_PIN_DBG_RX_PORT - 'A'), 1u << BRIDGE_PIN_DBG_RX_NUM);
+    pmu_set_pin_to_CPU((enum system_port_t)(BRIDGE_PIN_DBG_TX_PORT - 'A'), 1u << BRIDGE_PIN_DBG_TX_NUM);
+    system_set_port_mux(BRIDGE_PIN_DBG_RX_PORT - 'A', BRIDGE_PIN_DBG_RX_NUM,
+                        FR_MUX_UART2);
     system_set_port_mux(BRIDGE_PIN_DBG_TX_PORT - 'A', BRIDGE_PIN_DBG_TX_NUM,
                         FR_MUX_UART2);
     s_dbg_uart.UARTx = Uart2;
@@ -287,12 +322,12 @@ int sdk_flash_write(uint32_t addr, const void *buf, uint16_t len)
     if (buf == 0 || len == 0u) {
         return -1;
     }
-    return (flash_write(addr, len, (uint8_t *)buf) == 0u) ? 0 : -1;
+    return (flash_write(addr, len, (uint8_t *)buf) != 0u) ? 0 : -1;
 }
 
 int sdk_flash_erase(uint32_t addr, uint32_t len)
 {
-    return (flash_erase(addr, len) == 0u) ? 0 : -1;
+    return (flash_erase(addr, len) != 0u) ? 0 : -1;
 }
 
 uint32_t sdk_flash_id(void)

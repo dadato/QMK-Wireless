@@ -1,7 +1,7 @@
 /* 平台接口层（port）
  *
  * core/ 只依赖本头文件，不依赖任何 SDK。
- *   - 目标侧实现：port/ch58x/bridge_port_ch58x.c（WCH CH58x SDK + 厂商 2.4G 用例）
+ *   - 目标侧实现：port/fr2012a/bridge_port_fr2012a.c（FreqChip FR800x SDK）
  *   - 主机侧实现：test_host/port_host.c（用于 PC 上验证协议与状态机）
  */
 #ifndef BRIDGE_PORT_H
@@ -33,12 +33,12 @@ int      port_radio_adv_resume(uint8_t mode);
 int      port_radio_connect_profile(uint8_t mode, uint8_t profile);
 int      port_radio_unpair(uint8_t mode, uint8_t profile);
 int      port_radio_set_report_period_ms(uint8_t mode, uint16_t ms);
-/* 2.4G 建链取证快照（仅诊断，24B，布局见 port/ch58x/bridge_ch58x_sdk.h 的
- * sdk_rf24_diag）；非 2.4G 平台返回 UNSUPPORTED。 */
+/* 2.4G/BLE 建链取证快照（仅诊断，24B，布局见 port/fr2012a/bridge_fr2012a_sdk.h
+ * 的 sdk_rf24_diag）；未实现的平台返回 UNSUPPORTED。 */
 int      port_radio_diag(uint8_t *out, uint8_t *out_len);
 
-/* BLE HID 服务注册取证（仅诊断，32B，布局见 port/ch58x/bridge_ble_hidsvc.c 的
- * port_hid_diag）：out[0]=注册返回值(0xFF=未调用)，随后 4 个 uint16(LE) 句柄
+/* BLE HID 服务注册取证（仅诊断，32B，布局见 port/fr2012a/bridge_fr2012a_sdk.h
+ * 的 port_hid_diag）：out[0]=注册返回值(0xFF=未调用)，随后 4 个 uint16(LE) 句柄
  * （服务/ReportMap/vendor IN/vendor OUT），out[9]=报表条数，out[10]=属性表项数，
  * out[11]=复位源，out[12]/out[13]=面包屑(prev/now)；
  * out[14..17]/out[18..21]/out[22..25] = 3 个 uint32(LE) 出站 notify 计数：
@@ -81,7 +81,7 @@ int      port_radio_test_mode(uint8_t mode, uint8_t channel, uint8_t power);
  * 无常驻 BOOT 的平台（fr2012a v1）port_fw_begin 返回 UNSUPPORTED。 */
 int      port_fw_begin(uint32_t total_len);                       /* 校验长度、准备暂存区 */
 int      port_fw_write(uint32_t offset, const uint8_t *d, uint16_t len); /* 顺序写（4 对齐） */
-void     port_fw_finish(uint16_t crc);   /* 写升级标志（IAP）+ 复位，正常不复返 */
+void     port_fw_finish(uint32_t crc);   /* 写升级标志（IAP）+ 复位，正常不复返 */
 void     port_fw_abort(void);            /* 放弃（暂存区残留由下次 begin 覆盖） */
 
 /* ---------------- 日志（独立 UART，仅 TX） ---------------- */

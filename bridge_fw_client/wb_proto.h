@@ -25,6 +25,10 @@
 #define WB_TYPE_LED     0x25u
 #define WB_TYPE_GPIO    0x26u
 #define WB_TYPE_RAW     0x27u
+#define WB_TYPE_BATTERY_VOLTAGE 0x28u
+#define WB_TYPE_RF_TEST_STATUS 0x29u
+#define WB_TYPE_BUILD_TIME     0x2Au
+#define WB_TYPE_MAX     WB_TYPE_BUILD_TIME
 
 #define WB_CMD_SET_MODE    0x31u
 #define WB_CMD_SET_CHANNEL 0x32u
@@ -41,6 +45,28 @@
 #define WB_CMD_COMMIT      0x3Du
 #define WB_CMD_RESET_PIN   0x3Eu
 #define WB_CMD_GET_PIN     0x40u
+#define WB_CMD_CONFIG_BATTERY_SAMPLE 0x41u
+#define WB_CMD_SET_BATTERY_SOURCE 0x42u
+#define WB_CMD_GET_BATTERY_VOLTAGE 0x43u
+#define WB_CMD_SET_USB_NAME 0x44u
+#define WB_CMD_SET_USB_IDS  0x45u
+#define WB_EVT_USB_CONFIG_RESULT 0x05u /* EVENT参数：command, 原seq, status；0表示接收器已保存并应用 */
+#define WB_USB_NAME_MAX 21u
+#define WB_CMD_RF_TEST_START 0x46u
+#define WB_CMD_RF_TEST_STOP 0x47u
+#define WB_CMD_RF_TEST_GET_STATUS 0x48u
+#define WB_CMD_SET_BLE_IDS 0x49u
+#define WB_CMD_GET_BUILD_TIME 0x4Au
+#define WB_CMD_SET_BLE_BATTERY_REPORT 0x4Bu
+#define WB_CMD_FACTORY_RESET 0x4Cu
+#define WB_CMD_SET_BLE_MANUFACTURER 0x4Du
+#define WB_CMD_SET_BLE_PRODUCT_NAME 0x4Eu
+#define WB_CMD_SET_USB_MANUFACTURER 0x4Fu
+#define WB_CMD_SET_USB_AUTO_SYNC 0x50u
+#define WB_USB_MANUFACTURER_MAX 21u
+#define WB_BLE_TEXT_MAX 24u
+#define WB_RF_TEST_MODE_CW 1u
+#define WB_RF_TEST_STATUS_LEN 9u
 
 /* wb_tx_hid()使用报告ID，不是UART命令码。 */
 #define WB_CMD_HID_KEYBOARD 1u

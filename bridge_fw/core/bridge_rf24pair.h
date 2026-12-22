@@ -6,7 +6,7 @@
  *
  * 帧格式（rf24 数据面扩展，type 之后固定 2 字节 link_id 小端 + 1 字节帧序号）：
  *   [type][link_id(2B)][seq][payload...]
- *     - 数据帧 link_id = CRC16(绑定密钥)；与本地不符的帧由 RF 层丢弃
+ *     - 数据帧 link_id = CRC32(绑定密钥) 的低 16 位；与本地不符的帧由 RF 层丢弃
  *     - 配对帧 link_id = 0xFFFF（任何状态下可收发）
  *     - seq = RF 层出站序号（每入队一帧 +1，重发沿用）；RF 层据此去重后剥除
  *
@@ -35,16 +35,16 @@ typedef struct {
     uint16_t magic;          /* RF24_BOND_MAGIC */
     uint8_t  version;
     uint8_t  bound;          /* 1 = 已绑定 */
-    uint8_t  key[4];         /* 链路密钥（CRC16 → link_id） */
+    uint8_t  key[4];         /* 链路密钥（CRC32 低 16 位 → link_id） */
     uint8_t  peer_id[4];     /* 对端芯片 ID（MAC 末 4B） */
     uint8_t  rand[4];        /* 本次配对随机数 */
-    uint16_t crc;            /* CRC16(前 16B) */
+    uint32_t crc;            /* CRC32(前 16B) */
 } bridge_rf24_bond_t;
 
 /* ---------------- 接口 ---------------- */
 void     bridge_rf24pair_init(void);       /* 上电从 NV 装载（无效即未绑定） */
 bool     bridge_rf24pair_is_bound(void);
-uint16_t bridge_rf24pair_link_id(void);    /* CRC16(key,4)；未绑定 = 0 */
+uint16_t bridge_rf24pair_link_id(void);    /* CRC32(key,4) 低 16 位；未绑定 = 0 */
 const bridge_rf24_bond_t *bridge_rf24pair_get(void);
 
 /* 进入配对窗口时调用：生成新 rand，防复用旧随机数造成误配 */

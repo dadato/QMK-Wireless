@@ -1,3 +1,8 @@
+/* 厂商旧式USB OTA例程，保留其OS任务/命令结构，非桥AA55 BOOT升级入口。
+ * 当前usb_hid_user的EP3接收回调不投递此任务；本文件不提供自动接入能力。
+ * 若由其他调用者使用，必须在任务上下文提供完整、已验证长度的OTA命令；
+ * 本实现无接收长度参数、无完整边界校验，不能当作任意USB字节流解析器。
+ * 响应走EP3旧发送接口，忙时可能跳过，不具有桥EP4持久队列交付语义。 */
 #include "usb_hid_ota.h"
 #include "ota.h"
 #include "os_mem.h"
@@ -11,8 +16,12 @@
 #include "co_log.h"
 #undef LOG_LOCAL_LEVEL
 #define LOG_LOCAL_LEVEL        (LOG_LEVEL_NONE)
+/* 厂商日志标签；本文件将本地日志级别设为NONE，保留原日志调用。 */
 static const char *app_tag = "usb_ota";
 
+/* first_loop由外部管理，首次命令置OTA状态并按需分配512B缓冲；
+ * ota_recving_buffer在本文件后续未使用/释放。at_data_idx为命令计数，非字节偏移。
+ * task_id是OS任务句柄，供外部投递事件，本文件不自行注册USB接收事件源。 */
 extern  uint8_t first_loop;
 static uint8_t *ota_recving_buffer = NULL;
 static uint16_t at_data_idx;
@@ -21,6 +30,8 @@ uint16_t usb_hid_ota_task_id;
 
 
 
+/* OS事件入口：event->param为OTA命令指针，接收事件调用同步处理函数；
+ * 测试事件只输出字符。返回EVT_CONSUMED，未识别事件也消费；不释放param。 */
 static int usb_hid_ota_task_func(os_event_t *event)
 {
     switch(event->event_id)
@@ -36,16 +47,26 @@ static int usb_hid_ota_task_func(os_event_t *event)
 
     return EVT_CONSUMED;
 }
+/* 无参数/返回值；创建厂商OS任务并保存句柄，不配置USB或启动桥BOOT。 */
 void usb_hid_ota_task_init(void )
 {
     usb_hid_ota_task_id = os_task_create(usb_hid_ota_task_func);
 }
+/* 无参数；从A区信息中的image_size推导暂存区起点，返回Flash字节偏移，
+ * 不是QSPI映射绝对地址；此处不验证A区信息或暂存空间容量。 */
 static uint32_t app_otas_get_storage_address(void)
 {
     struct image_info_t *image_info = (struct image_info_t *)(QSPI0_DAC_ADDRESS+A_ZONE_INFO_OFFSET);
     return (image_info->jump_table.image_size + A_ZONE_IMAGE_OFFSET);  //partA, then return partB flash Addr
 }
 
+/* 同步处理一条厂商OTA命令，仅任务上下文调用；p_data指向完整命令结构及尾随数据，
+ * 地址字段为Flash字节偏移，length/firmware_length单位B；调用方保证结构与长度有效。
+ * 返回无；函数不释放p_data，只释放自己分配的响应。可能擦写Flash或直接复位。
+ * 流程：查询暂存基址→按页擦除→按地址写入→REBOOT生成B区镜像信息并复位；
+ * OTA_CRC_CHECK才启用超时、地址连续性检查及主机提供的整包CRC32比较。
+ * 基础响应为原操作码/长度/结果加命令相关结构，分配尾部64B供EP3固定报表发送；
+ * “发送”仅尝试写FIFO，不等待主机确认，也不能保证擦写失败均转为错误结果。 */
 void usb_hid_otas_recv_data(uint8_t *p_data)
 {
     struct app_ota_cmd_hdr_t *cmd_hdr = (struct app_ota_cmd_hdr_t *)p_data;
@@ -108,6 +129,8 @@ void usb_hid_otas_recv_data(uint8_t *p_data)
             break;
         case OTA_CMD_PAGE_ERASE:
         {
+            /* 只检查不低于推导出的暂存区；低地址分支直接break，result仍保留SUCCESS，
+             * 此处没有Flash上界/扇区对齐校验，不能据响应推断完整擦除验证。 */
             rsp_hdr->rsp.page_erase.base_address = cmd_hdr->cmd.page_erase.base_address;
 #if 1
             ///co_printf("cur_code_addr:%x\r\n",new_bin_base);
@@ -124,6 +147,8 @@ void usb_hid_otas_recv_data(uint8_t *p_data)
         break;
 		case OTA_CMD_WRITE_DATA:
         {
+            /* 写入数据紧跟命令头和write_data_cmd结构；长度取自命令，非USB包边界。
+             * 可选CRC路径允许连续地址或同一块重发，地址异常会停止OTA并提前返回。 */
             rsp_hdr->rsp.write_data.base_address = cmd_hdr->cmd.write_data.base_address;
             rsp_hdr->rsp.write_data.length = cmd_hdr->cmd.write_data.length;
 //write user data.
@@ -146,6 +171,9 @@ void usb_hid_otas_recv_data(uint8_t *p_data)
         break;
 		case OTA_CMD_REBOOT:
             {
+                /* 从暂存镜像头读取大小，计算镜像CRC/跳转表CRC，构造有效B区信息；
+                 * 可选整包CRC通过才写B区信息。失败分支尝试回错误后停止并复位；
+                 * 正常分支尝试响应、退出OTA状态、延时约10ms后复位，不等USB ACK。 */
                 uint32_t check_crc = 0;
                 LOG_INFO(app_tag,"REBOOT\r\n\r\n");
                 uint32_t image_offset, image_length;

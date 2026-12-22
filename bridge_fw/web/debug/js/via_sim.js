@@ -87,8 +87,8 @@
   /* ---------------- LD7 键盘定义（keyboards/sk32/ld7_oled） ---------------- */
   var LD7 = {
     name: 'LD7_OLED',
-    vendorId: 0x0194,
-    productId: 0x0464,
+    vendorId: 0x3A27,
+    productId: 0xFFC1,
     matrixRows: 1,
     matrixCols: 7,
     layerCount: 4,                    /* DYNAMIC_KEYMAP_LAYER_COUNT 默认 4，LD7 未覆盖 */
@@ -482,7 +482,8 @@
     this.frameCount++;
     var wasRunning = this.running;
     this.running = true;
-    var replyCmd = (evtCmd === F.EVT.TUNNEL_BLE) ? F.CMD.TUNNEL_BLE : F.CMD.TUNNEL_USB;
+    /* V2 模组统一走 RAW(0x27) 双向承载 32B VIA Raw HID；不再使用旧隧道类型。 */
+    var replyCmd = (evtCmd === F.TYPE.RAW) ? F.TYPE.RAW : F.TYPE.RAW;
     var d = new Uint8Array(REPORT_LEN);
     if (!payload || payload.length === 0) {
       return { handled: false, replyCmd: 0, reply: d, summary: '', detail: '空载荷' };

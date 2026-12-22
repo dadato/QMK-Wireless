@@ -1,0 +1,333 @@
+{
+  "latest_run_20261222": {
+    "overall": "PARTIAL_BLOCKED",
+    "builds": {
+      "module": "0 errors, 0 warnings",
+      "dongle": "0 errors, 0 warnings",
+      "boot_dongle": "0 errors, 0 warnings"
+    },
+    "module_flash": {
+      "baud": 115200,
+      "handshake_ms": 259,
+      "write": true,
+      "crc": true,
+      "firmware_sha256": "f81d4b595c1890cb01cd645f491cce17578a8a8d0cfc1f50a2e9a826ab113036"
+    },
+    "module_startup": {
+      "baud": 460800,
+      "log_bytes": 85,
+      "status_queries": 10,
+      "matching_success_acks": 10
+    },
+    "uart_10k": {
+      "completed": 10000,
+      "ack_timeouts": 0,
+      "crc_errors": 0,
+      "mean_rtt_ms": 1.357094,
+      "p99_rtt_ms": 1.5161
+    },
+    "uart_100k_no_retry": {
+      "completed": 10910,
+      "ack_timeouts": 1,
+      "crc_errors": 0,
+      "result": "Stopped at first missing ACK; subsequent ten queries passed; cause unresolved"
+    },
+    "uart_100k_same_frame_retry": {
+      "completed": 100000,
+      "first_attempt_timeouts": 2,
+      "retries": 2,
+      "final_ack_timeouts": 0,
+      "crc_errors": 0,
+      "mean_rtt_ms": 1.357502,
+      "p95_rtt_ms": 1.4471,
+      "p99_rtt_ms": 1.516,
+      "max_rtt_ms": 106.5243,
+      "throughput_fps": 735.888356,
+      "boundary": "Actual module UART status queries, not BLE/2.4G HID/VIA; includes retry wait"
+    },
+    "receiver_flash": {
+      "result": "BLOCKED before erase/write",
+      "boot_handshake": false,
+      "rom_bytes": 0,
+      "log_bytes": 0,
+      "target_usb_present": false,
+      "reset_pa2_hiz_idr": 0,
+      "required": "Check receiver power, common ground, PA2-to-RSTN and UART1/2 wiring; no unique hardware root cause established"
+    },
+    "software_regression": {
+      "protocol_checks_passed": 27,
+      "mock_frames": 100000,
+      "client_variants": "default/q8/q7/UART PASS"
+    },
+    "remaining": [
+      "Identify occasional UART ACK timeout cause",
+      "Receiver latest firmware deployment and USB/OTA",
+      "31-byte NKRO/USB compatibility",
+      "USB backpressure and release reliability",
+      "Actual BLE/2.4G HID and VIA pressure"
+    ],
+    "historical_sections_below": "Earlier run only; not current acceptance evidence"
+  },
+  "module_boot_20261222": {
+    "overall": "MODULE_BOOT_CRC32_PASS_HARDWARE; RECEIVER_BOOT_CRC32_HOST_ONLY",
+    "crc": {
+      "standard": "Standard reflected CRC32 (IEEE 802.3): poly 0xEDB88320, init 0xFFFFFFFF, xorout 0xFFFFFFFF",
+      "frame": "D3 91 03 TYPE SEQ LEN PAYLOAD CRC32_LE, CRC32 covers VERSION..PAYLOAD (bytes 2..6+LEN-1)",
+      "image": "FW_BEGIN params 8B: total_len u32 LE + crc32 u32 LE; CRC32 covers 4-byte aligned 0xFF-padded image",
+      "metadata": "META_MAGIC=0x46524333 and record check use CRC32; legacy v0.2 magic 0x46524254 records are ignored and do not block a structurally valid APP",
+      "receivers": "Receiver config bridge_cfg_t (NV slot 1 at 0x7A040) uses CRC32 in 4B tail; RF24 bond record uses CRC32 and link_id uses low 16 bits of CRC32(key); legacy core bridge_ota uses standard CRC32 and 8B FW_BEGIN."
+    },
+    "boot_version": "0.3.0",
+    "frame": "D3 91 03 TYPE SEQ LEN PAYLOAD CRC32_LE; COMMAND 0x22 [cmd,len,params]; ACK 0x23 [22,seq,status]; STATUS 0x20 8B",
+    "layout": {
+      "module_boot": "0x10000000/128KiB",
+      "module_app": "0x10020000/160KiB",
+      "module_stage": "0x10048000/160KiB",
+      "module_meta": "0x70000/0x71000",
+      "records": "0x72000..0x77000, BLE zones unchanged 0x7D000..0x7FFFF"
+    },
+    "builds": {
+      "boot_module": "Keil 0 errors, 0 warnings, 120296B, SHA256 65245626FD2B17F91FAF6D899DF76F164AC5987A91A7B32FCAE44EA5178F9A8C",
+      "module": "Keil 0 errors, 0 warnings, 152396B, SHA256 320C1F5340CF7E2F20E10E642928A6F11F121A0E949658BB073A61DC958F4EAE",
+      "boot_dongle": "Keil 0 errors, 0 warnings, 122780B, SHA256 D7E08B6C08A3A339BE9069D54EF5F59CD7E1352FD6F8B1FB651B5F75CB3E8D5A",
+      "dongle": "Keil 0 errors, 0 warnings, 138836B, SHA256 0CFCEAB14AF763F922E0538AA91CA199F9A43462AF5491D96FFF6BDC14D3E840"
+    },
+    "host_tests": {
+      "shared_boot_core_dongle_layout": "33 passed, 0 failed",
+      "shared_boot_core_module_layout": "33 passed, 0 failed",
+      "crc32_coverage": "old 6B CRC16 FW_BEGIN rejected; old CRC16 metadata ignored with structurally valid APP bootable; CRC32 metadata write/read/abort; READY copy recovery and idempotent copy",
+      "ota_web": "46 passed (CRC32 frame/image, BOOT>=v0.3.0 check, 8B FW_BEGIN, module 56B and receiver 48B chunks)",
+      "debug_web": "121 passed (Node regression)",
+      "web_assets_http": "ota/index.html and debug/index.html static references resolve; ota no longer references crc16.js",
+      "receiver_core_host": "163 passed, 0 failed (config NV CRC32 v7, RF24 bond CRC32 v2, legacy core OTA CRC32 8B FW_BEGIN, USB identity/default IDs)"
+    },
+    "hardware_module": {
+      "rom_flash": "module_clean_72000.bin 466944B via STM32 tool COM11/UART3 115200: BootOK 296ms, WRITE_RESULT True, CRC_RESULT True (localCrc=chipCrc=0x93182efc)",
+      "app_after_flash": "APP STATUS mode=0 BLE channel=0 linkState=1 battery=0xFF at 921600; BUILD_TIME 2026-12-22 13:33:12",
+      "boot_entry": "ENTER_BOOT ACK ok; BOOT STATUS mode=5 role=2 version=0.3.0 chunkMax=56 appValid=true layout=1",
+      "ota": "bridge_module.bin 152396B crc32=0xDE417167 via 56B chunks: 2722 chunks, transfer 46.04s, retries=0, crc_errors=0, FW_END ACK ok",
+      "after_ota": "new APP STATUS mode=0 channel=0 linkState=1 after 4.28s copy/wait; total 50.64s; post-OTA PA3 power-cycle reset still returns APP STATUS mode=0",
+      "legacy_metadata_migration": "BOOT v0.3.0 safely ignored retained v0.2 CRC16 metadata and started a structurally valid APP; covered by host tests and earlier hardware observation"
+    },
+    "not_hardware_tested": [
+      "Real receiver hardware USB HID enumeration and HID report/endpoint transfer (module board USB D+/D- not exposed to PC in this fixture)",
+      "Receiver firmware deployment via real receiver USB OTA"
+    ],
+    "artifacts": {
+      "boot_module_sha256": "65245626FD2B17F91FAF6D899DF76F164AC5987A91A7B32FCAE44EA5178F9A8C",
+      "module_app_sha256": "1196497693F724310B65E9AC4E515424F60646D5F6DC127BBC2E2C2C86193FFE",
+      "boot_dongle_sha256": "50CA707330D98B138572422817747C2B5EC520C13D979BBFAC239128EE008E1C",
+      "dongle_sha256": "EFE1F3C4C607143E750C78BCED5A75E517A9F5E932CEFECB4D3D30D2ADDCE44F",
+      "note": "All remaining production CRC16 paths removed: config NV, RF24 bond, legacy core OTA, debug web crc16.js; receiver dongle rebuilt after CRC32 config migration; module board currently runs updated module firmware."
+    },
+    "receiver_boot_test_on_module_board": {
+      "production_boot_dongle_flash": "Flashed bridge_boot_dongle.bin 122780B at 0x10000000 on module board via ROM 115200: WRITE_RESULT True, CRC_RESULT True (0xd52a3aa0). UART5 921600 boot log reached: flash_init done, boot_check enter, stay in boot, usb_device_init done, usb_hid_init done, USB ready VID=2F81 PID=2108.",
+      "usb_hid_host_limit": "Module board has no native USB D+/D- connected to the PC in this fixture; Windows PnP/hid.enumerate did not see VID_2F81 PID_2108, so HID report/endpoint enumeration on a real receiver USB port remains unverified.",
+      "receiver_role_uart_test": "Temporary receiver-role UART test build (dongle layout, no FR_BOOT_TARGET_MODULE, role=1, chunkMax=48, 120296B) flashed on module board at 0x10000000: CRC_RESULT True (0x692b08c7). GET_STATUS: mode=5 role=1 version=0.3.0 chunkMax=48 appValid=0 layout=1.",
+      "receiver_role_ota": "bridge_dongle.bin 138836B crc32=0x57877222 via v3 48B chunks: 2893 chunks, transfer 48.80s, retries=0, crc_errors=0, FW_END ACK ok; copy/jump followed by PA3 reset.",
+      "receiver_app_log_after_ota": "UART5 921600 captured receiver APP boot: SYS OK, BLE OK, bridge fw 0.1.0 ready as dongle, usb hid up vid=0194 pid=0463, fr2012a up (dongle).",
+      "restore": "Temporary test source/project removed. Module board reflashed with module_clean_72000.bin (module BOOT v0.3.0 + APP 152396B, WRITE_RESULT/CRC_RESULT True 0x93182efc); module APP STATUS mode=0 restored. Receiver layout wrote metadata sectors 0x78000/0x79000, so module BLE HID CCC/host-address records in those sectors were overwritten and may need re-pair."
+    },
+    "default_device_ids": {
+      "usb_vid": "0x3A27",
+      "usb_pid": "0xFFC0",
+      "scope": "receiver APP default USB ID, receiver BOOT USB device descriptor/log, module BLE DIS PnP default, and debug/OTA web defaults",
+      "runtime_override": "SET_USB_ID(0x20) / SET_BLE_IDS(0x49) still override and persist in NV; already-provisioned boards keep stored IDs until reset/overwrite"
+    },
+    "default_ids_hardware_check": "Rebuilt receiver BOOT flashed on module board; UART5 log confirmed USB ready VID=3A27 PID=FFC0. Updated module BOOT+APP reflashed and module APP STATUS mode=0 restored."
+  },
+  "scope": "FR2012A 接收器、三模模组、BOOT、VIA、BLE/2.4G、升级与测试网页",
+  "serial_limit": 460800,
+  "rom_flash_baud": 115200,
+  "overall": "PARTIAL_BLOCKED",
+  "fixes": [
+    "模组业务UART、唤醒UART、PA5日志和测试工具默认速率同步为460800；网页和当前sk32sim串口边界拒绝超速",
+    "GCC接收器APP地址改为0x10020000、容量0x2C000，与BOOT和合并镜像一致",
+    "BOOT启用并处理EP4 OUT，保留EP3 OUT兼容路径",
+    "接收器USB总线复位后恢复配置VID/PID、产品名和reset/suspend/resume回调",
+    "测试网页匹配D3 91 03 CRC32 UART v3，旧命令禁用，BLE/2.4G VIA独立统计和JSON导出",
+    "VIA请求版本字段预置FFFF，纯回显不再被误判为000D版本成功",
+    "升级网页匹配FF01 usage1、64B AA55 BOOT协议，上限176KiB、分片52B、镜像4B对齐；FW_END超时/断连不算成功",
+    "模组无独立BOOT且UART v3不含FW升级命令，网页明确禁用不支持的串口升级而非伪装成功",
+    "HEX记录格式、长度、校验和、APP起址0x10020000及容量检查"
+  ],
+  "software_tests": [
+    {
+      "name": "sk32sim协议回归",
+      "status": "PASS",
+      "checks": 27,
+      "failures": 0,
+      "stress_frames": 100000,
+      "stress_crc_errors": 0,
+      "boundary": "软件Mock，不是真实无线链路"
+    },
+    {
+      "name": "固件core主机回归",
+      "status": "PASS",
+      "checks": 137,
+      "failures": 0
+    },
+    {
+      "name": "BOOT升级和断电恢复",
+      "status": "PASS",
+      "checks": 248,
+      "failures": 0,
+      "copy_interruption_points": 49,
+      "boundary": "真实源函数+内存flash stub，不含ARM跳转/硬件启动/真实断电"
+    },
+    {
+      "name": "BOOT EP3/EP4接收",
+      "status": "PASS",
+      "cases": 16,
+      "failures": 0,
+      "boundary": "真实源函数+USB stub"
+    },
+    {
+      "name": "debug网页协议和状态",
+      "status": "PASS",
+      "checks": 16,
+      "boundary": "Node模拟；另DOM初始化通过"
+    },
+    {
+      "name": "OTA网页BOOT协议",
+      "status": "PASS",
+      "maximum_image_bytes": 180224,
+      "maximum_data_reports": 3466,
+      "boundary": "Node模拟设备，非实机升级"
+    },
+    {
+      "name": "HEX文件输入",
+      "status": "PASS",
+      "cases": 12,
+      "failures": 0
+    },
+    {
+      "name": "USB配置标识保留",
+      "status": "PASS",
+      "consecutive_reset_rounds": 2,
+      "boundary": "真实源函数+SDK stub"
+    },
+    {
+      "name": "目标构建",
+      "status": "PASS",
+      "details": "module Keil 0错误0警告；BOOT Keil 0错误2未匹配/已移除段警告；dongle Keil和GCC构建通过，GCC存在newlib桩函数警告"
+    },
+    {
+      "name": "GCC BOOT+APP合并",
+      "status": "PASS",
+      "full_bytes": 299948,
+      "app_bytes": 168876,
+      "details": "BOOT HEX所有50600有效字节匹配，APP完整匹配0x20000偏移；ELF空洞填FF，不要求与未填洞boot.bin逐字节相同"
+    }
+  ],
+  "hardware_tests": [
+    {
+      "name": "COM7模组ROM烧录",
+      "status": "PASS",
+      "baud": 115200,
+      "details": "460800首版固件一次新增CRC校验成功/烧录成功；后续PA5归属和更早日志诊断版本已构建，但重新烧录未握手成功，不能宣称当前最新源码已在板运行"
+    },
+    {
+      "name": "接收器启动观测",
+      "status": "PASS_BASELINE",
+      "baud": 460800,
+      "details": "本轮较早采集到SYS OK、BLE OK、bridge fw ready、usb hid up等完整启动日志；后续静默不等于持续健康通过"
+    },
+    {
+      "name": "模组应用启动与PA5日志",
+      "status": "FAIL_UNRESOLVED",
+      "log_bytes": 0,
+      "details": "隔离COM7复位收到9字节00+freqchip，COM4在460800无输出；未证实应用启动，不能判断唯一根因"
+    },
+    {
+      "name": "COM6接收器DAP控制",
+      "status": "BLOCKED",
+      "details": "HID枚举存在，DAP connect和pins无响应；PnP restart及disable/enable成功但未恢复响应；需物理拔插DAP/检查供电"
+    },
+    {
+      "name": "VIA USB到无线回路",
+      "status": "BLOCKED",
+      "requests": 3,
+      "valid_replies": 0,
+      "timeouts": 3,
+      "rtt_ms": null,
+      "wireless_loss_rate": null,
+      "details": "USB IF2写入65B成功，但无回包；链路及业务UART未建立，不把3次探测超时外推为无线丢包率"
+    },
+    {
+      "name": "BLE候选扫描和只读连接",
+      "status": "PARTIAL",
+      "address": "C0:10:11:7B:5E:71",
+      "advertised_name": "KB-G9750-BT1",
+      "connected": true,
+      "manufacturer": "Freqchip",
+      "pnp_hex": "011727b0321024",
+      "target_identity_confirmed": false,
+      "details": "本次可访问GATT列表未见1812 HID；目标物理身份未确认，未写控制/配对/键盘报告，不能算模组BLE或VIA通过"
+    },
+    {
+      "name": "BLE和2.4G可靠性压力",
+      "status": "BLOCKED",
+      "frames_executed": 0,
+      "details": "模组启动、业务UART PD6/PD7接线和目标链路未确认，禁止以Mock替代"
+    },
+    {
+      "name": "真实BOOT OTA及异常恢复",
+      "status": "BLOCKED",
+      "details": "正确EP3 OUT/EP4 IN首PING无回应；COM6 DAP不能复位/烧写，新BOOT修复未部署；未执行破坏性中断测试或恢复新APP"
+    }
+  ],
+  "browser_tests": [
+    {
+      "name": "OTA页面加载",
+      "status": "PASS",
+      "url": "http://127.0.0.1:8765/ota/index.html",
+      "details": "FR2012A标题、模组升级按钮禁用、最大波特率460800、控制台无错误"
+    },
+    {
+      "name": "debug页面加载",
+      "status": "PASS",
+      "url": "http://127.0.0.1:8765/debug/index.html",
+      "details": "FR2012A标题、默认460800且无超速选项、控制台无错误"
+    },
+    {
+      "name": "网页真实点击和设备授权升级",
+      "status": "BLOCKED",
+      "details": "浏览器自动化快照/CDP超时，标签切换和未连接点击验收未完成；DOM替身不算浏览器交互通过"
+    }
+  ],
+  "next_required": [
+    "物理拔插COM6对应DAP，确认HID命令响应后部署EP4和USB reset修复固件",
+    "确认COM7模组供电、启动条件及PA5日志，部署最新诊断版本并定位启动失败",
+    "接通模组业务UART PD6 RX/PD7 TX至可控适配器（或一致配置PA0/PA1），使用460800",
+    "确认目标BLE设备身份后运行真实VIA蓝牙/2.4G端到端和可靠性压力",
+    "恢复浏览器自动化后完成设备授权、标签交互及真实网页升级"
+  ],
+  "usb_identity_20261222": {
+    "overall": "BUILD_AND_SOFTWARE_TESTS_PASS; HARDWARE USB_HDL_NOT_RETESTED",
+    "defaults": {
+      "receiver_usb": "VID 0x3A27 / PID 0xFFC1 / product SK32 Wireless / manufacturer 3Thihk",
+      "boot_dongle_usb": "VID 0x3A27 / PID 0xFFC0 (kept for BOOT)",
+      "module_ble": "VID 0x3A27 / PID 0xFFC0 / BLE name SK32 Keyboard / DIS manufacturer NUTWANG / product LD7_OLED"
+    },
+    "new_commands": {
+      "0x4F": "SET_USB_MANUFACTURER: 1..21 printable ASCII, receiver NV slot 4 -> 0x7A100, runtime Manufacturer String descriptor + re-enumerate; module caches to 0x7C000",
+      "0x50": "SET_USB_AUTO_SYNC: 1 byte 0/1, default on; module flash 0x7C000; on pairing/connection auto-forwards SET_USB_IDS/NAME/MANUFACTURER; receiver skips unchanged values without flash write/re-enumerate"
+    },
+    "builds": {
+      "module": "Keil 0 errors, 0 warnings, 154196B, SHA256 765DAFD066CF32ED320D80BD26CCC343C7BA801EE5B5AB37E4343D0605EE55FD",
+      "boot_module": "Keil 0 errors, 0 warnings, 120296B, SHA256 65245626FD2B17F91FAF6D899DF76F164AC5987A91A7B32FCAE44EA5178F9A8C",
+      "boot_dongle": "Keil 0 errors, 0 warnings, 122780B, SHA256 50CA707330D98B138572422817747C2B5EC520C13D979BBFAC239128EE008E1C",
+      "dongle": "Keil 0 errors, 0 warnings, 139788B, SHA256 736D073D8DD222A56478CBB2F6B3D21171A452115196617E3EE985BB01E3999E（已启用接收器APP 5秒看门狗，主循环喂狗）"
+    },
+    "tests": {
+      "test_host": "184 passed, 0 failed (default VID/PID FFC1, manufacturer persistence/apply/rollback)",
+      "sk32sim_selftest": "178 passed, 0 failed (0x4F/0x50 validation, client encode, 100k frame stress)",
+      "debug_web_sync_test": "161 passed (新增 0x4F/0x50 协议校验、命令台默认值/表单提交、事件解码与 index.html 默认 PID 断言)",
+      "bridge_fw_client_test": "4 binaries passed: client(q default/q8/q7) 覆盖 0x44/0x45/0x4F/0x50 编码与非法拒绝、0x20..0x2A 帧类型范围，另 UART 测试通过",
+      "ota_v3_test": "46 passed",
+      "boot_host_tests": "33 passed (dongle role/chunk48), 33 passed (module role/chunk56)"
+    },
+    "hardware_note": "Receiver USB manufacturer descriptor/re-enumeration and module auto-sync over real DONGLE link are not hardware-verified in this run; existing hardware limitation remains."
+  }
+}

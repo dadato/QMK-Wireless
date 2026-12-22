@@ -1,8 +1,7 @@
-/* CH582F 透传桥 —— 编译期配置
+/* FR2012A 透传桥 —— 编译期配置
  *
- * 对应 wireless/bridge_fw/docs/pinmap_ch58x.md 第 0 章 D1~D14 与
- *      wireless/bridge_fw/docs/bridge_impl_checklist.md 第 9 章。
- * 引脚定义在 app/<target>/bridge_board.h（由 -I 选择）。
+ * 对应 wireless/bridge_fw/docs/bridge_impl_checklist.md 第 9 章。
+ * 引脚定义在 port/<chip>/board/<target>/bridge_board.h（由 -I 选择）。
  */
 #ifndef BRIDGE_CONFIG_H
 #define BRIDGE_CONFIG_H
@@ -24,24 +23,23 @@
 #define BRIDGE_PAIR_TIMEOUT_S        60u
 
 /* ---------------- 看门狗（M6） ----------------
- * CH58x WDOG 计数 = Fsys/131072（60MHz → 1 count ≈ 2.185ms，8bit），
- * 上限约 557ms；取 400ms 并每轮主循环喂狗。
- * 睡眠 1s 长于该周期，故进睡前挂起复位使能、唤醒后重挂
- * （见 sdk_wdog_suspend/resume，bridge_port_ch58x.c）。
- * 置 0 即关闭看门狗（sdk_wdog_init(0) → WWDG_ResetCfg(DISABLE)）。 */
+ * 计数周期与上限由芯片端口决定（FR2012A 见 port/fr2012a/bridge_port_fr2012a.c），
+ * 取 400ms 并每轮主循环喂狗。
+ * 睡眠 1s 长于该周期，故进睡前挂起复位使能、唤醒后重挂。
+ * 置 0 即关闭看门狗。 */
 #ifndef BRIDGE_WDOG_TIMEOUT_MS
 #define BRIDGE_WDOG_TIMEOUT_MS       400u
 #endif
 
 /* ---------------- 浅睡（IDLE，保持链路） ----------------
- * 主循环空闲时的有界休眠窗口。接收器恒禁睡（见 port/ch58x），
+ * 主循环空闲时的有界休眠窗口。接收器恒禁睡（见 port/fr2012a），
  * 深睡（MODE_SLEEP，射频关闭、1s 窗口）另见 BRIDGE_IDLE_TO_SLEEP_S。 */
 #define BRIDGE_SHALLOW_SLEEP_MS      20u
 
-/* ---------------- 固件升级（接收器 USB HID OTA，WCH IAP 分区） ----------------
- * 分区与标志位布局见 port/ch58x/bridge_ota_layout.h（ImageA/ImageB/ImageIAP）。
- * 镜像上限 = ImageB 暂存区大小（216K）；单块净荷见 bridge_ota.h。 */
-#define BRIDGE_FW_MAX_LEN            (216u * 1024u)
+/* ---------------- 固件升级（接收器 USB HID OTA） ----------------
+ * 分区与标志位布局见 port/fr2012a/ld/app.ld 与 boot/fr2012a/layout.h。
+ * 镜像上限 = APP 区大小（176K）；单块净荷见 bridge_ota.h。 */
+#define BRIDGE_FW_MAX_LEN            (176u * 1024u)
 #define BRIDGE_FW_CHUNK_MAX          60u
 
 /* ---------------- 特性开关 ---------------- */
@@ -75,7 +73,7 @@
 
 /* ---------------- 应用 NV 全槽分配（port 层 4KB = 64 槽 × 64B） ----------------
  *   1..3    配置 / 名称 / 2.4G 绑定记录（bridge_cfg / bridge_rf24pair）
- *   4       多主机槽索引表（bridge_ble_multihost.h）
+ *   4       USB 厂商名（bridge_cfg.c，64B 槽）
  *   5..24   预留：原多主机整段 SNV 存档槽区（现改由 SDK 库原生多绑定，不再使用）；
  *           其中槽 8..11（绝对 0x77200~0x772FF）为 OTA 标志页（bridge_ota_layout.h）
  *   25..47  用户存储：给 SK32 用（VIA keymap 备份等），32B 为单元对外寻址
@@ -99,6 +97,7 @@
 #define BRIDGE_NV_ID_CFG             0x0001u
 #define BRIDGE_NV_ID_NAMES           0x0002u
 #define BRIDGE_NV_ID_RF24_BOND       0x0003u   /* 2.4G 绑定记录（密钥 + 对端 ID，见 bridge_rf24pair.h） */
+#define BRIDGE_NV_ID_USB_MANUFACTURER 0x0004u  /* 接收器 USB 厂商名字符串（长度 + 字节） */
 
 /* ---------------- 2.4G 配对 / 绑定（bridge_rf24pair.h） ---------------- */
 #define BRIDGE_RF24_LINK_ID_NONE     0x0000u   /* 未绑定：数据帧链路 ID */
@@ -113,10 +112,13 @@
 #endif
 /* USB 标识默认值：Dongle 板级可覆盖（VIA 按 (VID,PID) 匹配键盘定义） */
 #ifndef BRIDGE_USB_VID
-#define BRIDGE_USB_VID               0x0194u
+#define BRIDGE_USB_VID               0x3A27u
 #endif
 #ifndef BRIDGE_USB_PID
-#define BRIDGE_USB_PID               0x0463u
+#define BRIDGE_USB_PID               0xFFC1u
+#endif
+#ifndef BRIDGE_USB_MANUFACTURER_DEFAULT
+#define BRIDGE_USB_MANUFACTURER_DEFAULT "3Thihk"
 #endif
 
 /* ---------------- 编译期自检 ---------------- */

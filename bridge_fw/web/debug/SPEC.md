@@ -1,5 +1,7 @@
 # CH582F 键盘模组测试/调试 Web 应用 —— 规格文档
 
+> **历史文档（旧 AA55/CRC16 帧）**：当前调试网页已切换为统一 v3 帧与标准 CRC32（见 [frame.js](js/frame.js)）；本文中 AA55/CRC16 章节仅保留早期设计记录。
+
 | 项目 | 内容 |
 | --- | --- |
 | 文档 | 键盘侧 CH582 测试调试 Web 应用规格（含通讯协议） |
@@ -333,7 +335,7 @@ GET_STATUS  请求：AA 55 00 02 05 00                      CRC16
 - **两条通路的 HID 设备须按 VID/PID 区分选择**：本机同时存在**两个** `usagePage 0xFF60` / `usage 0x61` 的 HID 集合
   （Dongle 与键盘模组 BLE HOGP），仅凭 `usagePage` 过滤会让选择框列出同名两者、极易选错（选错后写/读静默失败，
   表现为「连接成功却超时」）。故两条通路的 `requestDevice()` 各自叠加 VID/PID 精确筛选：
-  - 通路 A（Dongle）：`{ usagePage: 0xFF60, vendorId: 0x0194, productId: 0x0463 }`（`core/bridge_config.h` `BRIDGE_USB_VID/PID`）。
+  - 通路 A（Dongle）：`{ usagePage: 0xFF60, vendorId: 0x3A27, productId: 0xFFC1 }`（`core/bridge_config.h` `BRIDGE_USB_VID/PID` 默认值）。
   - 通路 B（BLE HOGP）：`{ usagePage: 0xFF60, vendorId: 0x07D7, productId: 0x0000 }`（SDK `devinfoservice.c` 的 `devInfoPnpId` 默认值，本工程不可配）。
   - 取设备时**优先复用本 origin 已授权设备**（`navigator.hid.getDevices()` 命中即用，免弹框）；未命中才弹选择框，且报错文案给出本通路应有的 VID/PID。
 - Dongle 下行首次 3 字节若为 `"OTA"`（`0x4F 0x54 0x41`）会被 OTA 分支拦截/丢弃 → 自检报文首字节取 `0x01` 天然避开。

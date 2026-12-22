@@ -249,9 +249,15 @@ static void tx_clear_old_path(void) {
     wb_host_clear_pending();
 }
 
+/* 当前协议v2命令集合：0x31..0x3E、0x40..0x50（0x3F保留）。 */
+static bool wb_command_supported(uint8_t cmd) {
+    return (cmd >= WB_CMD_SET_MODE && cmd <= WB_CMD_RESET_PIN) ||
+           (cmd >= WB_CMD_GET_PIN && cmd <= WB_CMD_SET_USB_AUTO_SYNC);
+}
+
 bool wb_cmd_enqueue(uint8_t cmd, const uint8_t payload[], uint8_t len) {
     if (!s_inited || len > WB_MAX_PAYLOAD - 2u || (len && !payload) ||
-        !((cmd >= WB_CMD_SET_MODE && cmd <= WB_CMD_RESET_PIN) || cmd == WB_CMD_GET_PIN)) {
+        !wb_command_supported(cmd)) {
         ++wb_command_dropped;
         return false;
     }
@@ -713,3 +719,45 @@ void wb_profile_prev(void) {
     wb_profile_request(s_profile <= 1u ? max_profile() : s_profile - 1u);
 }
 void wb_profile_unpair(void) { wb_cmd(WB_CMD_CLEAR, NULL, 0u); }
+
+static bool wb_usb_text_valid(const char *name, uint8_t len, uint8_t max_len) {
+    bool visible = false;
+    if (!name || len == 0u || len > max_len) { return false; }
+    for (uint8_t i = 0u; i < len; ++i) {
+        uint8_t c = (uint8_t)name[i];
+        if (c < 0x20u || c > 0x7Eu) { return false; }
+        if (c != ' ') { visible = true; }
+    }
+    return visible;
+}
+
+bool wb_set_usb_name(const char *name, uint8_t len) {
+    if (!wb_usb_text_valid(name, len, WB_USB_NAME_MAX)) {
+        ++wb_command_dropped;
+        return false;
+    }
+    return wb_cmd_enqueue(WB_CMD_SET_USB_NAME, (const uint8_t *)name, len);
+}
+
+bool wb_set_usb_ids(uint16_t vid, uint16_t pid) {
+    if (vid == 0u || pid == 0u) {
+        ++wb_command_dropped;
+        return false;
+    }
+    uint8_t p[4] = {(uint8_t)(vid & 0xFFu), (uint8_t)(vid >> 8),
+                    (uint8_t)(pid & 0xFFu), (uint8_t)(pid >> 8)};
+    return wb_cmd_enqueue(WB_CMD_SET_USB_IDS, p, sizeof(p));
+}
+
+bool wb_set_usb_manufacturer(const char *name, uint8_t len) {
+    if (!wb_usb_text_valid(name, len, WB_USB_MANUFACTURER_MAX)) {
+        ++wb_command_dropped;
+        return false;
+    }
+    return wb_cmd_enqueue(WB_CMD_SET_USB_MANUFACTURER, (const uint8_t *)name, len);
+}
+
+bool wb_set_usb_auto_sync(bool enabled) {
+    uint8_t p = enabled ? 1u : 0u;
+    return wb_cmd_enqueue(WB_CMD_SET_USB_AUTO_SYNC, &p, 1u);
+}

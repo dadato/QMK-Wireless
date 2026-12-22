@@ -1,6 +1,6 @@
 /* 持久化配置（DataFlash 掉电保存）
  *
- * 存储结构带 magic + 版本 + CRC，CRC 不符即回落默认值（不使用外挂 Flash，D8）。
+ * 存储结构带 magic + 版本 + CRC32，CRC32 不符即回落默认值（不使用外挂 Flash，D8）。
  */
 #ifndef BRIDGE_CFG_H
 #define BRIDGE_CFG_H
@@ -9,7 +9,7 @@
 #include "bridge_types.h"
 
 #define BRIDGE_CFG_MAGIC     0x334Du   /* "3M" */
-#define BRIDGE_CFG_VERSION   6u
+#define BRIDGE_CFG_VERSION   7u
 
 /* SET_CONFIG（0x09）的 key */
 #define BRIDGE_CFG_KEY_REPORT_PERIOD  0x01u   /* value: u16 LE, ms */
@@ -35,7 +35,7 @@ typedef struct {
     uint8_t  usb_name_len;
     uint16_t usb_vid;
     uint16_t usb_pid;
-    uint16_t crc;
+    uint32_t crc;              /* CRC32(前 sizeof-4 字节) */
 } bridge_cfg_t;
 
 /* 读取配置；校验失败则写入默认值。返回 BRIDGE_OK / BRIDGE_ERR_IO */
@@ -59,6 +59,11 @@ const char *bridge_cfg_ble_name(void);       /* 永远返回合法 C 字符串 *
 const char *bridge_cfg_usb_name(void);
 uint8_t      bridge_cfg_ble_name_len(void);
 uint8_t      bridge_cfg_usb_name_len(void);
+
+/* USB 厂商名单独存 NV 槽 4，默认 "3Thihk"；写入后需重枚举才生效（由 port 层负责） */
+int  bridge_cfg_set_usb_manufacturer(const uint8_t *name, uint8_t len);
+const char *bridge_cfg_usb_manufacturer(void);
+uint8_t      bridge_cfg_usb_manufacturer_len(void);
 
 /* USB 标识（VID/PID）：写入后需重新枚举才生效（由 port 层负责） */
 int  bridge_cfg_set_usb_ids(uint16_t vid, uint16_t pid);

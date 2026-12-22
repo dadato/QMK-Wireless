@@ -49,3 +49,10 @@ void wb_profile_prev(void);
 /* CLEAR清除全部bond，并非仅当前槽；各槽单独配对请切槽后调用wb_pair。 */
 void wb_profile_unpair(void);
 void wb_pair(void);
+
+/* 接收器USB标识配置：经模组缓存并在配对后按wb_set_usb_auto_sync同步。
+ * 文本为1..21字节可打印ASCII且不能全空格；失败返回false并计入wb_command_dropped。 */
+bool wb_set_usb_name(const char *name, uint8_t len);
+bool wb_set_usb_ids(uint16_t vid, uint16_t pid);
+bool wb_set_usb_manufacturer(const char *name, uint8_t len);
+bool wb_set_usb_auto_sync(bool enabled);

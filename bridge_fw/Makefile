@@ -10,19 +10,21 @@
 #   boot/<chip>/   常驻 BOOT 镜像（OTA 搬运 / 收包恢复）
 #   web/           通用型 Web（测试 debug_web / 升级 ota_web，不区分芯片）
 #
-# 用法（仅接收器 Dongle：键盘侧无线模组已改用 FR800x 方案，本工程不再提供模组固件）：
+# 用法（dongle 与 module；芯片仅支持 FR2012A）：
 #
 #   make dongle              # 接收器（USB Dongle；debug：日志开）
 #   make dongle LOG=0        # release（日志代码整体移除，量产出货）
-#   make dongle CHIP=ch58x   # 选择芯片适配层（默认 ch58x）
-#   make images              # BOOT + APP 合并整机 hex（工厂只烧一条）
+#   make dongle CHIP=fr2012a # 芯片适配层（默认且唯一：port/fr2012a）
+#   make images              # 接收器 BOOT + APP 合并整机 hex（工厂只烧一条）
+#   make module              # 模组 APP（Keil，APP 基址 0x10020000）
+#   make boot_module         # 模组 BOOT（Keil，基址 0x10000000，串口 v3 升级）
 #   make clean
 #
 # 芯片相关参数（SDK 路径 / 源文件集合 / BOOT 镜像源）全部在 port/<chip>/port.mk，
 # 本文件只保留与芯片无关的规则；换芯片时新增 port/<newchip>/ 即可。
 #
-# MounRiver Studio：File → Import → C/C++ → Existing Code as Makefile Project，
-# 选本目录，工具链选 RISC-V，Build Configuration 填 dongle（见 .cproject）。
+# Keil：分别打开 keil/fr2012a/dongle/dongle.uvprojx 与 boot_dongle/boot_dongle.uvprojx，
+# 为两个独立原生工程，IDE 使用同一套源码，不调用本 Makefile。
 #
 # 设计依据：wireless/bridge_fw/docs/bridge_impl_checklist.md §1/§2/§9/§11
 # ===========================================================================
@@ -31,12 +33,11 @@
 # 放在独立行，不写在赋值行尾（否则 TARGET/OUT/BIN 会带上尾随空格，
 # 导致规则目标被拆成两个词）。
 TARGET  ?= dongle
-CHIP    ?= ch58x
+CHIP    ?= fr2012a
 LOG     ?= 1
 # 低功耗开关：1 = 量产默认（HAL_SLEEP=TRUE，空闲进浅睡、MODE_SLEEP 进深睡）；
-# 0 = 台架/调试（不进睡，SDI 调试口随时可连）。桥固件浅睡时
-# CH58X_LowPower→LowPower_Sleep 会停 CPU 时钟，WCH-Link 无法 examine，
-# 表现为"跑起来的固件连不上调试口"→易误判为砖→反复救援。调试/烧录期用 SLEEP=0。
+# 0 = 台架/调试（不进睡，调试口随时可连）。深睡会停 CPU 时钟，调试器无法
+# examine，表现为"跑起来的固件连不上调试口"→易误判为砖。调试/烧录期用 SLEEP=0。
 SLEEP   ?= 1
 
 ROOT    := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -53,18 +54,17 @@ $(error 未找到芯片适配层 '$(CHIP)'：$(CHIP_MK) 不存在)
 endif
 include $(CHIP_MK)
 
-# 交叉工具链前缀：MounRiver Studio 新版为 riscv-wch-elf- ；旧版/开源版为
-# riscv-none-elf- / riscv-none-embed-。ARM 芯片（如 fr2012a）在 port.mk 里覆盖。
-CROSS     ?= riscv-wch-elf-
+# 交叉工具链前缀：FR2012A 为 Cortex-M3，使用 Arm GNU Toolchain（arm-none-eabi-）。
+# port.mk 可按芯片覆盖。
+CROSS     ?= arm-none-eabi-
 CC        := $(CROSS)gcc
 OBJCOPY   := $(CROSS)objcopy
 SIZE      := $(CROSS)size
 
 # --------------------------- 目标合法性 -------------------------------------
-# 仅保留接收器（Dongle）：键盘侧模组（CH582F/FR2012A + UART 协议）已停用并移除，
-# 键盘侧改用 FR800x 模组（QMK 客户端 bridge_fw_client 侧）。
+# GCC 构建仅处理 dongle；module 由独立 Keil 目标处理，不进入下方源码通配。
 ifeq ($(filter $(TARGET),dongle),)
-$(error 仅支持 TARGET=dongle（接收器）；键盘模组目标已移除，当前为 '$(TARGET)')
+$(error GCC 仅支持 TARGET=dongle；模组请调用 make module，当前为 '$(TARGET)')
 endif
 
 # --------------------------- 源文件 -----------------------------------------
@@ -73,18 +73,21 @@ endif
 # （如 fr2012a 的 user_main），由 port.mk 通过 CHIP_APP_MAIN 指定并从通配中排除。
 CHIP_PORT_SRC := $(filter-out $(CHIP_APP_MAIN),$(wildcard $(ROOT)/port/$(CHIP)/*.c))
 OUR_SRC := $(wildcard $(ROOT)/core/*.c) \
-           $(CHIP_PORT_SRC) \
+           $(CHIP_PORT_SRC) $(CHIP_APP_SRC) \
            $(if $(strip $(CHIP_APP_MAIN)),$(CHIP_APP_MAIN),$(ROOT)/app/main.c)
 
 ALL_SRC := $(OUR_SRC) $(CHIP_SDK_SRC) $(RF24_SRC)
 ALL_ASM := $(CHIP_SDK_ASM)
 
-# 链接脚本：默认走「常驻 BOOT」OTA 分区（App=APP_A @0x2000, 216K），
-# 布局与升级流程见 port/ch58x/bridge_ota_layout.h；芯片可在 port.mk 覆盖。
-LDSCRIPT ?= $(ROOT)/app/dongle/Link_App216K.ld
+# 链接脚本：由 port.mk 指定（FR2012A 见 port/fr2012a/ld/app.ld，
+# APP_A @0x10020000、176K；分区与 BOOT 布局见 boot/fr2012a/layout.h）。
+LDSCRIPT ?=
+ifeq ($(strip $(LDSCRIPT)),)
+$(error chip=$(CHIP) 未在 port.mk 中指定 LDSCRIPT)
+endif
 
 # --------------------------- 编译/链接参数 ----------------------------------
-ARCH    ?= -march=rv32imac -mabi=ilp32 -msmall-data-limit=8 -mno-save-restore
+ARCH    ?= -mcpu=cortex-m3 -mthumb
 OPT     ?= -Os
 
 # 芯片相关的编译宏（HAL_SLEEP / 缓冲长度 / Flash 容量等）由 port.mk 提供，
@@ -97,7 +100,7 @@ ifneq ($(strip $(LIB_FLASH_BASE_ADDRESSS)),)
 CDEFS   += -DLIB_FLASH_BASE_ADDRESSS=$(LIB_FLASH_BASE_ADDRESSS)
 endif
 # 排障用：命令行追加宏（如 EXTRA_CDEFS=-DBRIDGE_WDOG_TIMEOUT_MS=0）。
-# 仅 __build 直接调用时生效（keyboard/dongle 递归不会透传，属排障口）。
+# 仅 __build 直接调用时生效（dongle 递归不会透传，属排障口）。
 ifneq ($(strip $(EXTRA_CDEFS)),)
 CDEFS   += $(EXTRA_CDEFS)
 endif
@@ -116,7 +119,7 @@ SYS_LIBS ?= --specs=nano.specs --specs=nosys.specs
 
 # --------------------------- 输出 -------------------------------------------
 # 多芯片共用同一份 build/ 时会混入其他架构的 .o（例如 ARM 链接到 RISC-V 目标文件），
-# 故允许 port.mk 用 CHIP_OUT_SUFFIX 给输出目录加芯片后缀（ch58x 保持原路径不变）。
+# 故允许 port.mk 用 CHIP_OUT_SUFFIX 给输出目录加芯片后缀（当前 fr2012a 固定加 -fr2012a）。
 ifeq ($(SLEEP),0)
 OUT     := $(ROOT)/build/$(TARGET)$(CHIP_OUT_SUFFIX)-nosleep
 else ifeq ($(LOG),0)
@@ -136,7 +139,16 @@ OBJS := $(foreach s,$(ALL_SRC) $(ALL_ASM),$(call obj_of,$(s)))
 # ===========================================================================
 # 目标
 # ===========================================================================
-.PHONY: all dongle clean help __build
+.PHONY: all dongle module boot_module clean help __build
+
+.DEFAULT_GOAL := all
+KEIL ?= D:/Keil_v5/UV4/UV4.exe
+
+module:
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(ROOT)/tools/build_module.ps1" -Keil "$(KEIL)"
+
+boot_module:
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(ROOT)/tools/build_boot_module.ps1" -Keil "$(KEIL)"
 
 all: dongle
 
@@ -178,18 +190,12 @@ $(foreach s,$(ALL_SRC),$(eval $(call COMPILE_RULE,$(s))))
 $(foreach s,$(ALL_ASM),$(eval $(call ASSEMBLE_RULE,$(s))))
 
 # ===========================================================================
-# OTA 辅助镜像：「一个常驻 BOOT」结构（见 port/ch58x/bridge_ota_layout.h）
-#   boot_dongle   → 0x00000000（8K，自带 USB HID 收包 + 搬运；接收器 OTA）
-# 工厂只需烧一条合并 hex（BOOT + APP_A）：
-#   build/boot/bridge_dongle_full.hex     （接收器整机）
-# 用法：make images      （产出 BOOT bin/hex + APP + 合并 hex，可直接 WCHISPStudio 烧录）
-# BOOT 源文件/链接脚本/启动文件由 port/<chip>/port.mk 提供（CHIP_BOOT_*）。
+# 整机镜像：常驻 BOOT + APP 合并成一条 hex（工厂只烧一条）
+#   BOOT      → 0x10000000 起 128K（boot/fr2012a/boot.ld）
+#   APP_A     → 0x10020000 起 176K（port/fr2012a/ld/app.ld）
+# 分区与升级流程见 boot/fr2012a/layout.h；BOOT 源文件/链接脚本由 port.mk 提供。
+# 用法：make images   （产出 BOOT bin/hex + APP hex/bin + 合并整机 hex）
 # ===========================================================================
-BOOT_DIR  := $(ROOT)/build/boot
-BOOT_ELF_DGL := $(BOOT_DIR)/bridge_boot_dongle.elf
-# BOOT 与 App 使用同一板级头（VID/PID 等取自 app/dongle/bridge_board.h）。
-BOOT_DGL_CFLAGS := $(CFLAGS) $(CHIP_BOOT_DGL_INC)
-
 # App 输出目录后缀（与上方 OUT 规则一致），用于定位 App hex 以合并
 ifeq ($(SLEEP),0)
 APP_SFX := -nosleep
@@ -198,56 +204,60 @@ APP_SFX := -release
 else
 APP_SFX :=
 endif
-DONGLE_APP_HEX   := $(ROOT)/build/dongle$(APP_SFX)/bridge_dongle.hex
-.PHONY: images
+
+.PHONY: boot_dongle __boot images __images
 ifeq ($(strip $(CHIP_BOOT_LD)),)
-# 该芯片无常驻 BOOT（如 fr2012a v1）：只构建 App，不合并整机 hex
+# 未启用常驻 BOOT（port.mk 未定义 CHIP_BOOT_LD）：只构建 App，不合并整机 hex
 images:
 	@echo ""
-	@echo "  chip=$(CHIP) 无常驻 BOOT 镜像：仅构建 App（不做 BOOT+APP 合并）"
-	@$(MAKE) --no-print-directory dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
-	        SDK_ROOT=$(SDK_ROOT) SDK_DIR=$(SDK_DIR) RF24_DIR=$(RF24_DIR) \
-	        LIB_FLASH_BASE_ADDRESSS=$(LIB_FLASH_BASE_ADDRESSS)
+	@echo "  chip=$(CHIP) 未启用常驻 BOOT：仅构建 App（不做 BOOT+APP 合并）"
+	@$(MAKE) --no-print-directory dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP)
 	@echo ""
 else
-images: $(BOOT_ELF_DGL)
-	@echo ""
-	@$(MAKE) --no-print-directory dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP) \
-	        SDK_ROOT=$(SDK_ROOT) SDK_DIR=$(SDK_DIR) RF24_DIR=$(RF24_DIR) \
-	        LIB_FLASH_BASE_ADDRESSS=$(LIB_FLASH_BASE_ADDRESSS)
-	# 合并整机 hex：BOOT 先用 0xFF 补齐到 0x2000 再拼 APP，使 0x0..APP_end 成为
-	# **单一连续段**。否则两段不连续（0x0..~0xE00 与 0x2000+）会被 WCH OpenOCD 的
-	# program/flash write_image 拒绝（"Flash write discontinued ... next section at"），
-	# 单条 program 中途失败曾把接收器写成半砖。补齐后工厂/OpenOCD 均可一条烧完。
-	@dd if=/dev/zero bs=8192 count=1 2>/dev/null | tr '\000' '\377' > $(BOOT_DIR)/_pad_dgl.bin
-	@dd if=$(BOOT_DIR)/bridge_boot_dongle.bin of=$(BOOT_DIR)/_pad_dgl.bin conv=notrunc 2>/dev/null
-	@$(OBJCOPY) -I binary -O ihex $(BOOT_DIR)/_pad_dgl.bin $(BOOT_DIR)/_pad_dgl.hex
-	@grep -v ':00000001FF' $(BOOT_DIR)/_pad_dgl.hex > $(BOOT_DIR)/bridge_dongle_full.hex
-	@grep -v ':00000001FF' $(DONGLE_APP_HEX) >> $(BOOT_DIR)/bridge_dongle_full.hex
-	@echo ':00000001FF' >> $(BOOT_DIR)/bridge_dongle_full.hex
-	@rm -f $(BOOT_DIR)/_pad_dgl.bin $(BOOT_DIR)/_pad_dgl.hex
-	@echo ""
-	@echo "  OTA images (常驻 BOOT @0x0 + APP_A @0x2000):"
-	@echo "    boot_dgl : $(BOOT_DIR)/bridge_boot_dongle.bin → 0x00000000"
-	@echo "    app_dgl  : $(DONGLE_APP_HEX)    → 0x00002000（自带地址）"
-	@echo "    工厂整机烧录（推荐，一条 hex）："
-	@echo "      接收器: $(BOOT_DIR)/bridge_dongle_full.hex"
-	@echo ""
-endif
+BOOT_DIR := $(ROOT)/build/boot-fr2012a/$(TARGET)
+BOOT_ELF := $(BOOT_DIR)/boot.elf
+BOOT_SRC := $(CHIP_BOOT_DGL_SRC)
+BOOT_CFLAGS := $(ARCH) $(OPT) $(WARN) -std=gnu99 -fmessage-length=0 -fsigned-char \
+               -ffunction-sections -fdata-sections -fno-common -g3 \
+               $(CHIP_CDEFS) -DBRIDGE_FR_BOOT_BUILD \
+               -I$(ROOT)/port/fr2012a/board/$(TARGET) $(CHIP_BOOT_INCS)
 
-$(BOOT_ELF_DGL): $(CHIP_BOOT_DGL_SRC) $(CHIP_BOOT_ASM) $(CHIP_BOOT_LD) | $(BOOT_DIR)
-	$(CC) $(BOOT_DGL_CFLAGS) -T$(CHIP_BOOT_LD) -nostartfiles -Wl,--gc-sections \
-	      $(SYS_LIBS) -o $@ $(CHIP_BOOT_DGL_SRC) $(CHIP_BOOT_ASM) \
-	      $(CHIP_BOOT_LIB)
-	$(OBJCOPY) -O binary $@ $(BOOT_DIR)/bridge_boot_dongle.bin
-	$(OBJCOPY) -O ihex   $@ $(BOOT_DIR)/bridge_boot_dongle.hex
+boot_dongle:
+	@$(MAKE) --no-print-directory __boot TARGET=dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP)
+
+__boot: $(BOOT_ELF)
+	@$(SIZE) $(BOOT_ELF)
+
+$(BOOT_ELF): $(BOOT_SRC) $(CHIP_BOOT_LD) $(CHIP_BOOT_LIB) | $(BOOT_DIR)
+	$(CC) $(BOOT_CFLAGS) -T$(CHIP_BOOT_LD) $(CHIP_LDFLAGS) $(CHIP_BOOT_LDFLAGS) -nostartfiles \
+	      -Wl,--gc-sections -Wl,-Map=$(BOOT_DIR)/boot.map $(SYS_LIBS) \
+	      -o $@ $(BOOT_SRC) $(CHIP_BOOT_LIB)
+	$(OBJCOPY) -O binary $@ $(BOOT_DIR)/boot.bin
+	$(OBJCOPY) -O ihex   $@ $(BOOT_DIR)/boot.hex
+
+images: boot_dongle
+	@$(MAKE) --no-print-directory dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP)
+	@$(MAKE) --no-print-directory __images TARGET=dongle CHIP=$(CHIP) LOG=$(LOG) SLEEP=$(SLEEP)
+
+__images: $(BOOT_ELF) $(ELF)
+	$(OBJCOPY) -O binary --gap-fill 0xff --pad-to 0x10020000 $(BOOT_ELF) $(BOOT_DIR)/full.bin
+	@cat $(OUT)/$(BIN).bin >> $(BOOT_DIR)/full.bin
+	$(OBJCOPY) -I binary -O ihex --change-addresses 0x10000000 $(BOOT_DIR)/full.bin $(BOOT_DIR)/full.hex
+	@echo ""
+	@echo "  FR2012A $(TARGET):"
+	@echo "    boot : $(BOOT_DIR)/boot.bin   → 0x10000000"
+	@echo "    app  : $(OUT)/$(BIN).hex     → 0x10020000（自带地址）"
+	@echo "    工厂整机烧录（一条 hex）：$(BOOT_DIR)/full.hex"
+	@echo ""
 
 $(BOOT_DIR):
 	mkdir -p $(BOOT_DIR)
+endif
 
 clean:
 	rm -rf $(ROOT)/build
 
 help:
-	@echo "make dongle [CHIP=ch58x|fr2012a] [LOG=0|1] [SDK_ROOT=<openwch/ch583 仓库根>] [SDK_DIR=<例程目录>] [RF24_DIR=...] [LIB_FLASH_BASE_ADDRESSS=...]"
-	@echo "make images        # BOOT@0x0(接收器) + APP_A@0x2000 + 合并整机 hex（工厂只烧一条）"
+	@echo "make module [KEIL=<UV4.exe>]  # FR2012A 模组，Keil ARMCC5"
+	@echo "make dongle [CHIP=fr2012a] [LOG=0|1] [SLEEP=0|1] [FR_ROOT=<FR8000U SDK 目录>]"
+	@echo "make images        # 常驻 BOOT@0x10000000 + APP@0x10020000 + 合并整机 hex"

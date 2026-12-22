@@ -32,6 +32,7 @@ int  bridge_fr_ble_send_led(uint8_t leds);
 /* BRIDGE_OK 仅表示进入端口发送 FIFO，不代表对端已收到。 */
 int  bridge_fr_ble_send_raw(const uint8_t *payload, uint8_t len);
 int  bridge_fr_ble_send_host_power(uint8_t state);
+int  bridge_fr_ble_send_ack(uint8_t type, uint8_t seq, uint8_t status);
 
 /* 配对窗口：键盘重新开广播；接收器清绑定并重新扫描 */
 void bridge_fr_ble_pair_start(void);

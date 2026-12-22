@@ -60,7 +60,9 @@ static uint16_t fr_itvl_min(void)
                                             : FR_LINK_ITVL_UNITS;
 }
 
+#if !BRIDGE_BOARD_IS_DONGLE
 static uint8_t  s_radio;
+#endif
 static uint8_t  s_conidx = FR_CONN_NONE;
 static bool     s_started;
 
@@ -452,10 +454,9 @@ int bridge_fr_ble_start(uint8_t radio)
         return BRIDGE_ERR_PARAM;
     }
 
-#if BRIDGE_BOARD_IS_DONGLE
-    radio = BRIDGE_RADIO_2G4;
+#if !BRIDGE_BOARD_IS_DONGLE
+    s_radio = radio;
 #endif
-    s_radio   = radio;
     s_started = true;
 
 #if BRIDGE_BOARD_IS_DONGLE
@@ -569,6 +570,12 @@ static int fr_send_frame(uint8_t type, const uint8_t *payload, uint8_t len)
     (void)len;
     return BRIDGE_ERR_UNSUPPORTED;
 #endif
+}
+
+int bridge_fr_ble_send_ack(uint8_t type, uint8_t seq, uint8_t status)
+{
+    uint8_t payload[3] = { type, seq, status };
+    return fr_send_frame(0x23u, payload, sizeof(payload));
 }
 
 int bridge_fr_ble_send_led(uint8_t leds)

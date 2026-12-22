@@ -6,10 +6,43 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* 说明：键盘侧 UART 协议（帧头 AA55 / CMD / FLAGS / CRC16）已随键盘目标整体移除，
- * 本文件只保留接收器仍在使用的类型：
+/* 说明：键盘侧 UART 数据面协议（旧 AA55 帧）已随键盘目标整体移除，
+ * 本文件只保留接收器仍在使用的类型和 BOOT 命令字：
  *   - HID 报文类型码（射频数据面载荷首字节，沿用历史编号 0x10..0x15）
- *   - 射频链路包类型 / 状态 / 返回码 / 报表长度 */
+ *   - 射频链路包类型 / 状态 / 返回码 / 报表长度
+ *   - BOOT 命令字（外层帧已改为 D3 91 03 TYPE SEQ LEN PAYLOAD CRC32_LE） */
+
+/* ---------------- BOOT 升级通道（boot/<chip>/ 与 web/ota 共用） ----------------
+ * 外层帧：D3 91 03 TYPE SEQ LEN PAYLOAD CRC32_LE；
+ * COMMAND TYPE=0x22，载荷 [cmd,param_len,params]；ACK TYPE=0x23，载荷 [22,seq,status]。
+ * FW_BEGIN 参数为 [total_len u32 LE][crc32 u32 LE]（CRC32覆盖补齐后镜像）。
+ * 只包含 BOOT 命令；接收器数据面不走这套命令。 */
+#define CMD_GET_VERSION        0x01u
+#define CMD_GET_STATUS         0x02u
+#define CMD_ENTER_BOOT         0x08u
+#define CMD_GET_MODE           0x0Cu
+#define CMD_GET_WIRELESS_STATE 0x0Eu
+#define CMD_FW_BEGIN           0x21u
+#define CMD_FW_DATA            0x22u
+#define CMD_FW_END             0x23u
+#define CMD_FW_ABORT           0x24u
+#define CMD_PING               0x7Fu
+#define EVT_PONG               0x7Fu
+
+/* ---------------- 帧标志 ---------------- */
+#define BRIDGE_FLAG_ACK_REQ  0x01u
+#define BRIDGE_FLAG_ACK      0x02u
+#define BRIDGE_FLAG_ERR      0x04u
+
+/* ---------------- EVT_ERROR 错误码 ---------------- */
+#define BRIDGE_ECODE_CRC         0x01u
+#define BRIDGE_ECODE_UART_LOST   0x02u
+#define BRIDGE_ECODE_RADIO       0x03u
+#define BRIDGE_ECODE_PAIR        0x04u
+#define BRIDGE_ECODE_ACK_TIMEOUT 0x05u
+#define BRIDGE_ECODE_PARAM       0x06u
+#define BRIDGE_ECODE_STATE       0x07u
+#define BRIDGE_ECODE_ROLLOVER    0x08u
 
 /* ---------------- HID 报文类型码（射频数据面） ---------------- */
 #define CMD_HID_KEYBOARD     0x10u
@@ -26,6 +59,7 @@
 /* ---------------- 名称设置目标（port_set_name 的 target） ---------------- */
 #define BRIDGE_NAME_TARGET_BLE  0x00u
 #define BRIDGE_NAME_TARGET_USB  0x01u
+#define BRIDGE_NAME_TARGET_USB_MANUFACTURER 0x02u
 
 /* ---------------- 电量载荷标志位 ---------------- */
 #define BRIDGE_BATT_FLAG_CHARGING 0x01u   /* bit0：正在充电 */

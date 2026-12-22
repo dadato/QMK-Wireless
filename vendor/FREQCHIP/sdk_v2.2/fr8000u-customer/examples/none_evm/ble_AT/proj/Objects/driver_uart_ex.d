@@ -1,0 +1,16 @@
+.\objects\driver_uart_ex.o: ..\..\..\..\components\driver\driver_uart_ex.c
+.\objects\driver_uart_ex.o: ..\code\app_config.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\driver\include\driver_uart_ex.h
+.\objects\driver_uart_ex.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stddef.h
+.\objects\driver_uart_ex.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stdint.h
+.\objects\driver_uart_ex.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stdbool.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\driver\include\driver_system.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\modules\platform\include\plf.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\modules\platform\include\cmsis\core_cm3.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\modules\platform\include\cmsis\cmsis_version.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\modules\platform\include\cmsis\cmsis_compiler.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\modules\platform\include\cmsis\cmsis_armcc.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\modules\platform\include\jump_table.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\modules\common\include\co_math.h
+.\objects\driver_uart_ex.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stdlib.h
+.\objects\driver_uart_ex.o: ..\..\..\..\components\modules\platform\include\plf.h

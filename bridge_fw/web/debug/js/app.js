@@ -136,33 +136,19 @@
   }
   function setStatusView(s) {
     setVal('stMode', s.modeName);
-    setStat('statMode', s.mode === F.MODE.SLEEP ? 'warn' : '');
-    setVal('stConnected', s.connected ? '已连接' : '未连接');
-    setStat('statConn', s.connected ? 'good' : '');
-    setVal('stProfile', s.profile);
-    setVal('stBattery', s.battery + '%');
-    setStat('statBattery', s.battery < 20 ? 'bad' : (s.battery < 40 ? 'warn' : 'good'));
+    setStat('statMode', '');
+    setVal('stConnected', s.linkStateName + (s.connected ? '（已连接）' : ''));
+    setStat('statConn', s.connected ? 'good' : (s.linkState === 4 ? 'warn' : ''));
+    setVal('stProfile', s.channel);
+    setVal('stBattery', s.batteryText);
+    setStat('statBattery', s.batteryUnknown ? 'warn' : (s.battery < 20 ? 'bad' : (s.battery < 40 ? 'warn' : 'good')));
+    setVal('stBleSlots', 'tag=0x' + s.profileTag.toString(16).toUpperCase().padStart(2, '0') + ' / 意图=' + s.intentName);
+    setLeds(D.decodeLeds(Uint8Array.of(s.led)));
   }
   function setLeds(l) {
-    setVal('stLeds', 'Num ' + (l.num ? '●' : '○') + ' / Caps ' + (l.caps ? '●' : '○') + ' / Scroll ' + (l.scroll ? '●' : '○'));
-  }
-  /** BLE 多主机槽绑定：GET_BLE_SLOTS 应答 [s1..s4][last_active] */
-  function setBleSlots(s) {
-    var parts = [];
-    for (var i = 0; i < s.slots.length; i++) { parts.push('槽' + (i + 1) + (s.slots[i] ? '●' : '○')); }
-    parts.push('活跃 ' + (s.lastActive ? ('槽' + s.lastActive) : '无'));
-    setVal('stBleSlots', parts.join(' '));
-    setStat('statBleSlots', s.bound > 0 ? 'good' : '');
-  }
-  /** 拉取槽绑定状态；Dongle 侧不支持（ERR(STATE)）时提示 */
-  async function refreshBleSlots() {
-    if (!commands) { return; }
-    try {
-      setBleSlots(await commands.getBleSlots());
-    } catch (e) {
-      setVal('stBleSlots', '不支持');
-      setStat('statBleSlots', 'warn');
-    }
+    var text = 'Num ' + (l.num ? '●' : '○') + ' / Caps ' + (l.caps ? '●' : '○') + ' / Scroll ' + (l.scroll ? '●' : '○');
+    if (l.charging || l.full) { text += ' / 充 ' + (l.charging ? '●' : '○') + (l.full ? ' 满●' : ''); }
+    setVal('stLeds', text);
   }
   function updateCounters() {
     var s = link ? link.stats : null;
@@ -179,15 +165,12 @@
   async function refreshDashboard(full) {
     if (!commands) { return; }
     try {
-      if (full) { setVersion(await commands.getVersion()); }
+      if (full) { setVersion({ text: 'UART v3（无版本查询）' }); }
       var st = await commands.getStatus();
       setStatusView(st);
-      var mac = await commands.getMac();
-      setVal('stMac', mac.mac);
-      setStat('statMac', mac.mac === '00:00:00:00:00:00' ? 'warn' : 'good');
-      await refreshBleSlots();
+      setVal('stMac', 'UART v3');
       log('OK', '状态快照：mode=' + st.modeName + ' connected=' + st.connected +
-        ' profile=' + st.profile + ' battery=' + st.battery + '% MAC=' + mac.mac);
+        ' channel=' + st.channel + ' battery=' + st.batteryText);
     } catch (e) {
       log('WARN', '状态刷新失败：' + e.message);
     }
@@ -226,7 +209,8 @@
   function selectedBaud() {
     var el = $('baudSel');
     var v = el ? parseInt(el.value, 10) : 921600;
-    return (v > 0) ? v : 921600;
+    if (!Number.isInteger(v) || v < 1 || v > 921600) { throw new Error('串口速率必须为1..921600'); }
+    return v;
   }
 
   function setBaudLocked(locked) {
@@ -255,7 +239,10 @@
         log: function (level, msg) { log(level, msg, '←'); },
         onFrame: function (rec) { monitor.addFrame(rec); },
         onCrcError: function (raw) { monitor.addCrc(raw); updateCounters(); },
-        onEvent: function (fr) { onBridgeEvent(fr); },
+        onEvent: function (fr) {
+          onBridgeEvent(fr);
+          if (fr.cmd === F.TYPE.RAW) { onViaSimTunnel(fr); }
+        },
         onDisconnect: function () {
           log('WARN', '链路断开（设备复位或串口拔出）');
           setHealth('err', '链路：已断开');
@@ -287,36 +274,33 @@
     }
   });
 
-  /** 桥事件 → 仪表盘 + 日志 */
+  /** 模组上报 → 仪表盘 + 日志 */
   function onBridgeEvent(fr) {
     try {
-      /* LD7 VIA 模拟器（通路 C）：隧道事件 = 桌面 VIA 经无线/模组转发来的 VIA Raw HID，
-       * 由模拟器按 LD7 的 VIA 数据应答，并经 CMD_TUNNEL_* 回发模组。 */
-      if (viaSim && viaSim.running &&
-          (fr.cmd === F.EVT.TUNNEL_USB || fr.cmd === F.EVT.TUNNEL_BLE)) {
-        onViaSimTunnel(fr);
-        return;
-      }
       if (fr.cmd === F.EVT.STATE) {
         var s = D.decodeState(fr.payload);
         setStatusView(s);
-        refreshBleSlots();
-        log('INFO', 'EVT_STATE mode=' + s.modeName + ' connected=' + s.connected +
-          ' profile=' + s.profile + ' battery=' + s.battery + '%', '←');
+        log('INFO', 'STATUS mode=' + s.modeName + ' ' + s.linkStateName +
+          ' channel=' + s.channel + ' battery=' + s.batteryText, '←');
       } else if (fr.cmd === F.EVT.LEDS) {
-        setLeds(D.decodeLeds(fr.payload));
-        log('INFO', 'EVT_LEDS ' + F.bytesToHex(fr.payload), '←');
-      } else if (fr.cmd === F.EVT.PAIR_RESULT) {
-        var r = D.decodePairResult(fr.payload);
-        log(r.ok ? 'OK' : 'WARN', 'EVT_PAIR_RESULT ' + (r.ok ? '成功' : ('失败(' + r.result + ')')) + ' profile=' + r.profile, '←');
-      } else if (fr.cmd === F.EVT.ERROR) {
-        var er = D.decodeError(fr.payload);
-        log('ERR', 'EVT_ERROR ' + er.name, '←');
-      } else if (fr.cmd === F.EVT.HOST_POWER) {
-        var hp = D.decodeHostPower(fr.payload);
-        log('INFO', 'EVT_HOST_POWER ' + hp.name + '（' + (hp.awake ? '运行/唤醒' : '挂起') + '）', '←');
+        var l = D.decodeLeds(fr.payload);
+        setLeds(l);
+        log('INFO', 'HID_OUTPUT mask=0x' + F.bytesToHex(fr.payload, ''), '←');
+      } else if (fr.cmd === F.TYPE.BATTERY_VOLTAGE) {
+        var bv = D.decodeBatteryVoltage(fr.payload);
+        log('INFO', D.summarize(fr), '←');
+        if (bv.valid) { setVal('stBattery', '电压 ' + bv.batteryMv + ' mV'); }
+      } else if (fr.cmd === F.TYPE.RF_TEST_STATUS || fr.cmd === F.TYPE.BUILD_TIME) {
+        log('INFO', D.summarize(fr), '←');
+      } else if (fr.cmd === F.TYPE.GPIO_STATE) {
+        var g = D.decodeGpioState(fr.payload);
+        log('INFO', D.summarize(fr) + ' 引脚=' + g.pins.map(function (p) { return p.name + '=' + (p.level ? 1 : 0); }).join(','), '←');
+      } else if (fr.cmd === F.TYPE.EVENT) {
+        var ev = D.decodeEvent(fr.payload);
+        var level = (ev.id === F.EVENT.PROTOCOL_ERROR || (ev.id === F.EVENT.USB_CONFIG_RESULT && ev.ok === false)) ? 'WARN' : 'INFO';
+        log(level, D.summarize(fr), '←');
       }
-    } catch (e) { /* ignore */ }
+    } catch (e) { log('WARN', '解码上报失败：' + e.message, '←'); }
   }
 
   /* 健康 & 计数轮询 */
@@ -326,8 +310,7 @@
       return;
     }
     if (link.healthOk()) { setHealth('ok', '链路：正常'); }
-    else if (link.stats.pingRx > 0) { setHealth('warn', '链路：心跳超时'); }
-    else { setHealth('warn', '链路：等待桥 PING'); }
+    else { setHealth('warn', '链路：近期无有效 v3 帧（非无线判定）'); }
     updateCounters();
   }, 1000);
 
@@ -412,7 +395,7 @@
     var head = document.createElement('div');
     head.className = 'cmd-head';
     var lbl = document.createElement('span'); lbl.className = 'lbl'; lbl.textContent = item.label;
-    var code = document.createElement('span'); code.className = 'code'; code.textContent = '0x' + item.cmd.toString(16).toUpperCase();
+    var code = document.createElement('span'); code.className = 'code'; code.textContent = item.cmd === null ? '不支持' : '0x' + item.cmd.toString(16).toUpperCase();
     head.appendChild(lbl); head.appendChild(code);
     box.appendChild(head);
     var desc = document.createElement('div'); desc.className = 'cmd-desc'; desc.textContent = item.desc;
@@ -431,7 +414,8 @@
     var btn = document.createElement('button');
     btn.className = 'btn ' + (item.dangerous ? 'danger' : 'small');
     btn.type = 'button';
-    btn.textContent = item.dangerous ? '执行（危险）' : '执行';
+    btn.textContent = item.unsupported ? 'v3 不支持' : item.dangerous ? '执行（危险）' : '执行';
+    btn.disabled = !!item.unsupported;
     row.appendChild(btn);
     box.appendChild(row);
 
@@ -455,6 +439,7 @@
     setResult(resEl, '执行中…', '');
     try {
       var r = await item.run(commands, vals);
+      if (r instanceof F.Frame) { r = { frame: r, text: r.isAck() ? '已受理（不证明无线送达/持久化）' : D.summarize(r) }; }
       var reqHex = link.lastTxRecord ? F.bytesToHex(link.lastTxRecord.raw) : '(无)';
       var lines = ['请求: ' + reqHex];
       if (r && r.frame) {
@@ -509,7 +494,7 @@
   $('rawRelease').addEventListener('click', async function () {
     if (!commands) { setResult($('rawResult'), '未连接串口', 'err'); return; }
     await commands.hidRelease();
-    setResult($('rawResult'), '已发送 HID_RELEASE', 'ok');
+    setResult($('rawResult'), '已发送5类HID_INPUT零报告（全键释放）', 'ok');
   });
 
   /* ============================ HID 模拟 ============================ */
@@ -541,7 +526,7 @@
   }
   function renderNkroGrid() {
     var box = $('hidNkroGrid');
-    for (var i = 0; i < 128; i++) {
+    for (var i = 0; i < 248; i++) {
       var usage = i + 4;
       var lab = document.createElement('label');
       lab.className = 'keycell';
@@ -573,8 +558,8 @@
   $('hidKbSend').addEventListener('click', function () {
     if (!requireLink($('hidReportResult'))) { return; }
     var mod = readMods(), keys = readKeys();
-    commands.hidKeyboard(keys, mod);
-    setProg($('hidReportResult'), 'HID_KEYBOARD mod=0x' + mod.toString(16) + ' keys=' + F.bytesToHex(Uint8Array.from(keys)));
+    try { commands.hidKeyboard(keys, mod); } catch (e) { setProg($('hidReportResult'), '错误：' + e.message); return; }
+    setProg($('hidReportResult'), 'HID_INPUT（6KRO）mod=0x' + mod.toString(16) + ' keys=' + F.bytesToHex(Uint8Array.from(keys)));
   });
   $('hidKbClear').addEventListener('click', function () {
     Array.prototype.forEach.call($('hidMods').querySelectorAll('input'), function (cb) { cb.checked = false; });
@@ -582,26 +567,29 @@
   });
   $('hidNkroSend').addEventListener('click', function () {
     if (!requireLink($('hidReportResult'))) { return; }
-    var bitmap = new Uint8Array(16);
+    var bitmap = new Uint8Array(31);
     var n = 0;
     Array.prototype.forEach.call($('hidNkroGrid').querySelectorAll('input'), function (cb) {
       if (cb.checked) { var idx = parseInt(cb.dataset.nkro, 10); bitmap[idx >> 3] |= (1 << (idx & 7)); n++; }
     });
-    commands.hidNkro(bitmap);
-    setProg($('hidReportResult'), 'HID_NKRO ' + n + ' 键：' + F.bytesToHex(bitmap));
+    try {
+      commands.hidNkro(bitmap);
+    } catch (e) { setProg($('hidReportResult'), '错误：' + e.message); return; }
+
+    setProg($('hidReportResult'), 'HID_INPUT（NKRO 31B）' + n + ' 键：' + F.bytesToHex(bitmap));
   });
   $('hidNkroClear').addEventListener('click', function () {
     Array.prototype.forEach.call($('hidNkroGrid').querySelectorAll('input'), function (cb) { cb.checked = false; });
   });
   $('hidConsumerSend').addEventListener('click', function () {
     if (!requireLink($('hidReportResult'))) { return; }
-    commands.hidConsumer(F.hexToBytes($('hidConsumer').value));
-    setProg($('hidReportResult'), 'HID_CONSUMER ' + $('hidConsumer').value);
+    try { commands.hidConsumer(F.hexToBytes($('hidConsumer').value)); } catch (e) { setProg($('hidReportResult'), '错误：' + e.message); return; }
+    setProg($('hidReportResult'), 'HID_INPUT（Consumer）' + $('hidConsumer').value);
   });
   $('hidSystemSend').addEventListener('click', function () {
     if (!requireLink($('hidReportResult'))) { return; }
-    commands.hidSystem(parseInt($('hidSystem').value, 16) || 0);
-    setProg($('hidReportResult'), 'HID_SYSTEM 0x' + (parseInt($('hidSystem').value, 16) || 0).toString(16));
+    try { commands.hidSystem(parseInt($('hidSystem').value, 16) || 0); } catch (e) { setProg($('hidReportResult'), '错误：' + e.message); return; }
+    setProg($('hidReportResult'), 'HID_INPUT（System）0x' + (parseInt($('hidSystem').value, 16) || 0).toString(16));
   });
   $('hidMouseSend').addEventListener('click', function () {
     if (!requireLink($('hidReportResult'))) { return; }
@@ -611,13 +599,13 @@
     if ($('hidMouseBtn2').checked) { btn |= 0x04; }
     var r = Uint8Array.of(btn, parseInt($('hidDx').value, 10) & 0xFF,
       parseInt($('hidDy').value, 10) & 0xFF, parseInt($('hidWheel').value, 10) & 0xFF);
-    commands.hidMouse(r);
-    setProg($('hidReportResult'), 'HID_MOUSE ' + F.bytesToHex(r));
+    try { commands.hidMouse(r); } catch (e) { setProg($('hidReportResult'), '错误：' + e.message); return; }
+    setProg($('hidReportResult'), 'HID_INPUT（Mouse）' + F.bytesToHex(r));
   });
   $('hidReleaseBtn').addEventListener('click', function () {
     if (!requireLink($('hidReportResult'))) { return; }
     commands.hidRelease();
-    setProg($('hidReportResult'), 'HID_RELEASE 已发送（清除去重缓存）');
+    setProg($('hidReportResult'), '已发送5类HID_INPUT零报告（全键释放）');
   });
 
   /* 文本打字 */
@@ -757,6 +745,8 @@
     });
   }
 
+  var scenarioResults = [];
+  $('scnExport').addEventListener('click', function () { download('uart-scenarios.json', JSON.stringify(scenarioResults, null, 2), 'application/json'); });
   async function runOneScenario(spec, badge, resultsEl, btn) {
     if (!commands) { log('WARN', '未连接串口，无法运行场景'); return; }
     if (spec.destructive && !window.confirm('该场景具破坏性（' + spec.label + '）。确认运行？')) { return; }
@@ -767,6 +757,7 @@
       var r = await SCN.runScenario(spec.id, commands, link, {
         onResult: function (res) { appendScenarioResult(resultsEl, res); }
       });
+      scenarioResults.push(Object.assign({ timestamp: new Date().toISOString() }, r));
       badge.className = 'scn-badge ' + (r.failed ? 'fail' : 'pass');
       badge.textContent = r.failed ? ('FAIL ' + r.failed) : ('PASS ' + r.passed);
       log(r.failed ? 'ERR' : 'OK', '场景 ' + spec.id + '：' + (r.failed ? (r.failed + ' 项失败') : ('全部通过（' + r.passed + ' 项）')));
@@ -804,7 +795,7 @@
           }
         }
       });
-      var _ = out;
+      out.forEach(function (r) { scenarioResults.push(Object.assign({ timestamp: new Date().toISOString() }, r)); });
       setProg($('scnSummary'), '全部运行完成：PASS ' + totalPass + ' · FAIL ' + totalFail);
       log(totalFail ? 'WARN' : 'OK', '非破坏性场景集合完成：PASS=' + totalPass + ' FAIL=' + totalFail);
       /* 同步各卡片徽标 */
@@ -891,7 +882,7 @@
     if (!idsA) {
       btn.disabled = false;
       viaBadge($('viaHidState'), '未连接', 'fail');
-      setResult($('viaHidResult'), 'VID/PID 输入非法（应为 1~4 位十六进制，如 0194 / 0464）', 'err');
+      setResult($('viaHidResult'), 'VID/PID 输入非法（应为 1~4 位十六进制，如 3A27 / FFC1）', 'err');
       viaLog('ERR', '通路 A：VID/PID 输入非法，已取消连接');
       return;
     }
@@ -949,7 +940,7 @@
     if (!idsB) {
       btn.disabled = false;
       viaBadge($('viaBleState'), '未连接', 'fail');
-      setResult($('viaBleResult'), 'VID/PID 输入非法（应为 1~4 位十六进制，如 0194 / 0464）', 'err');
+      setResult($('viaBleResult'), 'VID/PID 输入非法（应为 1~4 位十六进制，如 3A27 / FFC0(BLE) 或 FFC1(接收器)）', 'err');
       viaLog('ERR', '通路 B：VID/PID 输入非法，已取消连接');
       return;
     }
@@ -1076,6 +1067,11 @@
   /* ---- 批量稳定性测试（通路 A/B，默认 10000 次） ---- */
   var viaSoakCancelled = false;
   var viaSoakRunning = false;
+  var viaSoakResults = { A: [], B: [] };
+  $('viaSoakExport').addEventListener('click', function () {
+    download('via-path-results.json', JSON.stringify({ protocol: 'UART v3', results: viaSoakResults,
+      link: link ? link.statsSnapshot() : null }, null, 2), 'application/json');
+  });
 
   /** 依据两条通路的连接态与运行态刷新按钮使能 */
   function updateSoakButtons() {
@@ -1129,6 +1125,7 @@
         isCancelled: function () { return viaSoakCancelled; },
         onProgress: paint
       });
+      viaSoakResults[which].push(r);
       barEl.style.width = (r.done / r.total * 100).toFixed(2) + '%';
       progEl.textContent = r.done + ' / ' + r.total +
         '（成功 ' + r.ok + ' · 丢包 ' + r.loss + ' · 异常 ' + r.bad + ' · 错序 ' + r.stale + '）';
@@ -1137,15 +1134,16 @@
         '结果: ' + (r.cancelled ? '已停止' : '完成') + ' ' + r.done + '/' + r.total + ' 次',
         '成功: ' + r.ok + ' · 丢包: ' + r.loss + ' · 丢包率: ' + fmtPct(r.lossRate),
         '异常回包: ' + r.bad + ' · 错序/重复: ' + r.stale,
+        '超时: ' + r.timeouts + ' · 失败: ' + r.failures + ' · 重试: ' + r.retries + '（批量严格单发）',
         'RTT: min ' + fmtMs(r.rtt.min) + ' · 均值 ' + fmtMs(r.rtt.mean) + ' · 中位 ' + fmtMs(r.rtt.median),
         '     P95 ' + fmtMs(r.rtt.p95) + ' · P99 ' + fmtMs(r.rtt.p99) + ' · max ' + fmtMs(r.rtt.max),
         '用时: ' + (r.elapsedMs / 1000).toFixed(2) + 's · 速率: ' + rate.toFixed(1) + ' 次/s'
       ];
-      setResult(resEl, lines.join('\n'), (r.loss === 0 && r.bad === 0) ? 'ok' : 'err');
-      viaLog((r.loss === 0 && r.bad === 0) ? 'OK' : 'WARN',
+      setResult(resEl, lines.join('\n'), (!r.cancelled && r.done === r.total && r.loss === 0 && r.bad === 0) ? 'ok' : 'err');
+      viaLog((!r.cancelled && r.done === r.total && r.loss === 0 && r.bad === 0) ? 'OK' : 'WARN',
         label + ' 批量测试：' + r.done + ' 次，丢包 ' + r.loss + '（' + fmtPct(r.lossRate) + '），' +
         'RTT 均值 ' + fmtMs(r.rtt.mean) + ' / P95 ' + fmtMs(r.rtt.p95) + (r.cancelled ? '（已停止）' : ''));
-      viaBadge($('viaSoakState'), r.cancelled ? '已停止' : '完成', (r.loss === 0 && r.bad === 0) ? 'pass' : 'fail');
+      viaBadge($('viaSoakState'), r.cancelled ? '已停止' : '完成', (!r.cancelled && r.done === r.total && r.loss === 0 && r.bad === 0) ? 'pass' : 'fail');
     } catch (e) {
       setResult(resEl, '失败：' + e.message, 'err');
       viaLog('ERR', '批量测试失败：' + e.message);
@@ -1186,11 +1184,12 @@
   }
 
   function onViaSimTunnel(fr) {
+    if (!viaSim || !viaSim.running) { return; }
     if (!commandIsSerialLink()) { return; }
     var r = viaSim.handle(fr.cmd, fr.payload);
     if (!r.handled) { return; }
-    var viaLabel = (fr.cmd === F.EVT.TUNNEL_BLE) ? 'BLE' : '2.4G';
-    /* 应答：CMD_TUNNEL_BLE/USB（快速路径，无 ACK，自动递增 seq、flags=0），经 sendFast 走监视器/日志 */
+    var viaLabel = 'RAW';
+    /* 应答：V2 RAW(0x27) 快速路径（无 ACK，自动递增 seq、flags=0），经 sendFast 走监视器/日志 */
     link.sendFast(r.replyCmd, r.reply).catch(function (e) { viaLog('ERR', 'LD7 VIA 应答发送失败：' + e.message); });
     setResult($('simResult'), '[' + viaLabel + '] TX VIA 请求: ' + Sim.hex(fr.payload) +
       '\n→ 应答: ' + r.summary + (r.detail ? ('　' + r.detail) : '') +
@@ -1244,7 +1243,7 @@
     /* 本地自检 GET_PROTOCOL_VERSION：不经串口，直接调用处理函数验证应答 */
     var payload = new Uint8Array(32);
     payload[0] = 0x01; /* id_get_protocol_version */
-    var r = viaSim.handle(F.EVT.TUNNEL_USB, payload);
+    var r = viaSim.handle(F.TYPE.RAW, payload);
     var ok = (r.reply[0] === 0x01) && (r.reply[1] === (Sim.VIA_PROTOCOL_VERSION >> 8) & 0xFF) && (r.reply[2] === Sim.VIA_PROTOCOL_VERSION & 0xFF);
     setResult($('simResult'), '本地自检 GET_PROTOCOL_VERSION: ' + (ok ? '通过' : '未通过') +
       '\n应答: ' + Sim.hex(r.reply), ok ? 'ok' : 'err');
@@ -1285,12 +1284,17 @@
   renderScenarios();
   updateCounters();
   setHealth('', '链路：未连接');
-  log('INFO', '调试工具就绪：请选择波特率（默认 921600 8N1）并连接串口（USB-TTL 直连模组 UART1）');
-  log('INFO', '提示：使用本工具时须断开 SK32；OTA 升级请使用 web/ota');
+  ['simToggle', 'simReset', 'simPing', 'viaHidDiag'].forEach(function (id) {
+    $(id).disabled = true; $(id).title = '旧协议/模拟数据不用于v3真实回路验证，已禁用';
+  });
+  $('localHbHint').textContent = 'v3 无 PING/PONG：心跳控件已禁用，健康度仅看有效接收帧';
+  $('simState').textContent = '旧模拟已禁用（非真实数据）';
+  log('INFO', '调试工具就绪：请选择波特率（默认 921600 8N1）并连接串口（模组 PA0/PA1 共用UART0或PD6/PD7可选配置）');
+  log('INFO', '提示：使用本工具时须断开主控；模组无独立升级命令，接收器OTA请先进入其BOOT');
 
   /* 调试出口：控制台可 DbgDebug.frame.encode(...) 等做离线核对 */
   window.DbgDebug = {
     frame: F, decode: D, link: Link, commands: Commands, hid: HID, scenarios: SCN, monitor: monitor,
-    crc16: window.DbgCrc.crc16, via: Via
+    crc32: F.crc32, via: Via
   };
 })();

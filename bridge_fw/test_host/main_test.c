@@ -14,7 +14,7 @@
 #include "bridge_app.h"
 #include "bridge_cfg.h"
 #include "bridge_config.h"
-#include "bridge_crc16.h"
+#include "bridge_crc32.h"
 #include "bridge_hid.h"
 #include "bridge_mode.h"
 #include "bridge_ota.h"
@@ -93,6 +93,11 @@ static void test_app_init(void)
 
     reset_all();
 
+    CHECK_EQ(bridge_cfg_get()->usb_vid, 0x3A27u);
+    CHECK_EQ(bridge_cfg_get()->usb_pid, 0xFFC1u);
+    CHECK_STR(bridge_cfg_usb_name(), "SK32 Wireless");
+    CHECK_STR(bridge_cfg_usb_manufacturer(), "3Thihk");
+    CHECK_EQ(bridge_cfg_usb_manufacturer_len(), 6u);
     CHECK_EQ(bridge_mode_default(), MODE_2G4);
     CHECK_EQ(bridge_mode_get(), MODE_2G4);
     CHECK(bridge_mode_is_wireless());
@@ -403,14 +408,71 @@ static void test_apply_ident(void)
     CHECK(memcmp(name, nm, 8u) == 0);
     CHECK_EQ(host_usb_vid(), 0x1234);
     CHECK_EQ(host_usb_pid(), 0x5678);
+
+    CASE("USB 配置写失败恢复 RAM / 重试持久化");
+    for (int fail_after = 0; fail_after <= 1; fail_after++) {
+        host_nv_fail_after(fail_after);
+        CHECK_EQ(bridge_cfg_set_name(BRIDGE_NAME_TARGET_USB,
+                                     (const uint8_t *)"RETRY", 5u), BRIDGE_ERR_IO);
+        CHECK_STR(bridge_cfg_usb_name(), nm);
+        CHECK_EQ(bridge_cfg_usb_name_len(), 8u);
+        bridge_cfg_init();
+        CHECK_STR(bridge_cfg_usb_name(), nm);
+        CHECK_EQ(bridge_cfg_usb_name_len(), 8u);
+        CHECK_EQ(bridge_cfg_get()->usb_vid, 0x1234u);
+        CHECK_EQ(bridge_cfg_get()->usb_pid, 0x5678u);
+    }
+    host_nv_fail_after(0);
+    CHECK_EQ(bridge_cfg_set_usb_ids(0xABCDu, 0xEF01u), BRIDGE_ERR_IO);
+    CHECK_EQ(bridge_cfg_get()->usb_vid, 0x1234u);
+    CHECK_EQ(bridge_cfg_get()->usb_pid, 0x5678u);
+    bridge_cfg_init();
+    CHECK_STR(bridge_cfg_usb_name(), nm);
+    CHECK_EQ(bridge_cfg_get()->usb_vid, 0x1234u);
+    CHECK_EQ(bridge_cfg_get()->usb_pid, 0x5678u);
+
+    CHECK_EQ(bridge_cfg_set_name(BRIDGE_NAME_TARGET_USB,
+                                 (const uint8_t *)"RETRY", 5u), BRIDGE_OK);
+    CHECK_EQ(bridge_cfg_set_usb_ids(0xABCDu, 0xEF01u), BRIDGE_OK);
+    bridge_app_init();
+    CHECK_STR(bridge_cfg_usb_name(), "RETRY");
+    CHECK_EQ(bridge_cfg_usb_name_len(), 5u);
+    CHECK_EQ(host_usb_vid(), 0xABCD);
+    CHECK_EQ(host_usb_pid(), 0xEF01);
+
+    CASE("USB 厂商名持久化 / 上电下发 / 写失败回滚");
+    CHECK_STR(bridge_cfg_usb_manufacturer(), "3Thihk");
+    CHECK_EQ(bridge_cfg_set_usb_manufacturer((const uint8_t *)"ACME", 4u), BRIDGE_OK);
+    CHECK_STR(bridge_cfg_usb_manufacturer(), "ACME");
+    CHECK_EQ(bridge_cfg_usb_manufacturer_len(), 4u);
+    bridge_cfg_init();
+    CHECK_STR(bridge_cfg_usb_manufacturer(), "ACME");
+    CHECK_EQ(bridge_cfg_usb_manufacturer_len(), 4u);
+
+    host_name_reset();
+    bridge_app_init();
+    CHECK_EQ(host_name_target(), BRIDGE_NAME_TARGET_USB_MANUFACTURER);
+    name = host_name(&len);
+    CHECK(name != 0);
+    CHECK_EQ(len, 4u);
+    CHECK(memcmp(name, "ACME", 4u) == 0);
+
+    host_nv_fail_after(0);
+    CHECK_EQ(bridge_cfg_set_usb_manufacturer((const uint8_t *)"NEWMFG", 6u), BRIDGE_ERR_IO);
+    CHECK_STR(bridge_cfg_usb_manufacturer(), "ACME");
+    CHECK_EQ(bridge_cfg_usb_manufacturer_len(), 4u);
+    bridge_cfg_init();
+    CHECK_STR(bridge_cfg_usb_manufacturer(), "ACME");
+    CHECK_EQ(bridge_cfg_set_usb_manufacturer((const uint8_t *)"", 0u), BRIDGE_ERR_PARAM);
+    CHECK_EQ(bridge_cfg_set_usb_manufacturer((const uint8_t *)"1234567890123456789012", 22u), BRIDGE_ERR_PARAM);
 }
 
 static void test_ota_state_machine(void)
 {
     uint8_t  img[16];
-    uint8_t  begin[6];
+    uint8_t  begin[8];
     uint8_t  chunk[4u + 8u];
-    uint16_t crc;
+    uint32_t crc;
     uint8_t  i;
 
     CASE("固件升级状态机（USB HID 收包 → port_fw_*）");
@@ -419,7 +481,7 @@ static void test_ota_state_machine(void)
     for (i = 0u; i < 16u; i++) {
         img[i] = (uint8_t)(0x30u + i);
     }
-    crc = bridge_crc16_ccitt(img, 16u);
+    crc = bridge_crc32(img, 16u);
 
     /* 未开始：数据帧拒绝 */
     memset(chunk, 0, sizeof(chunk));
@@ -428,7 +490,9 @@ static void test_ota_state_machine(void)
 
     begin[0] = 16u; begin[1] = 0u; begin[2] = 0u; begin[3] = 0u;
     begin[4] = (uint8_t)(crc & 0xFFu);
-    begin[5] = (uint8_t)(crc >> 8);
+    begin[5] = (uint8_t)((crc >> 8) & 0xFFu);
+    begin[6] = (uint8_t)((crc >> 16) & 0xFFu);
+    begin[7] = (uint8_t)((crc >> 24) & 0xFFu);
     CHECK_EQ(bridge_ota_begin(begin, 3u), BRIDGE_ERR_PARAM);     /* 长度不符 */
     CHECK_EQ(bridge_ota_begin(begin, (uint8_t)sizeof(begin)), BRIDGE_OK);
     CHECK(bridge_ota_active());

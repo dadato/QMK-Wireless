@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CH582F OTA 升级工具</title>
+<title>FR2012A BOOT 升级工具</title>
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
 
 <header class="topbar">
-  <h1>CH582F OTA 升级工具</h1>
+  <h1>FR2012A BOOT 升级工具</h1>
   <div id="compat" class="compat"></div>
 </header>
 
@@ -19,7 +19,7 @@
   <section class="card">
     <div class="card-title">
       <span>固件文件</span>
-      <span class="hint">支持 .bin（推荐）与 Intel HEX .hex，最大 216KB</span>
+      <span class="hint">支持 .bin（推荐）与 Intel HEX .hex；模组上限160KiB，接收器上限176KiB；整包校验 CRC32（BOOT≥v0.3.0）</span>
     </div>
     <div class="firmware-row">
       <input type="file" id="fwFile" accept=".bin,.hex,.ihex,.txt">
@@ -37,14 +37,14 @@
   <!-- 通路 B：键盘模组（WebSerial） -->
   <section class="card panel" id="panelKb">
     <div class="card-title">
-      <span>键盘侧 CH582 模组</span>
-      <span class="hint">USB-TTL 直连模组 UART1（PA8/PA9），8N1；波特率可选（默认 921600）</span>
+      <span>FR2012A 模组 · 指令口串口升级</span>
+      <span class="hint">v3 UART 921600 → ENTER_BOOT → BOOT v3 固件升级 → 验证新 APP STATUS</span>
     </div>
     <div class="row">
-      <button class="btn" id="kbConnect" type="button">连接串口</button>
+      <button class="btn" id="kbConnect" type="button">选择串口</button>
       <button class="btn primary" id="kbStart" type="button" disabled>开始升级</button>
       <button class="btn danger" id="kbAbort" type="button" disabled>中止</button>
-      <label class="field" title="模组 UART1 协议默认 921600 8N1；连接后锁定，断开后可改">波特率
+      <label class="field" title="模组指令口默认921600 8N1，上限921600">波特率
         <select id="kbBaudSel">
           <option value="19200">19200</option>
           <option value="38400">38400</option>
@@ -56,18 +56,12 @@
           <option value="230400">230400</option>
           <option value="460800">460800</option>
           <option value="921600" selected>921600</option>
-          <option value="1843200">1843200</option>
-          <option value="3686400">3686400</option>
-          <option value="7372800">7372800</option>
         </select>
       </label>
-      <label class="field">分片
-        <select id="kbChunk">
-          <option value="60" selected>60 B</option>
-          <option value="56">56 B</option>
-          <option value="48">48 B</option>
-          <option value="32">32 B</option>
-          <option value="16">16 B</option>
+      <label class="field" title="由 BOOT STATUS 协商：模组56B / 接收器48B">分片
+        <select id="kbChunk" disabled>
+          <option value="56" selected>56 B（模组）</option>
+          <option value="48">48 B（接收器）</option>
         </select>
       </label>
     </div>
@@ -87,7 +81,7 @@
   <section class="card panel hidden" id="panelDg">
     <div class="card-title">
       <span>接收器 Dongle</span>
-      <span class="hint">USB HID（VIA Raw HID 接口，EP3 32B）；进 IAP / 回 App 自动重连</span>
+      <span class="hint">BOOT USB HID（EP4，FF01/usage 1，64B内承载v3 COMMAND/ACK/STATUS）；仅支持 BOOT 模式</span>
     </div>
     <div class="row">
       <button class="btn" id="dgConnect" type="button">选择设备</button>
@@ -105,7 +99,7 @@
         <span id="dgEta"></span>
       </div>
     </div>
-    <p class="hint">提示：首次使用需在弹窗中授权设备；此后重连由网页自动完成，无需再次选择。</p>
+    <p class="hint">接收器需先进入 BOOT 后再授权连接；网页通过 v3 GET_STATUS 校验角色/分片，再发送 FW_BEGIN/DATA/END。APP 的 VIA EP3 不支持 OTA ENTER，网页不能从 APP 切入 BOOT。FW_END 超时或断连不代表成功，新 APP 运行情况需手动验证。模组升级请使用左侧串口通道。</p>
   </section>
 
   <!-- 日志 -->
@@ -122,10 +116,9 @@
 
 </main>
 
-<script src="js/crc16.js"></script>
-<script src="js/frame.js"></script>
-<script src="js/serial_ota.js"></script>
-<script src="js/hid_ota.js"></script>
-<script src="js/app.js"></script>
+<script src="js/frame.js?v=3"></script>
+<script src="js/serial_ota.js?v=3"></script>
+<script src="js/hid_ota.js?v=3"></script>
+<script src="js/app.js?v=3"></script>
 </body>
 </html>

@@ -1,480 +1,296 @@
-/* 全命令表 → JS 方法（镜像 tools/sk32sim/client.py）
- *
- * 语义：
- *   - 控制路径（GET_、SET_、PAIR、UNPAIR、NV、BATTERY、SLEEP、NAME、USB_ID、PING、
- *     ENTER_BOOT 等）：发帧后等待固件 ACK/ERR；失败抛 BridgeError/BridgeTimeout。
- *   - 无应答路径（HID 0x10~0x15 / TUNNEL 0x18/0x19 / RESET）：直接发送不等应答。
- *     注意 ENTER_BOOT(0x08) 属控制路径——先回 ACK，约 60ms 后跳 bootloader（协议 §9.8）。
- *
- * COMMANDS 为命令台 UI 的表驱动元数据（分组 / 字段 / 危险标记 / 执行函数）。
- */
+/* v3 命令台；ACK 仅代表业务受理，不能证明无线送达/持久化；USB 配置另等 EVENT 结果。 */
 (function (global) {
   'use strict';
-
   var F = global.DbgFrame || require('./frame.js');
-  var D = global.DbgDecode || (typeof require === 'function' ? require('./decode.js') : null);
-
+  var D = global.DbgDecode || require('./decode.js');
   function Commands(link) { this.link = link; }
-
-  /* ---------------- 基础 ---------------- */
-  Commands.prototype.getVersion = async function () {
-    var fr = await this.link.request(F.CMD.GET_VERSION);
-    var v = D.decodeVersion(fr.payload);
-    return { major: v.major, minor: v.minor, patch: v.patch, text: v.text, frame: fr };
-  };
-  Commands.prototype.getStatus = async function () {
-    var fr = await this.link.request(F.CMD.GET_STATUS);
-    var s = D.decodeStatus(fr.payload);
-    s.frame = fr;
-    return s;
-  };
-  Commands.prototype.getMode = async function () {
-    var fr = await this.link.request(F.CMD.GET_MODE);
-    var m = D.decodeMode(fr.payload);
-    m.frame = fr;
-    return m;
-  };
-  Commands.prototype.getWirelessState = async function () {
-    var fr = await this.link.request(F.CMD.GET_WIRELESS_STATE);
-    var w = D.decodeWirelessState(fr.payload);
-    w.frame = fr;
-    return w;
-  };
-  Commands.prototype.getBleSlots = async function () {
-    var fr = await this.link.request(F.CMD.GET_BLE_SLOTS);
-    var s = D.decodeBleSlots(fr.payload);
-    s.frame = fr;
-    return s;
-  };
-  Commands.prototype.getMac = async function () {
-    var fr = await this.link.request(F.CMD.GET_MAC);
-    var m = D.decodeMac(fr.payload);
-    m.frame = fr;
-    return m;
-  };
-  Commands.prototype.ping = function (timeoutMs) {
-    return this.link.request(F.CMD.PING, null, timeoutMs || 500, 0);
-  };
-  Commands.prototype.getDiag = async function () {
-    var fr = await this.link.request(F.CMD.GET_DIAG);
-    var d = D.decodeDiag(fr.payload);
-    d.frame = fr;
-    return d;
-  };
-  Commands.prototype.hidDiag = async function () {
-    var fr = await this.link.request(F.CMD.HID_DIAG);
-    var d = D.decodeHidDiag(fr.payload);
-    d.frame = fr;
-    return d;
-  };
-
-  /* ---------------- 模式与配对 ---------------- */
-  Commands.prototype.setMode = async function (mode, persist) {
-    var p = Uint8Array.of(mode & 0xFF, persist === false ? 0 : 1);
-    var fr = await this.link.request(F.CMD.SET_MODE, p);
-    return { frame: fr, text: '已切换模式 ' + F.modeName(mode) + (persist === false ? '（不落盘）' : '（已落盘）') };
-  };
-  Commands.prototype.setProfile = async function (profile) {
-    var fr = await this.link.request(F.CMD.SET_PROFILE, Uint8Array.of(profile & 0xFF));
-    return { frame: fr, text: '已切换 BLE 槽位 ' + profile };
-  };
-  Commands.prototype.pairStart = async function (duration) {
-    if (duration === undefined || duration === null || duration === '') {
-      var fr = await this.link.request(F.CMD.PAIR_START);
-      return { frame: fr, text: '已进入配对窗口，持续时间用默认值（等待 EVT_PAIR_RESULT）' };
+  function integer(v, min, max, name) {
+    if (!Number.isInteger(v) || v < min || v > max) { throw new F.BridgeError(name + '必须 ' + min + '..' + max); }
+    return v;
+  }
+  function le16(v) { return Uint8Array.of(v & 0xFF, (v >>> 8) & 0xFF); }
+  function parseHex16(text, label) {
+    var s = String(text || '').trim().replace(/^0x/i, '');
+    if (!/^[0-9a-f]{1,4}$/i.test(s)) { throw new F.BridgeError(label + '必须为1~4位十六进制'); }
+    return parseInt(s, 16);
+  }
+  function bleText(name, label) {
+    if (name === '') { return new Uint8Array(0); }
+    return asciiBytes(name, label, 24, false, true);
+  }
+  function asciiBytes(name, label, max, allowEmpty, rejectAllSpaces) {
+    if (typeof name !== 'string') { throw new F.BridgeError(label + '必须为字符串'); }
+    if (name.length > max || /[^\x20-\x7E]/.test(name)) {
+      throw new F.BridgeError(label + '最多' + max + '字节可打印ASCII');
     }
-    var d = duration & 0xFFFF;
-    var fr = await this.link.request(F.CMD.PAIR_START, Uint8Array.of(d & 0xFF, (d >> 8) & 0xFF));
-    return { frame: fr, text: '已进入配对窗口，持续时间 ' + d + 's' + (d === 0 ? '（不自动关闭）' : '') + '（等待 EVT_PAIR_RESULT）' };
-  };
-  Commands.prototype.unpair = async function (profile) {
-    var p = (profile === undefined) ? 0xFF : profile;
-    var fr = await this.link.request(F.CMD.UNPAIR, Uint8Array.of(p & 0xFF));
-    return { frame: fr, text: (p === 0xFF ? '已清除全部绑定' : ('已解绑槽位 ' + p)) + '（随后 EVT_STATE）' };
-  };
-
-  /* ---------------- 配置 ---------------- */
-  Commands.prototype.setTestMode = async function (mode, channel, power) {
-    var fr = await this.link.request(F.CMD.SET_TEST_MODE,
-      Uint8Array.of(mode & 0xFF, (channel || 0) & 0xFF, (power || 0) & 0xFF));
-    return { frame: fr, text: '定频设置已下发（2.4G 定频返回 UNSUPPORTED）' };
-  };
-  Commands.prototype.setConfig = async function (key, value) {
-    var v = value || new Uint8Array(0);
-    var p = new Uint8Array(1 + v.length);
-    p[0] = key & 0xFF;
-    p.set(v, 1);
-    var fr = await this.link.request(F.CMD.SET_CONFIG, p);
-    return { frame: fr, text: '配置已写入 ' + (F.CFG_KEY_NAMES[key] || ('0x' + key.toString(16))) };
-  };
-  Commands.prototype.setReportPeriod = function (ms) {
-    return this.setConfig(F.CFG_KEY.REPORT_PERIOD, Uint8Array.of(ms & 0xFF, (ms >> 8) & 0xFF));
-  };
-  Commands.prototype.setLogLevel = function (level) {
-    return this.setConfig(F.CFG_KEY.LOG_LEVEL, Uint8Array.of(level & 0xFF));
-  };
-  Commands.prototype.setAdvNameMac = function (en) {
-    return this.setConfig(F.CFG_KEY.ADV_NAME_MAC, Uint8Array.of(en ? 1 : 0));
-  };
-  Commands.prototype.setConnInterval = function (units) {
-    return this.setConfig(F.CFG_KEY.CONN_INTERVAL, Uint8Array.of(units & 0xFF));
-  };
-  Commands.prototype.setSleepPolicy = function (policy) {
-    return this.setConfig(F.CFG_KEY.SLEEP_POLICY, Uint8Array.of(policy & 0xFF));
-  };
-  Commands.prototype.setHeartbeat = async function (enable) {
-    var fr = await this.link.request(F.CMD.SET_HEARTBEAT, Uint8Array.of(enable ? 1 : 0));
-    return { frame: fr, text: '心跳周期已' + (enable ? '开启' : '关闭') + '（关闭后不发 PING/不做失联判定）' };
-  };
-
-  /* ---------------- 电源与其他 ---------------- */
-  Commands.prototype.setBattery = async function (percent, charging) {
-    var flags = charging ? 0x01 : 0x00; /* BRIDGE_BATT_FLAG_CHARGING */
-    var fr = await this.link.request(F.CMD.SET_BATTERY, Uint8Array.of(percent & 0xFF, flags));
-    return { frame: fr, text: '已注入电量 ' + percent + '%' + (charging ? '（充电中）' : '') + '（随后 EVT_STATE）' };
-  };
-  Commands.prototype.sleep = async function (level) {
-    var fr = await this.link.request(F.CMD.SLEEP, Uint8Array.of(level & 0xFF));
-    var names = { 0: '唤醒', 1: '浅睡', 2: '深睡' };
-    return { frame: fr, text: '睡眠分级 ' + (names[level] || level) + ' 已下发' };
-  };
-  Commands.prototype.sleepCfg = async function (idleS, deepS) {
-    var i = idleS & 0xFFFF, d = deepS & 0xFFFF;
-    var fr = await this.link.request(F.CMD.SLEEP_CFG,
-      Uint8Array.of(i & 0xFF, (i >> 8) & 0xFF, d & 0xFF, (d >> 8) & 0xFF));
-    return { frame: fr, text: '睡眠时间已配置 IDLE=' + i + 's / DEEP=' + d + 's（0=禁用该项自动休眠，仅 AUTO 策略生效）' };
-  };
-  Commands.prototype.nvWrite = async function (addr, data) {
-    if (data.length !== F.NV_UNIT) {
-      throw new F.BridgeError('NV 单元必须 ' + F.NV_UNIT + 'B，当前 ' + data.length + 'B');
-    }
-    var p = new Uint8Array(1 + F.NV_UNIT);
-    p[0] = addr & 0xFF;
-    p.set(data, 1);
-    var fr = await this.link.request(F.CMD.NV_WRITE, p);
-    return { frame: fr, text: 'NV[' + addr + '] 已写入 ' + F.NV_UNIT + 'B' };
-  };
-  Commands.prototype.nvRead = async function (addr) {
-    var fr = await this.link.request(F.CMD.NV_READ, Uint8Array.of(addr & 0xFF));
-    var r = D.decodeNvRead(fr.payload);
-    r.frame = fr;
-    return r;
-  };
-  Commands.prototype.setName = async function (target, name) {
-    var bytes = (typeof name === 'string')
-      ? asciiBytes(name) : new Uint8Array(name);
-    var p = new Uint8Array(1 + bytes.length);
-    p[0] = target & 0xFF;
-    p.set(bytes, 1);
-    var fr = await this.link.request(F.CMD.SET_NAME, p);
-    return { frame: fr, text: '名称已设置（target=' + (target === F.NAME_TARGET.BLE ? 'BLE' : 'USB') + '）' };
-  };
-  Commands.prototype.setUsbId = async function (vid, pid) {
-    var p = Uint8Array.of(vid & 0xFF, (vid >> 8) & 0xFF, pid & 0xFF, (pid >> 8) & 0xFF);
-    var fr = await this.link.request(F.CMD.SET_USB_ID, p);
-    return { frame: fr, text: 'USB 标识已改写（Dongle 侧重枚举；键盘侧同步写 BLE DIS PnP ID）' };
-  };
-
-  /* ---------------- 危险操作 ---------------- */
-  Commands.prototype.reset = function () {
-    return this.link.sendFast(F.CMD.RESET, new Uint8Array(0))
-      .then(function () { return { text: '已发送复位（无应答，设备随即重启）' }; });
-  };
-  Commands.prototype.enterBoot = async function () {
-    /* 协议 §9.8：先回 ACK，约 60ms 后释放 HID 并跳 bootloader */
-    var fr = await this.link.request(F.CMD.ENTER_BOOT, new Uint8Array(0));
-    return { frame: fr, text: '已进入 ROM ISP（ACK 后约 60ms 跳 bootloader）' };
-  };
-
-  /* ---------------- HID 快速路径 ---------------- */
-  Commands.prototype.hidKeyboard = function (keys, modifier) {
-    var k = keys || [];
-    var payload = new Uint8Array(8);
-    payload[0] = (modifier || 0) & 0xFF;
-    payload[1] = 0;
-    for (var i = 0; i < 6 && i < k.length; i++) { payload[2 + i] = k[i] & 0xFF; }
-    return this.link.sendFast(F.CMD.HID_KEYBOARD, payload);
-  };
-  Commands.prototype.tapKey = async function (usage, modifier, holdMs) {
-    await this.hidKeyboard([usage], modifier || 0);
-    await sleep(holdMs === undefined ? 15 : holdMs);
-    await this.hidKeyboard([]);
-  };
-  Commands.prototype.hidNkro = function (bitmap) {
-    var b = bitmap || new Uint8Array(0);
-    var payload = new Uint8Array(16);
-    for (var i = 0; i < 16 && i < b.length; i++) { payload[i] = b[i] & 0xFF; }
-    return this.link.sendFast(F.CMD.HID_NKRO, payload);
-  };
-  Commands.prototype.hidConsumer = function (usage) {
-    var u = usage || new Uint8Array(0);
-    var payload = new Uint8Array(2);
-    payload[0] = u[0] || 0;
-    payload[1] = u[1] || 0;
-    return this.link.sendFast(F.CMD.HID_CONSUMER, payload);
-  };
-  Commands.prototype.hidMouse = function (report) {
-    var r = report || new Uint8Array(0);
-    var payload = new Uint8Array(4);
-    for (var i = 0; i < 4 && i < r.length; i++) { payload[i] = r[i] & 0xFF; }
-    return this.link.sendFast(F.CMD.HID_MOUSE, payload);
-  };
-  Commands.prototype.hidSystem = function (code) {
-    return this.link.sendFast(F.CMD.HID_SYSTEM, Uint8Array.of(code & 0xFF));
-  };
-  Commands.prototype.hidRelease = function () {
-    return this.link.sendFast(F.CMD.HID_RELEASE, new Uint8Array(0));
-  };
-
-  /* ---------------- 透传 ---------------- */
-  Commands.prototype.tunnelUsb = function (data) {
-    var d = data || new Uint8Array(0);
-    return this.link.sendFast(F.CMD.TUNNEL_USB, d.subarray(0, F.TUNNEL_USB_LEN));
-  };
-  Commands.prototype.tunnelBle = function (data) {
-    var d = data || new Uint8Array(0);
-    return this.link.sendFast(F.CMD.TUNNEL_BLE, d.subarray(0, F.TUNNEL_BLE_LEN));
-  };
-
-  /* ---------------- 事件等待 ---------------- */
-  Commands.prototype.waitState = function (timeoutMs, pred) {
-    return this.link.waitEvent(timeoutMs || 5000, F.EVT.STATE, pred);
-  };
-  Commands.prototype.waitPairResult = function (timeoutMs) {
-    return this.link.waitEvent(timeoutMs || 65000, F.EVT.PAIR_RESULT);
-  };
-  /* 等待主机电源状态事件（EVT_HOST_POWER）：pred([state]) 可选，默认匹配任意状态 */
-  Commands.prototype.waitHostPower = function (timeoutMs, pred) {
-    var p = pred;
-    if (typeof pred === 'number') { p = function (f) { return f.payload[0] === pred; }; }
-    return this.link.waitEvent(timeoutMs || 5000, F.EVT.HOST_POWER, p);
-  };
-  Commands.prototype.waitConnected = function (timeoutMs) {
-    return this.waitState(timeoutMs || 30000, function (f) {
-      return f.payload.length >= 2 && f.payload[1] === 1;
+    if (!allowEmpty && !name.length) { throw new F.BridgeError(label + '不能为空'); }
+    if (rejectAllSpaces && !name.trim()) { throw new F.BridgeError(label + '不能全为空格'); }
+    return Uint8Array.from(name.split('').map(function (c) { return c.charCodeAt(0); }));
+  }
+  Commands.prototype._dropEvents = function (type, pred) {
+    this.link._eventQ = this.link._eventQ.filter(function (f) {
+      return !(f.type === type && (!pred || pred(f)));
     });
   };
-
-  /* ---------------- 工具 ---------------- */
-  function asciiBytes(s) {
-    var out = [];
-    for (var i = 0; i < s.length; i++) {
-      var c = s.charCodeAt(i);
-      if (c < 128) { out.push(c); }
+  /* 查询类命令：先丢弃排队旧响应，再发命令并等待新事件，避免把周期/历史帧当结果。 */
+  Commands.prototype._query = async function (cmd, type, timeoutMs) {
+    this._dropEvents(type);
+    await this.link.request(cmd);
+    return this.link.waitEvent(timeoutMs || 600, type);
+  };
+  Commands.prototype.getStatus = async function () {
+    var fr = await this._query(F.CMD.GET_STATUS, F.TYPE.STATUS);
+    var s = D.decodeStatus(fr.payload); s.frame = fr; return s;
+  };
+  Commands.prototype.setMode = function (mode) { return this.link.request(F.CMD.SET_MODE, Uint8Array.of(integer(mode, 0, 2, '模式'))); };
+  Commands.prototype.setChannel = function (channel) { return this.link.request(F.CMD.SET_CHANNEL, Uint8Array.of(integer(channel, 0, 2, 'BLE槽'))); };
+  Commands.prototype.setOffline = function (offline) { return this.link.request(F.CMD.SET_OFFLINE, Uint8Array.of(offline ? 1 : 0)); };
+  Commands.prototype.setBatteryStatus = function (percent, state) {
+    if (typeof state === 'boolean') { state = state ? 1 : 0; }
+    return this.link.request(F.CMD.SET_BATTERY_STATUS, Uint8Array.of(
+      integer(percent, 0, 100, '电量'), integer(state === undefined ? 0 : state, 0, 7, '电量状态')));
+  };
+  Commands.prototype.setBattery = function () { return this.setBatteryStatus.apply(this, arguments); };
+  Commands.prototype.setBleName = function (name) {
+    return this.link.request(F.CMD.SET_BLE_NAME, asciiBytes(name, 'BLE名称', 12, true, false));
+  };
+  Commands.prototype.setName = function () { return this.setBleName.apply(this, arguments); };
+  Commands.prototype.setPinConfig = function (entries) {
+    if (!entries || !entries.length || entries.length % 5 || entries.length > 60) { throw new F.BridgeError('引脚配置必须由5B条目组成，最多60B'); }
+    return this.link.request(F.CMD.SET_PIN_CONFIG, entries);
+  };
+  ['reconnect', 'pair', 'clearBonding', 'sleep', 'reset', 'commitPinConfig', 'resetPinConfig', 'enterBoot'].forEach(function (method) {
+    var codes = { reconnect: 'RECONNECT', pair: 'PAIR', clearBonding: 'CLEAR_BONDING', sleep: 'SLEEP', reset: 'RESET', commitPinConfig: 'COMMIT_PIN_CONFIG', resetPinConfig: 'RESET_PIN_CONFIG', enterBoot: 'ENTER_BOOT' };
+    Commands.prototype[method] = function () {
+      if (arguments.length) { throw new F.BridgeError(codes[method] + ' v3 无参数'); }
+      return this.link.request(F.CMD[codes[method]]);
+    };
+  });
+  Commands.prototype.getPinState = function () { return this._query(F.CMD.GET_PIN_STATE, F.TYPE.GPIO_STATE); };
+  Commands.prototype.configBatterySample = function (periodMs, dividerRatio) {
+    integer(periodMs, 20, 60000, '采样周期(ms)');
+    integer(dividerRatio, 10, 640, '分压比编码');
+    var p = new Uint8Array(4); p.set(le16(periodMs), 0); p.set(le16(dividerRatio), 2);
+    return this.link.request(F.CMD.CONFIG_BATTERY_SAMPLE, p);
+  };
+  Commands.prototype.setBatterySource = function (source) {
+    return this.link.request(F.CMD.SET_BATTERY_SOURCE, Uint8Array.of(integer(source, 0, 1, '电池来源')));
+  };
+  Commands.prototype.getBatteryVoltage = async function () {
+    var fr = await this._query(F.CMD.GET_BATTERY_VOLTAGE, F.TYPE.BATTERY_VOLTAGE);
+    var v = D.decodeBatteryVoltage(fr.payload); v.frame = fr; return v;
+  };
+  Commands.prototype.getBuildTime = async function () {
+    var fr = await this._query(F.CMD.GET_BUILD_TIME, F.TYPE.BUILD_TIME);
+    var b = D.decodeBuildTime(fr.payload); b.frame = fr; return b;
+  };
+  Commands.prototype._usbConfig = async function (cmd, params) {
+    /* 丢弃同命令的历史完成事件；等待原始命令序号匹配的 EVENT(05 03 cmd seq status)。 */
+    this._dropEvents(F.TYPE.EVENT, function (f) {
+      return f.payload.length === 5 && f.payload[0] === F.EVENT.USB_CONFIG_RESULT && f.payload[2] === cmd;
+    });
+    var ack = await this.link.request(cmd, params);
+    var seq = ack.payload[1];
+    var ev = await this.link.waitEvent(8000, F.TYPE.EVENT, function (f) {
+      return f.payload.length === 5 && f.payload[0] === F.EVENT.USB_CONFIG_RESULT &&
+        f.payload[1] === 3 && f.payload[2] === cmd && f.payload[3] === seq;
+    });
+    if (ev.payload[4] !== 0) {
+      throw new F.BridgeError('接收器USB配置失败：' + F.errCodeName(ev.payload[4]) + '（须等待接收器完成事件）', ev.payload[4]);
     }
-    return Uint8Array.from(out);
+    return ev;
+  };
+  Commands.prototype.setUsbName = function (name) {
+    return this._usbConfig(F.CMD.SET_USB_NAME, asciiBytes(name, 'USB产品名', 21, false, true));
+  };
+  Commands.prototype.setUsbIds = function (vid, pid) {
+    integer(vid, 1, 65535, 'VID'); integer(pid, 1, 65535, 'PID');
+    var p = new Uint8Array(4); p.set(le16(vid), 0); p.set(le16(pid), 2);
+    return this._usbConfig(F.CMD.SET_USB_IDS, p);
+  };
+  Commands.prototype.setUsbId = function () { return this.setUsbIds.apply(this, arguments); };
+  Commands.prototype.setUsbManufacturer = function (name) {
+    return this._usbConfig(F.CMD.SET_USB_MANUFACTURER, asciiBytes(name, 'USB厂商名', 21, false, true));
+  };
+  Commands.prototype.setUsbAutoSync = function (enabled) {
+    if (enabled !== 0 && enabled !== 1 && enabled !== false && enabled !== true) {
+      throw new F.BridgeError('USB自动同步开关必须为0或1');
+    }
+    return this.link.request(F.CMD.SET_USB_AUTO_SYNC, Uint8Array.of(enabled ? 1 : 0));
+  };
+  Commands.prototype.setBleIds = function (vid, pid) {
+    integer(vid, 1, 65535, '蓝牙VID'); integer(pid, 1, 65535, '蓝牙PID');
+    var p = new Uint8Array(4); p.set(le16(vid), 0); p.set(le16(pid), 2);
+    return this.link.request(F.CMD.SET_BLE_IDS, p);
+  };
+  Commands.prototype.setBleBatteryReport = function (enabled) {
+    if (enabled !== 0 && enabled !== 1 && enabled !== false && enabled !== true) {
+      throw new F.BridgeError('蓝牙电量上报开关必须为0或1');
+    }
+    return this.link.request(F.CMD.SET_BLE_BATTERY_REPORT, Uint8Array.of(enabled ? 1 : 0));
+  };
+  Commands.prototype.factoryReset = function () { return this.link.request(F.CMD.FACTORY_RESET); };
+  Commands.prototype.setBleManufacturer = function (name) {
+    return this.link.request(F.CMD.SET_BLE_MANUFACTURER, bleText(name, '制造商名称'));
+  };
+  Commands.prototype.setBleProductName = function (name) {
+    return this.link.request(F.CMD.SET_BLE_PRODUCT_NAME, bleText(name, '产品名称'));
+  };
+  Commands.prototype.rfTestStart = function (mode, channel, powerDbm, durationMs) {
+    if (mode !== F.RF_TEST_MODE_CW) { throw new F.BridgeError('射频测试当前仅支持mode=1 CW'); }
+    integer(channel, 0, 39, '射频通道'); integer(powerDbm, -10, 10, '发射功率(dBm)');
+    integer(durationMs, 100, 60000, '测试时长(ms)');
+    return this.link.request(F.CMD.RF_TEST_START,
+      Uint8Array.of(mode, channel, powerDbm & 0xFF, durationMs & 0xFF, (durationMs >>> 8) & 0xFF));
+  };
+  Commands.prototype.rfTestStop = function () { return this.link.request(F.CMD.RF_TEST_STOP); };
+  Commands.prototype.getRfTestStatus = async function () {
+    var fr = await this._query(F.CMD.RF_TEST_GET_STATUS, F.TYPE.RF_TEST_STATUS);
+    var r = D.decodeRfTestStatus(fr.payload); r.frame = fr; return r;
+  };
+  Commands.prototype.hidReport = function (rid, data) {
+    if (!data || F.REPORT_LEN[rid] !== data.length) { throw new F.BridgeError('HID报告ID/长度错误'); }
+    var p = new Uint8Array(data.length + 3); p.set([rid, 0, data.length]); p.set(data, 3);
+    return this.link.sendFast(F.TYPE.HID_INPUT, p);
+  };
+  Commands.prototype.hidKeyboard = function (keys, modifier) {
+    var p = new Uint8Array(8); p[0] = integer(modifier || 0, 0, 255, '修饰键');
+    p.set((keys || []).slice(0, 6), 2); return this.hidReport(1, p);
+  };
+  Commands.prototype.hidNkro = function (bitmap) { return this.hidReport(2, bitmap); };
+  Commands.prototype.hidMouse = function (data) { return this.hidReport(3, data); };
+  Commands.prototype.hidConsumer = function (data) { return this.hidReport(4, data); };
+  Commands.prototype.hidSystem = function (code) { return this.hidReport(5, Uint8Array.of(integer(code, 0, 255, '系统键'))); };
+  Commands.prototype.hidRelease = async function () {
+    for (var rid = 1; rid <= 5; rid++) { await this.hidReport(rid, new Uint8Array(F.REPORT_LEN[rid])); }
+  };
+  Commands.prototype.raw = function (data) {
+    if (!data || data.length !== 32) { throw new F.BridgeError('VIA RAW 必须32B，无Report ID前缀'); }
+    return this.link.sendFast(F.TYPE.RAW, data);
+  };
+  Commands.prototype.waitState = function (timeoutMs, pred) { return this.link.waitEvent(timeoutMs || 5000, F.TYPE.STATUS, pred); };
+  Commands.prototype.waitConnected = function (timeoutMs) { return this.waitState(timeoutMs || 30000, function (f) { return f.payload[2] === 3; }); };
+  var unsupported = ['getVersion', 'getMode', 'getWirelessState', 'getBleSlots', 'getMac', 'ping', 'getDiag', 'hidDiag',
+    'setProfile', 'pairStart', 'unpair', 'setTestMode', 'setConfig', 'setReportPeriod', 'setLogLevel', 'setAdvNameMac',
+    'setConnInterval', 'setSleepPolicy', 'setHeartbeat', 'sleepCfg', 'nvWrite', 'nvRead', 'enterBoot',
+    'tunnelUsb', 'tunnelBle', 'waitPairResult', 'waitHostPower'];
+  unsupported.forEach(function (method) { Commands.prototype[method] = function () { throw new F.BridgeError(method + '：v3 不支持旧命令，请使用当前命令台'); }; });
+  function field(key, label, type, def, extra) { return Object.assign({ key: key, label: label, type: type, def: def }, extra || {}); }
+  function item(id, label, fields, run, dangerous, desc) {
+    return { id: id, label: label, cmd: F.CMD[label], fields: fields, dangerous: !!dangerous,
+      desc: desc || ('v3 COMMAND [' + label + '][参数长度][参数]；ACK仅表示受理，不保证无线送达或持久化。'), run: run };
   }
-  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-
-  /* =====================================================================
-   * 命令台元数据（表驱动）：字段类型 number/text/hex/select/checkbox
-   * run(cmds, vals) → Promise<{text, frame?}>
-   * =================================================================== */
-  var COMMANDS = [
-    {
-      name: '基础', items: [
-        { id: 'get_version', label: 'GET_VERSION', cmd: F.CMD.GET_VERSION,
-          desc: '读取固件版本号。\n请求：无 payload。\n应答：ACK + 3B [major][minor][patch]（当前 0.1.0）。\n错误码：无。',
-          fields: [],
-          run: async function (c) { var v = await c.getVersion(); return { text: '版本 ' + v.text, frame: v.frame }; } },
-        { id: 'get_status', label: 'GET_STATUS', cmd: F.CMD.GET_STATUS,
-          desc: '一次读取模式/连接/槽位/电量/休眠策略。\n请求：无 payload。\n应答：ACK + 5B [mode][connected][profile][battery%][sleep_policy]。\n  [0]mode：0=USB / 1=BLE / 2=BLE_PAIR / 3=2G4 / 4=2G4_PAIR / 5=OTA / 6=SLEEP。\n  [1]connected：0=未连接 / 1=无线已连接。\n  [2]profile：当前 BLE 设备槽 1..4。\n  [3]battery%：电量 0..100。\n  [4]sleep_policy：0=AUTO（自动）/ 1=MANUAL（手动）。\n错误码：无。',
-          fields: [],
-          run: async function (c) { var s = await c.getStatus(); return { text: '模式=' + s.modeName + ' 连接=' + (s.connected ? '是' : '否') + ' 槽位=' + s.profile + ' 电量=' + s.battery + '% 休眠策略=' + (s.sleepPolicy ? 'MANUAL' : 'AUTO'), frame: s.frame }; } },
-        { id: 'get_mode', label: 'GET_MODE', cmd: F.CMD.GET_MODE,
-          desc: '轻量模式查询（高频轮询用，不含槽位/电量）。\n请求：无 payload。\n应答：ACK + 3B [mode][connected][radio]。\n  [0]mode：0=USB / 1=BLE / 2=BLE_PAIR / 3=2G4 / 4=2G4_PAIR / 5=OTA / 6=SLEEP。\n  [1]connected：0=未连接 / 1=无线已连接。\n  [2]radio：0=NONE / 1=BLE / 2=2G4。\n错误码：无。',
-          fields: [],
-          run: async function (c) { var m = await c.getMode(); return { text: '模式=' + m.modeName + ' 连接=' + (m.connected ? '是' : '否') + ' 射频=' + m.radioName, frame: m.frame }; } },
-        { id: 'get_wireless_state', label: 'GET_WIRELESS_STATE', cmd: F.CMD.GET_WIRELESS_STATE,
-          desc: '读取无线综合状态（BRIDGE_WL_*）。\n请求：无 payload。\n应答：ACK + 1B [state]：0=USB/1=IDLE/2=BLE_PAIRING/3=2G4_PAIRING/4=BLE_LINKED/5=2G4_LINKED/6=BLE_NOLINK/7=2G4_NOLINK/8=OTA/9=SLEEP。\n错误码：无。',
-          fields: [],
-          run: async function (c) { var w = await c.getWirelessState(); return { text: '无线状态=' + w.name + '（' + w.state + '）', frame: w.frame }; } },
-        { id: 'get_ble_slots', label: 'GET_BLE_SLOTS', cmd: F.CMD.GET_BLE_SLOTS,
-          desc: '查询 BLE 多主机槽（4 组 Profile）绑定状态。\n请求：无 payload。\n应答：ACK + 5B [s1][s2][s3][s4][last_active]。\n  [0..3]s1..s4：槽 1..4 是否已绑定（0=空 / 1=已绑定）。\n  [4]last_active：最近活跃槽 1..4，0=无。\n错误码：仅键盘模组支持；Dongle 侧返回 ERR STATE(0x07)（UNSUPPORTED）。',
-          fields: [],
-          run: async function (c) { var s = await c.getBleSlots(); return { text: D.bleSlotsText(s), frame: s.frame }; } },
-        { id: 'get_mac', label: 'GET_MAC', cmd: F.CMD.GET_MAC,
-          desc: '读取本机 6 字节蓝牙 MAC。\n请求：无 payload。\n应答：ACK + 6B [b0..b5]（LE 排列）。\n错误码：底层读取失败 → STATE。',
-          fields: [],
-          run: async function (c) { var m = await c.getMac(); return { text: 'MAC ' + m.mac, frame: m.frame }; } },
-        { id: 'get_diag', label: 'GET_DIAG', cmd: F.CMD.GET_DIAG,
-          desc: '读取 2.4G 射频诊断计数（24B，排障用）。\n请求：无 payload。\n应答：ACK + 24B：[0]up [1]conn [2]bound [3]tx_busy [4]tx_q_cnt [5]hb_miss [6..7]report_period，[8..23] 依次为 tx_submit_ok/fail、tx_done_ok/fail、tx_timeout、rx_any、hop_shut、rx_data_bad（[6..23] 均 LE16）。\n错误码：无。',
-          fields: [],
-          run: async function (c) { var d = await c.getDiag(); return { text: D.diagText(d), frame: d.frame }; } },
-        { id: 'hid_diag', label: 'HID_DIAG', cmd: F.CMD.HID_DIAG,
-          desc: '读取 BLE HID 服务注册取证（26B，排障用）。\n请求：无 payload。\n应答：ACK + 26B：[0]reg（GATTServApp_RegisterService 返回值，0=成功/0xFF=未调用）[1..2]hid_handle [3..4]map_handle [5..6]raw_in_handle(RID5 IN) [7..8]raw_out_handle(RID5 OUT)（[1..8] 均 LE16）[9]report_cnt [10]attr_cnt [11]reset_src(R8_RESET_STATUS&0x07) [12]stage_prev [13]stage_now；[14..17]/[18..21]/[22..25] 为 3 个 uint32(LE) 出站 notify 计数：fail(HidDev_Report 失败)/retry_ok(延迟重发成功)/retry_drop(延迟重发仍失败)。\n错误码：仅键盘模组支持；Dongle 侧返回 ERR STATE(0x07)。',
-          fields: [],
-          run: async function (c) { var d = await c.hidDiag(); return { text: D.hidDiagText(d), frame: d.frame }; } },
-        { id: 'ping', label: 'PING', cmd: F.CMD.PING,
-          desc: '链路心跳/对端探测。\n请求：无 payload。\n应答：心跳开 → EVT_PONG（FLAG_ACK，seq 回环）；心跳关 → 直接 ACK 不回 PONG。桥每 1000ms 主动发 PING。\n错误码：ACK 超时。',
-          fields: [],
-          run: async function (c) { var fr = await c.ping(); return { text: 'PONG（链路正常）', frame: fr }; } }
-      ]
-    },
-    {
-      name: '模式与配对', items: [
-        { id: 'set_mode', label: 'SET_MODE', cmd: F.CMD.SET_MODE,
-          desc: '切换工作模式（完整状态迁移，会主动下发 EVT_STATE）。\n请求：[mode]（+[persist]，缺省 1=落盘）。\nmode 取值：\n  0 = USB（USB 直连；无 VBUS 时允许切换但不落盘）\n  1 = BLE（BLE 常规：已连接/待连）\n  2 = BLE_PAIR（BLE 配对窗口；禁用 → PARAM，请改用 PAIR_START）\n  3 = 2G4（2.4G 常规）\n  4 = 2G4_PAIR（2.4G 配对窗口；禁用 → PARAM，请改用 PAIR_START）\n  5 = OTA（固件升级中；不落盘）\n  6 = SLEEP（休眠；不落盘）\n  >6 → PARAM\npersist：0=不落盘 / 1=落盘（缺省 1）。\n边界：mode=2/4 → PARAM；>6 → PARAM；有 VBUS 且 mode≠USB → STATE；SLEEP/OTA 不落盘。\n错误码：PARAM / STATE（VBUS 冲突）。',
-          fields: [
-          { key: 'mode', label: '模式', type: 'select', def: '0',
-            options: [['0', '0 = USB'], ['1', '1 = BLE'], ['3', '3 = 2G4'], ['5', '5 = OTA'], ['6', '6 = SLEEP']] },
-          { key: 'persist', label: '落盘', type: 'checkbox', def: true }
-        ], run: function (c, v) { return c.setMode(parseInt(v.mode, 10), v.persist); } },
-        { id: 'set_profile', label: 'SET_PROFILE', cmd: F.CMD.SET_PROFILE,
-          desc: '切换 BLE 多设备槽位（1..4）；成功后释放全部 HID 并下发 EVT_STATE。\n请求：[profile]（0~1B）；无 payload 缺省 1。\nprofile 取值：1=设备槽1 / 2=设备槽2 / 3=设备槽3 / 4=设备槽4；0 或 >4 → PARAM。\n错误码：PARAM。',
-          fields: [
-          { key: 'profile', label: '槽位', type: 'number', def: '1', min: 1, max: 4 }
-        ], run: function (c, v) { return c.setProfile(parseInt(v.profile, 10)); } },
-        { id: 'pair_start', label: 'PAIR_START', cmd: F.CMD.PAIR_START,
-          desc: '进入配对窗口，按当前射频方向配对。\n请求：[duration_s LE16]（可选，单位 s）。\n  duration_s：窗口持续时间秒数；缺省=编译期默认 60s；0=不自动关闭（无限等待，需手动 SET_MODE 退出）；>0=超时自动回落。\n现象：窗口超时 → EVT_PAIR_RESULT(fail) + 回落（BLE_PAIR→BLE / 2G4_PAIR→2G4）；成功 → EVT_PAIR_RESULT(ok)。\n错误码：有 VBUS → STATE；payload 非 0/2 字节 → PARAM；其他失败 → PAIR。',
-          fields: [
-          { key: 'duration_s', label: '持续时间s(空=默认,0=不关闭)', type: 'number', def: '', min: 0, max: 65535 }
-        ], run: function (c, v) { var s = v.duration_s; return c.pairStart(s === '' || s === undefined ? undefined : parseInt(s, 10)); } },
-        { id: 'unpair', label: 'UNPAIR', cmd: F.CMD.UNPAIR, dangerous: true,
-          desc: '解绑已配对设备（先回 ACK，再下发 EVT_STATE）。\n请求：[profile]（0~1B，破坏性）。\nprofile 取值：1..4=仅清除指定设备槽；0xFF=清除全部绑定（1..4）；无 payload 缺省 0xFF。\n错误码：无专用。',
-          confirm: 'UNPAIR 将解除绑定；0xFF 会清除全部配对。确认发送？', fields: [
-            { key: 'profile', label: '槽位(255=全清)', type: 'number', def: '255', min: 0, max: 255 }
-          ], run: function (c, v) { return c.unpair(parseInt(v.profile, 10)); } }
-      ]
-    },
-    {
-      name: '配置', items: [
-        { id: 'report_period', label: 'SET_CONFIG · REPORT_PERIOD', cmd: F.CMD.SET_CONFIG,
-          desc: '写配置 key=0x01：2.4G 上报周期。\n请求：value=LE16（ms），缺省 1。\n值域：1..100（ms）；0 或 >100 → PARAM。\n错误码：PARAM。',
-          fields: [
-          { key: 'ms', label: 'ms', type: 'number', def: '8', min: 1, max: 100 }
-        ], run: function (c, v) { return c.setReportPeriod(parseInt(v.ms, 10)); } },
-        { id: 'log_level', label: 'SET_CONFIG · LOG_LEVEL', cmd: F.CMD.SET_CONFIG,
-          desc: '写配置 key=0x02：日志等级。\n请求：value=1B 枚举。\nlevel 取值：0=OFF / 1=ERROR / 2=WARN / 3=INFO / 4=DEBUG；>4 → PARAM。\n注意：BRIDGE_LOG_ENABLE=0 时恒 UNSUPPORTED（对外报 PARAM）。\n错误码：PARAM。',
-          fields: [
-          { key: 'level', label: '级别', type: 'select', def: '4',
-            options: [['0', '0 = OFF'], ['1', '1 = ERROR'], ['2', '2 = WARN'], ['3', '3 = INFO'], ['4', '4 = DEBUG']] }
-        ], run: function (c, v) { return c.setLogLevel(parseInt(v.level, 10)); } },
-        { id: 'adv_name_mac', label: 'SET_CONFIG · ADV_NAME_MAC', cmd: F.CMD.SET_CONFIG,
-          desc: '写配置 key=0x03：广播名是否附 MAC 后缀。\n请求：value=1B。\n取值：0=否 / 1=是；缺省 1。\n错误码：PARAM。',
-          fields: [
-          { key: 'en', label: '启用', type: 'select', def: '1', options: [['1', '1 = 是'], ['0', '0 = 否']] }
-        ], run: function (c, v) { return c.setAdvNameMac(parseInt(v.en, 10) !== 0); } },
-        { id: 'conn_interval', label: 'SET_CONFIG · CONN_INTERVAL', cmd: F.CMD.SET_CONFIG,
-          desc: '写配置 key=0x04：BLE 连接间隔。\n请求：value=1B（直接存，1 单位 ≈ 1.25ms）。\n取值：0..255；6 ≈ 7.5ms；缺省 6。\n错误码：PARAM。',
-          fields: [
-          { key: 'units', label: '单位', type: 'number', def: '6', min: 0, max: 255 }
-        ], run: function (c, v) { return c.setConnInterval(parseInt(v.units, 10)); } },
-        { id: 'sleep_policy', label: 'SET_CONFIG · SLEEP_POLICY', cmd: F.CMD.SET_CONFIG,
-          desc: '写配置 key=0x06：休眠策略。\n请求：value=1B。\n取值：0=AUTO（自动判闲休眠）/ 1=MANUAL（仅 SLEEP 指令）；缺省 0。\n错误码：PARAM。',
-          fields: [
-          { key: 'policy', label: '策略', type: 'select', def: '0', options: [['0', '0 = AUTO（自动休眠）'], ['1', '1 = MANUAL（仅指令）']] }
-        ], run: function (c, v) { return c.setSleepPolicy(parseInt(v.policy, 10)); } },
-        { id: 'set_heartbeat', label: 'SET_HEARTBEAT', cmd: F.CMD.SET_HEARTBEAT,
-          desc: '启用/关闭 PING 心跳。\n请求：[enable] 1B。\n取值：0=关闭 / 1=开启；缺省 1（开启）。\n现象：关闭后不做失联判定，PING 仅回 ACK 不回 PONG。\n边界：len<1 或 payload[0]>1 → PARAM。\n错误码：PARAM。',
-          fields: [
-          { key: 'enable', label: '状态', type: 'select', def: '1', options: [['1', '1 = 开启'], ['0', '0 = 关闭']] }
-        ], run: function (c, v) { return c.setHeartbeat(parseInt(v.enable, 10) !== 0); } },
-        { id: 'config_raw', label: 'SET_CONFIG · 原始键', cmd: F.CMD.SET_CONFIG,
-          desc: '写任意配置键（调试用）。\n请求：[key][value...]，长度须与 key 匹配。\n键表：0x01=REPORT_PERIOD(2B) / 0x02=LOG_LEVEL(1B) / 0x03=ADV_NAME_MAC(1B) / 0x04=CONN_INTERVAL(1B) / 0x06=SLEEP_POLICY(1B)；其他 → UNSUPPORTED（对外报 PARAM）。\n边界：key 不识别 / 长度不匹配 / 值非法 → PARAM。',
-          fields: [
-          { key: 'key', label: 'key(hex)', type: 'hex', def: '7F', maxBytes: 1 },
-          { key: 'value', label: 'value(hex)', type: 'hex', def: '' }
-        ], run: function (c, v) {
-          var key = F.hexToBytes(v.key)[0] || 0;
-          return c.setConfig(key, F.hexToBytes(v.value));
-        } }
-      ]
-    },
-    {
-      name: '电源与其他', items: [
-        { id: 'set_battery', label: 'SET_BATTERY', cmd: F.CMD.SET_BATTERY,
-          desc: '下发模组电量百分比与充电状态（唯一电量来源；先回 ACK，再下发 EVT_STATE）。\n请求：[percent u8][flags u8]（flags 可选，旧版单字节仍接受）。\npercent 取值：0x00..0x64 = 0..100%；>0x64 截断为 100%。\nflags 取值：bit0 = 充电中（1=充电，0=未充电），其余位保留 0。\n说明：模组无本地 ADC，不再上报 EVT_BATTERY。\n边界：len<1 → PARAM。',
-          fields: [
-          { key: 'percent', label: '电量% (0..100)', type: 'number', def: '66', min: 0, max: 100 },
-          { key: 'charging', label: '充电中', type: 'select', def: '0', options: [['0', '0 = 未充电'], ['1', '1 = 充电中']] }
-        ], run: function (c, v) { return c.setBattery(parseInt(v.percent, 10), v.charging === '1'); } },
-        { id: 'sleep', label: 'SLEEP', cmd: F.CMD.SLEEP,
-          desc: '睡眠控制 / 唤醒。\n请求：[level]（0~1B，缺省 1=IDLE）。\nlevel 取值：\n  0 = WAKE（解除睡眠许可，切回 last_mode；上次为 SLEEP/OTA 则改 BLE）\n  1 = IDLE（浅睡，保持链路；缺省）\n  2 = DEEP（进 MODE_SLEEP）\n  >2 → PARAM\n边界：>2 → PARAM。',
-          fields: [
-          { key: 'level', label: '分级', type: 'select', def: '1', options: [['0', '0 = WAKE'], ['1', '1 = IDLE（缺省）'], ['2', '2 = DEEP']] }
-        ], run: function (c, v) { return c.sleep(parseInt(v.level, 10)); } },
-        { id: 'sleep_cfg', label: 'SLEEP_CFG', cmd: F.CMD.SLEEP_CFG,
-          desc: '配置自动休眠（AUTO 策略）的时间门限，落盘保存。\n请求：[idle_s LE16][deep_s LE16]（各 2B，单位 s）。\n  idle_s：距最近一次串口接收活动达该秒数后允许浅睡（IDLE，保持链路）；0=禁用自动浅睡。\n  deep_s：未连接且空闲达该秒数后进深睡（DEEP，断连）；0=禁用自动深睡。\n边界：len≠4 → PARAM；仅 sleep_policy=AUTO 时生效（MANUAL 仅响应 SLEEP 指令）。\n默认：idle_s=1 / deep_s=30。',
-          fields: [
-          { key: 'idle_s', label: 'IDLE 门限s (0=禁用)', type: 'number', def: '1', min: 0, max: 65535 },
-          { key: 'deep_s', label: 'DEEP 门限s (0=禁用)', type: 'number', def: '30', min: 0, max: 65535 }
-        ], run: function (c, v) { return c.sleepCfg(parseInt(v.idle_s, 10), parseInt(v.deep_s, 10)); } },
-        { id: 'nv_read', label: 'NV_READ', cmd: F.CMD.NV_READ,
-          desc: '读用户 NV 单元。\n请求：[addr]（1B）。\naddr 取值：0..45（0x00..0x2D），共 46 个单元 × 32B。\n应答：ACK + 33B [addr][data0..31]。\n边界：len<1 或 addr≥46 → PARAM；底层读失败 → STATE。',
-          fields: [
-          { key: 'addr', label: '单元 (0..45)', type: 'number', def: '0', min: 0, max: 45 }
-        ], run: async function (c, v) { var r = await c.nvRead(parseInt(v.addr, 10)); return { text: 'NV[' + r.addr + '] ' + F.bytesToHex(r.data), frame: r.frame }; } },
-        { id: 'nv_write', label: 'NV_WRITE', cmd: F.CMD.NV_WRITE,
-          desc: '写 32B 用户 NV 单元（读改写整槽）。\n请求：33B [addr][data32]。\naddr 取值：0..45（0x00..0x2D），共 46 个单元。\n边界：len≠33 或 addr≥46 → PARAM。',
-          fields: [
-          { key: 'addr', label: '单元 (0..45)', type: 'number', def: '0', min: 0, max: 45 },
-          { key: 'data', label: '数据(32B hex)', type: 'hex', def: '00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF', maxBytes: 32 }
-        ], run: function (c, v) { return c.nvWrite(parseInt(v.addr, 10), F.hexToBytes(v.data)); } },
-        { id: 'set_name', label: 'SET_NAME', cmd: F.CMD.SET_NAME,
-          desc: '设置 BLE 广播名 / USB 设备名。\n请求：[target][name...]。\ntarget 取值：0 = BLE（广播名）/ 1 = USB（设备名）。\nname：≤21 字节（BRIDGE_NAME_MAX，无 NUL 结尾，仅按长度写入）。\n现象：本地不支持（如 Dongle 侧）经 2.4G 中继到对端；失败 → STATE。\n边界：len<2 / target∉{0,1} / len-1>21 → PARAM。\n缺省名：BLE "SK32 Keyboard"、USB "SK32 Wireless"。',
-          fields: [
-          { key: 'target', label: '目标', type: 'select', def: '0', options: [['0', '0 = BLE'], ['1', '1 = USB']] },
-          { key: 'name', label: '名称(≤21B)', type: 'text', def: 'SK32-KB', maxlength: 21 }
-        ], run: function (c, v) { return c.setName(parseInt(v.target, 10), v.name); } },
-        { id: 'set_usb_id', label: 'SET_USB_ID', cmd: F.CMD.SET_USB_ID,
-          desc: '设置 USB VID/PID。\nDongle 侧：改写 USB 描述符并重枚举；键盘模组侧：本地同步改写 BLE DIS PnP ID' +
-                '（主机 BLE 读到的 VID/PID，需移除设备后重新配对才刷新），并回 UNSUPPORTED 由 core 经 2.4G 中继到 Dongle。\n' +
-                '请求：必须 4B [vid_lo][vid_hi][pid_lo][pid_hi]（均 LE16）。\n' +
-                '边界：len≠4 或 vid==0 或 pid==0 → PARAM。\n' +
-                'LD7 键盘标识：VID=0x0194 / PID=0x0464（本地按 LE 打包上送）。',
-          fields: [
-          { key: 'vid', label: 'VID(hex)', type: 'hex', def: '0194', maxBytes: 2 },
-          { key: 'pid', label: 'PID(hex)', type: 'hex', def: '0464', maxBytes: 2 }
-        ], run: function (c, v) {
-          return c.setUsbId(parseInt(v.vid, 16) & 0xFFFF, parseInt(v.pid, 16) & 0xFFFF);
-        } },
-        { id: 'set_test_mode', label: 'SET_TEST_MODE', cmd: F.CMD.SET_TEST_MODE,
-          desc: 'SRRC 定频发射测试（编译开关 BRIDGE_FEATURE_SRRC_TEST 已开）。\n请求：[mode][channel][power]。\nmode 取值：0 = 退出（未激活时幂等 OK）/ 1 = 进入。\nchannel 取值：0..39（0=2402MHz，步进 2MHz，39=2480MHz）。\npower 取值：0 = 0dBm / 1 = 3dBm / 2 = 4dBm / 3 = 6dBm。\n边界：mode∉{0,1} / channel>39 / power>3 → PARAM。',
-          fields: [
-          { key: 'mode', label: '定频', type: 'select', def: '1', options: [['0', '0 = 退出'], ['1', '1 = 进入']] },
-          { key: 'channel', label: '信道 (0..39)', type: 'number', def: '19', min: 0, max: 39 },
-          { key: 'power', label: '功率', type: 'select', def: '0',
-            options: [['0', '0 = 0dBm'], ['1', '1 = 3dBm'], ['2', '2 = 4dBm'], ['3', '3 = 6dBm']] }
-        ], run: function (c, v) { return c.setTestMode(parseInt(v.mode, 10), parseInt(v.channel, 10), parseInt(v.power, 10)); } }
-      ]
-    },
-    {
-      name: '透传', items: [
-        { id: 'tunnel_usb', label: 'TUNNEL_USB', cmd: F.CMD.TUNNEL_USB,
-          desc: '向 USB 侧透传原始报文；快速路径无 ACK。\n请求：0..64B 原始数据（超长截断）。未连接或发送失败静默丢弃。',
-          fields: [
-          { key: 'data', label: '数据(hex, ≤64B)', type: 'hex', def: 'A1B2C3D4', maxBytes: 64 }
-        ], run: function (c, v) { return c.tunnelUsb(F.hexToBytes(v.data)).then(function () { return { text: '已发送 TUNNEL_USB' }; }); } },
-        { id: 'tunnel_ble', label: 'TUNNEL_BLE', cmd: F.CMD.TUNNEL_BLE,
-          desc: '向 BLE 侧透传原始报文；快速路径无 ACK。\n请求：0..32B 原始数据（超长截断）。未连接或发送失败静默丢弃。',
-          fields: [
-          { key: 'data', label: '数据(hex, ≤32B)', type: 'hex', def: 'A1B2C3D4', maxBytes: 32 }
-        ], run: function (c, v) { return c.tunnelBle(F.hexToBytes(v.data)).then(function () { return { text: '已发送 TUNNEL_BLE' }; }); } }
-      ]
-    },
-    {
-      name: '危险操作（二次确认）', items: [
-        { id: 'reset', label: 'RESET', cmd: F.CMD.RESET, dangerous: true,
-          desc: 'MCU 软复位（port_reset）。\n请求：无 payload。\n应答：无——设备随即重启，链路短暂中断。',
-          confirm: 'RESET 会立即复位模组，链路将短暂中断。确认发送？', fields: [],
-          run: function (c) { return c.reset(); } },
-        { id: 'enter_boot', label: 'ENTER_BOOT', cmd: F.CMD.ENTER_BOOT, dangerous: true,
-          desc: '跳转 bootloader（量产烧录用）。\n请求：无 payload。\n现象：先回 ACK，4 轮 poll+flush+delay(6ms) 约 60ms 后释放 HID 并 port_enter_bootloader()。\n应答：ACK，随后进入 bootloader。',
-          confirm: 'ENTER_BOOT 会拉低 PB22 并复位进入 ROM ISP。确认发送？', fields: [],
-          run: function (c) { return c.enterBoot(); } },
-        { id: 'unpair_all', label: 'UNPAIR 全部', cmd: F.CMD.UNPAIR, dangerous: true,
-          desc: '清除全部绑定（等价 UNPAIR 0xFF）。\n请求：无 payload（内部下发 0xFF）。\n现象：先 ACK 后 EVT_STATE，需重新配对。',
-          confirm: '将清除全部绑定信息，需重新配对。确认执行？', fields: [],
-          run: function (c) { return c.unpair(0xFF); } }
-      ]
-    }
+  function decoded(obj) {
+    var copy = {};
+    Object.keys(obj).forEach(function (k) { if (k !== 'frame') { copy[k] = obj[k]; } });
+    return { text: JSON.stringify(copy), frame: obj.frame };
+  }
+  var ZERO = { reconnect: 'RECONNECT', pair: 'PAIR', clearBonding: 'CLEAR_BONDING', sleep: 'SLEEP', reset: 'RESET',
+    commitPinConfig: 'COMMIT_PIN_CONFIG', resetPinConfig: 'RESET_PIN_CONFIG' };
+  function zeroItem(method, dangerous) {
+    return item(method, ZERO[method], [], function (c) { return c[method](); }, dangerous);
+  }
+  var items = [
+    item('get_status', 'GET_STATUS', [], async function (c) { return decoded(await c.getStatus()); }),
+    item('set_mode', 'SET_MODE', [field('mode', '模式', 'select', '0', { options: [['0', '0 BLE'], ['1', '1 DONGLE / 2.4G'], ['2', '2 USB']] })], function (c, v) { return c.setMode(Number(v.mode)); }),
+    item('set_channel', 'SET_CHANNEL', [field('channel', 'BLE槽', 'number', '0', { min: 0, max: 2 })], function (c, v) { return c.setChannel(Number(v.channel)); }),
+    item('set_offline', 'SET_OFFLINE', [field('offline', '离线', 'checkbox', false)], function (c, v) { return c.setOffline(v.offline); }),
+    item('set_battery_status', 'SET_BATTERY_STATUS', [field('percent', '电量', 'number', '100', { min: 0, max: 100 }), field('state', '状态位', 'number', '0', { min: 0, max: 7 })], function (c, v) { return c.setBatteryStatus(Number(v.percent), Number(v.state)); }, false,
+      '2B: 电量0..100（不可0xFF）、状态位0..7；仅外部电量输入模式有效，自采样模式会拒绝。'),
+    item('set_ble_name', 'SET_BLE_NAME', [field('name', 'BLE名称 ASCII', 'text', '', { maxlength: 12 })], function (c, v) { return c.setBleName(v.name); }, false,
+      '0..12字节可打印ASCII；0字节恢复默认名称；是否受理取决于当前BLE后端与链路状态。'),
+    zeroItem('reconnect', false),
+    zeroItem('pair', false),
+    zeroItem('clearBonding', true),
+    zeroItem('sleep', false),
+    zeroItem('enterBoot', true),
+    zeroItem('reset', true),
+    item('config_battery_sample', 'CONFIG_BATTERY_SAMPLE', [
+      field('periodMs', '采样周期(ms)', 'number', '1000', { min: 20, max: 60000 }),
+      field('dividerRatio', '分压比编码', 'number', '55', { min: 10, max: 640 })
+    ], function (c, v) { return c.configBatterySample(Number(v.periodMs), Number(v.dividerRatio)); }, false,
+      '4B LE: period_ms 20..60000、divider_ratio=分压倍率×10 10..640（55=1:5.5）；写入Flash并回读校验，重启保留。'),
+    item('set_battery_source', 'SET_BATTERY_SOURCE', [field('source', '电池来源', 'select', '0', { options: [['0', '0 外部输入'], ['1', '1 模组自采样']] })], function (c, v) { return c.setBatterySource(Number(v.source)); }, false,
+      '1B: 0外部输入 / 1模组自采样；自采样占用PD0/ADC，GPIO表占用PD0时拒绝开启；来源写入Flash，重启恢复。'),
+    item('get_battery_voltage', 'GET_BATTERY_VOLTAGE', [], async function (c) { return decoded(await c.getBatteryVoltage()); }, false,
+      '0B，触发TYPE 0x28（12B）响应；读取最近完成采样，不强制立即转换；valid=0时电压字段为0。'),
+    item('get_build_time', 'GET_BUILD_TIME', [], async function (c) { return decoded(await c.getBuildTime()); }, false,
+      '0B，触发TYPE 0x2A（8B）响应：year u16 LE、month、day、hour、minute、second、reserved；值为APP编译主机本地时间（__DATE__/__TIME__），无时区信息。'),
+    item('set_ble_battery_report', 'SET_BLE_BATTERY_REPORT', [
+      field('enabled', '蓝牙电量上报', 'select', '1', { options: [['1', '1 允许上报'], ['0', '0 禁止上报']] })
+    ], function (c, v) { return c.setBleBatteryReport(Number(v.enabled)); }, false,
+      '1B: 0=禁止、1=允许（默认允许）；仅控制蓝牙模式下向主机发送BAS电量通知，不影响STATUS里的电量字段。运行时开关，复位后恢复默认允许。'),
+    item('set_ble_manufacturer', 'SET_BLE_MANUFACTURER', [field('name', '制造商名称 ASCII', 'text', 'NUTWANG', { maxlength: 24 })],
+      function (c, v) { return c.setBleManufacturer(v.name); }, false,
+      '0..24字节可打印ASCII，空参数恢复默认NUTWANG；写入模组Flash 0x7B000并立即更新DIS Manufacturer Name，重启恢复。主机需删除旧配对重新配对才会重新读取。'),
+    item('set_ble_product_name', 'SET_BLE_PRODUCT_NAME', [field('name', '产品/型号名称 ASCII', 'text', 'LD7_OLED', { maxlength: 24 })],
+      function (c, v) { return c.setBleProductName(v.name); }, false,
+      '0..24字节可打印ASCII，空参数恢复默认LD7_OLED；写入模组Flash 0x7B000并立即更新DIS Model Number，重启恢复。不与SET_BLE_NAME广播名联动。'),
+    item('factory_reset', 'FACTORY_RESET', [], async function (c) {
+      var fr = await c.factoryReset();
+      return { frame: fr, text: '工厂复位已受理；模组将擦除全部配置与绑定并自动复位，主机需删除旧配对后重新配对' };
+    }, true,
+      '0B；擦除模式/名称/DIS身份/VID-PID/电池配置/GPIO表/CCC/绑定主机地址与BLE绑定区，回到出厂默认并复位；主机端旧配对需自行删除。'),
+    item('set_usb_name', 'SET_USB_NAME', [field('name', 'USB产品名 ASCII', 'text', 'SK32 Wireless', { maxlength: 21 })], async function (c, v) {
+      var ev = await c.setUsbName(v.name);
+      return { frame: ev, text: '接收器已保存并应用USB名称（status=OK）；电脑端枚举完成需另查' };
+    }, true,
+      '1..21字节可打印ASCII产品名，不能全空格；仅DONGLE已连接时受理。模组同时缓存该值到Flash 0x7C000，配对后自动同步开启时可下发到新接收器。UART ACK后等待EVENT 05 03 44 seq status；status=0表示接收器已保存并应用，重枚举会暂时断开USB。'),
+    item('set_usb_ids', 'SET_USB_IDS', [
+      field('vid', 'VID(hex)', 'text', '3A27', { maxlength: 6 }),
+      field('pid', 'PID(hex)', 'text', 'FFC1', { maxlength: 6 })
+    ], async function (c, v) {
+      var ev = await c.setUsbIds(parseHex16(v.vid, 'VID'), parseHex16(v.pid, 'PID'));
+      return { frame: ev, text: '接收器已保存并应用USB VID/PID（status=OK）；重枚举断开属正常' };
+    }, true,
+      '4B LE: VID、PID均非零且应使用有权使用的编号；默认3A27/FFC1；仅DONGLE已连接时受理。模组同时缓存该值到Flash 0x7C000。UART ACK后等待EVENT 05 03 45 seq status；status=0才表示接收器保存/应用成功，重枚举会暂时断开USB。'),
+    item('set_usb_manufacturer', 'SET_USB_MANUFACTURER', [field('name', 'USB厂商名 ASCII', 'text', '3Thihk', { maxlength: 21 })], async function (c, v) {
+      var ev = await c.setUsbManufacturer(v.name);
+      return { frame: ev, text: '接收器已保存并应用USB厂商名（status=OK）；电脑端枚举完成需另查' };
+    }, true,
+      '1..21字节可打印ASCII厂商名，不能全空格；默认3Thihk；仅DONGLE已连接时受理。模组同时缓存该值到Flash 0x7C000。UART ACK后等待EVENT 05 03 4F seq status；status=0表示接收器已写入NV并替换Manufacturer String后重枚举。'),
+    item('set_usb_auto_sync', 'SET_USB_AUTO_SYNC', [
+      field('enabled', '配对后自动同步USB标识', 'select', '1', { options: [['1', '1 开启（默认）'], ['0', '0 关闭']] })
+    ], async function (c, v) {
+      var fr = await c.setUsbAutoSync(Number(v.enabled));
+      return { frame: fr, text: '模组已保存USB配对后自动同步开关（ACK status=OK）' };
+    }, false,
+      '1B: 0=关闭、1=开启（默认开启）；控制模组缓存的USB ID、产品名、厂商名是否在配对/连接完成后自动同步到接收器。写入模组Flash 0x7C000，重启保持；手动SET_USB_*在DONGLE已连接时仍立即转发。'),
+    item('set_ble_ids', 'SET_BLE_IDS', [
+      field('vid', '蓝牙VID(hex)', 'text', '3A27', { maxlength: 6 }),
+      field('pid', '蓝牙PID(hex)', 'text', 'FFC0', { maxlength: 6 })
+    ], async function (c, v) {
+      var fr = await c.setBleIds(parseHex16(v.vid, '蓝牙VID'), parseHex16(v.pid, '蓝牙PID'));
+      return { frame: fr, text: '模组已保存并更新BLE DIS PnP ID（ACK status=OK）；电脑需删除旧配对后重新配对才读取新标识' };
+    }, true,
+      '4B LE: VID、PID均非零且应使用有权使用的编号；写入模组Flash 0x7A000并回读校验，立即更新BLE DIS PnP ID，重启自动恢复。已配对主机需删除旧配对后重新配对才会重新读取新标识。'),
+    item('rf_test_start', 'RF_TEST_START', [
+      field('mode', '测试模式', 'select', '1', { options: [['1', '1 CW 连续波']] }),
+      field('channel', 'Ble通道 0..39', 'number', '37', { min: 0, max: 39 }),
+      field('powerDbm', '功率(dBm)', 'number', '6', { min: -10, max: 10 }),
+      field('durationMs', '时长(ms)', 'number', '1000', { min: 100, max: 60000 })
+    ], async function (c, v) {
+      var fr = await c.rfTestStart(Number(v.mode), Number(v.channel), Number(v.powerDbm), Number(v.durationMs));
+      return { frame: fr, text: '已受理；模组将断链并独占射频，实际功率取最近支持档；未写Flash，停止或到期后自动复位' };
+    }, true,
+      '5B: mode=1 CW未调制、channel 0..39、power_dbm(int8) -10..10（映射最近支持档）、duration_ms LE 100..60000。受理后自动释放报告/断链/停广播并独占射频，测试中拒绝HID/RAW；不写Flash，停止或到期后自动软复位恢复原模式。'),
+    item('rf_test_stop', 'RF_TEST_STOP', [], async function (c) {
+      var fr = await c.rfTestStop();
+      return { frame: fr, text: '停止已受理；模组将在UART空闲后自动复位，需等待重启后的STATUS' };
+    }, true,
+      '0B；停止CW并返回ACK；随后模组在UART发送队列空闲时自动软复位，需等待重启后的STATUS，不要把ACK当作已恢复。'),
+    item('rf_test_get_status', 'RF_TEST_GET_STATUS', [], async function (c) { return decoded(await c.getRfTestStatus()); }, false,
+      '0B，触发TYPE 0x29（9B）响应：state/mode/channel/frequency_mhz LE/power_dbm(int8)/remaining_ms LE/error；idle时state=0，频率为目标频点不是仪表实测值。'),
+    item('set_pin_config', 'SET_PIN_CONFIG', [field('entries', '5B条目 hex', 'hex', '', { maxBytes: 60 })], function (c, v) { return c.setPinConfig(v.entries__bytes); }, true,
+      '5B×1..12条: pin_id, flags, func, role, role_opt；当前要求func=0/role=0/role_opt=0，锁定SWD与当前业务UART引脚；仅应用RAM/GPIO，先确认SET成功再COMMIT持久化。'),
+    item('get_pin_state', 'GET_PIN_STATE', [], function (c) { return c.getPinState(); }, false,
+      '0B，触发TYPE 0x26（8B）响应：levels u32 LE + valid_mask u32 LE，位号pin_id=port*8+bit；只解释valid_mask置1的位。'),
+    zeroItem('commitPinConfig', true),
+    zeroItem('resetPinConfig', true)
   ];
-
-  /* 供 HID 直发引用的快速命令（命令台内提示跳转 HID Tab） */
-  COMMANDS.hidRelease = { label: 'HID_RELEASE', cmd: F.CMD.HID_RELEASE };
-
-  var api = { Commands: Commands, COMMANDS: COMMANDS, asciiBytes: asciiBytes };
+  var old = unsupported.map(function (method) { return { id: method, label: method, cmd: null, fields: [], unsupported: true,
+    desc: 'v3 不支持此旧命令，已禁用；不会发送或伪造成功。', run: function (c) { return c[method](); } }; });
+  var api = { Commands: Commands, COMMANDS: [{ name: 'v3 模组命令', items: items }, { name: '旧协议（不支持）', items: old }] };
   global.DbgCommands = api;
   if (typeof module === 'object' && module.exports) { module.exports = api; }
 })(typeof window !== 'undefined' ? window : globalThis);

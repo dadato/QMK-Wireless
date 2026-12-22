@@ -1,39 +1,26 @@
-/* 通路 A：接收器 Dongle —— WebHID（EP3，32B，reportId=0，usagePage 0xFF60）
- *
- * 协议（SPEC §5）：OUT 报告 byte0..2='O','T','A'，byte3=SUB，byte4..31=ARGS；
- *   IN 报告 byte0=status（0=OK），byte1..31=data。
- * SUB：0x01 ENTER_OTA / 0x02 FW_BEGIN / 0x03 FW_DATA(≤24B) / 0x04 FW_END / 0x05 FW_ABORT / 0x06 GET_INFO
- * 方案A：收包全程留在 App（ENTER_OTA 不复位、不应答），FW_END 校验通过后 App 写 IAP 标志并复位，
- * 由常驻 BOOT 把 Stage 搬到 APP_A；全程 USB 无断连（无中途重枚举）。waitForMode 为可选兜底。
- */
+/* 接收器 FR2012A BOOT：EP4，FF01/usage 1，64B报告内承载 v3 COMMAND/ACK/STATUS。
+ * 帧结构与模组指令一致；APP 的 VIA EP3 不支持 OTA。 */
 (function (global) {
   'use strict';
 
   var F = global.OtaFrame;
   var OtaError = F.OtaError;
   var OtaTimeout = F.OtaTimeout;
-
-  var USAGE_PAGE = 0xFF60;
-  var REPORT_LEN = 32;
-  var ARGS_LEN = 28;        /* 32 - 3(magic) - 1(sub) */
-  var MAX_IMAGE = 216 * 1024;
-  var CHUNK = 24;           /* FW_DATA 有效数据 ≤24B（4 对齐） */
-
-  var MAGIC = [0x4F, 0x54, 0x41]; /* 'O','T','A' */
-
-  var SUB = {
-    ENTER_OTA: 0x01,
-    FW_BEGIN: 0x02,
-    FW_DATA: 0x03,
-    FW_END: 0x04,
-    FW_ABORT: 0x05,
-    GET_INFO: 0x06
-  };
-
+  var USAGE_PAGE = 0xFF01;
+  var REPORT_LEN = 64;
+  var MAX_IMAGE = 180224;   /* 接收器 APP 分区上限 176KiB */
+  var CHUNK = 48;           /* 10 + COMMAND(2) + offset(4) + 48 = 64B */
   var MODE_APP = 0;
-  var MODE_IAP = 1;
+  var MODE_IAP = F.BOOT_MODE;
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function report64(reports) {
+    return !!reports && reports.some(function (r) {
+      return r.reportId === 0 && r.items && r.items.reduce(function (n, item) {
+        return n + item.reportSize * item.reportCount;
+      }, 0) === REPORT_LEN * 8;
+    });
+  }
 
   function HidOta(opts) {
     opts = opts || {};
@@ -41,360 +28,273 @@
     this.onProgress = opts.onProgress || function () {};
     this.onDisconnect = opts.onDisconnect || function () {};
     this.device = null;
+    this.identity = null;
+    this.pending = null;
+    this.seq = 0;
+    this.parser = new F.Parser();
+    this.chunkMax = CHUNK;
+    this.maxImage = MAX_IMAGE;
+    this.abortRequested = false;
     this._onReport = null;
     this._onDisconnect = null;
-    this.pending = null;
-    this.abortRequested = false;
   }
 
   HidOta.isSupported = function () {
     return typeof navigator !== 'undefined' && 'hid' in navigator;
   };
-
-  /* ---------------- 设备发现 / 连接 ---------------- */
-
   HidOta.prototype._isOtaIface = function (dev) {
-    if (!dev || !dev.collections) { return false; }
-    for (var i = 0; i < dev.collections.length; i++) {
-      if (dev.collections[i].usagePage === USAGE_PAGE) { return true; }
-    }
-    return false;
+    return !!dev && !!dev.collections && dev.collections.some(function (c) {
+      return c.usagePage === USAGE_PAGE && c.usage === 1 &&
+        report64(c.inputReports) && report64(c.outputReports);
+    });
   };
-
+  HidOta.prototype._sameDevice = function (dev) {
+    return !!this.identity && dev.vendorId === this.identity.vid && dev.productId === this.identity.pid;
+  };
+  HidOta.prototype._rejectPending = function (err) {
+    var p = this.pending;
+    this.pending = null;
+    if (p) { clearTimeout(p.timer); p.reject(err); }
+  };
   HidOta.prototype._attach = function (dev) {
     var self = this;
     this._detach();
     this.device = dev;
     this._onReport = function (e) { self._handleReport(e); };
-    this._onDisconnect = function () {
-      self.log('WARN', '设备已断开（复位/枚举中）');
+    this._onDisconnect = function (e) {
+      if (!e || e.device !== dev) { return; }
+      self._rejectPending(new OtaError('HID 设备已断开，升级未确认成功'));
+      self._detach();
+      self.log('WARN', 'HID 设备已断开');
       self.onDisconnect();
     };
     dev.addEventListener('inputreport', this._onReport);
-    dev.addEventListener('disconnect', this._onDisconnect);
+    navigator.hid.addEventListener('disconnect', this._onDisconnect);
   };
-
   HidOta.prototype._detach = function () {
-    if (this.device) {
-      try {
-        if (this._onReport) { this.device.removeEventListener('inputreport', this._onReport); }
-        if (this._onDisconnect) { this.device.removeEventListener('disconnect', this._onDisconnect); }
-      } catch (e) { /* ignore */ }
+    if (this.device && this._onReport) { this.device.removeEventListener('inputreport', this._onReport); }
+    if (typeof navigator !== 'undefined' && navigator.hid && this._onDisconnect) {
+      navigator.hid.removeEventListener('disconnect', this._onDisconnect);
     }
     this.device = null;
     this._onReport = null;
     this._onDisconnect = null;
   };
-
-  /** 弹选择框取设备（首次需用户手势）；用 usagePage 0xFF60 过滤 VIA Raw HID 接口 */
   HidOta.prototype.requestDevice = async function () {
     if (!HidOta.isSupported()) { throw new OtaError('当前浏览器不支持 WebHID'); }
-    var devices = await navigator.hid.requestDevice({ filters: [{ usagePage: USAGE_PAGE }] });
+    var devices = await navigator.hid.requestDevice({ filters: [{ usagePage: USAGE_PAGE, usage: 1 }] });
     if (!devices || !devices.length) { throw new OtaError('未选择设备'); }
+    if (!this._isOtaIface(devices[0])) { throw new OtaError('不是 FF01/usage 1、64B IN/OUT 的 BOOT 接口'); }
     return devices[0];
   };
-
-  /** 打开并挂监听（打开后校验 GET_INFO.mode） */
   HidOta.prototype.open = async function (dev, expectedMode) {
+    if (!this._isOtaIface(dev)) { throw new OtaError('设备不是 FR2012A BOOT HID 接口'); }
+    if (this.identity && !this._sameDevice(dev)) { throw new OtaError('拒绝连接不同 VID/PID 的设备'); }
     if (!dev.opened) { await dev.open(); }
+    this.parser = new F.Parser();
+    this.seq = 0;
     this._attach(dev);
-    var info = null;
     try {
-      /* 刚重枚举/刚打开时首包 IN 常丢失，给 1 次重试（retries=1）避免误判未响应 */
-      info = await this.getInfo(1000, 1);
+      var info = await this.getInfo(1000, 1);
+      if (expectedMode !== undefined && expectedMode !== null && info.mode !== expectedMode) {
+        throw new OtaError('设备模式与期望不符');
+      }
+      this.identity = { vid: dev.vendorId, pid: dev.productId };
+      return info;
     } catch (e) {
-      this.log('WARN', 'GET_INFO 未响应（固件可能尚未实现该子命令）：' + e.message);
-    }
-    if (info && expectedMode !== undefined && expectedMode !== null && info.mode !== expectedMode) {
       await this.close();
-      throw new OtaError('设备处于 ' + modeName(info.mode) + '，期望 ' + modeName(expectedMode));
+      throw e;
     }
-    return info;
   };
-
   HidOta.prototype.isConnected = function () { return !!this.device && this.device.opened; };
-
   HidOta.prototype.close = async function () {
     var dev = this.device;
+    this._rejectPending(new OtaError('HID 连接已关闭'));
     this._detach();
-    if (dev && dev.opened) {
-      try { await dev.close(); } catch (e) { /* ignore */ }
+    if (dev && dev.opened) { await dev.close(); }
+  };
+
+  HidOta.prototype._send = async function (cmd, params, seq) {
+    if (!this.isConnected()) { throw new OtaError('HID 设备未连接'); }
+    var body = F.buildCommand(cmd, params || new Uint8Array(0));
+    var raw = F.encode(F.TYPE.COMMAND, seq, body);
+    if (raw.length > REPORT_LEN) { throw new OtaError('BOOT 命令帧超过 64B 报告'); }
+    var report = new Uint8Array(REPORT_LEN);
+    report.set(raw);
+    await this.device.sendReport(0, report);
+  };
+
+  HidOta.prototype._handleFrame = function (fr) {
+    var p = this.pending;
+    if (!p) { return; }
+    if (fr.type === F.TYPE.ACK && fr.payload.length === 3) {
+      if (fr.payload[0] !== F.TYPE.COMMAND || fr.payload[1] !== p.seq) { return; }
+      if (fr.payload[2] !== 0) {
+        this._rejectPending(new OtaError('BOOT 返回错误：' + F.errCodeName(fr.payload[2]), fr.payload[2]));
+        return;
+      }
+      p.gotAck = true;
+      if (!p.wantStatus) {
+        clearTimeout(p.timer);
+        this.pending = null;
+        p.resolve(fr);
+      }
+      return;
     }
-  };
-
-  /* ---------------- 报文收发 ---------------- */
-
-  HidOta.prototype._send = async function (sub, args) {
-    if (!this.device || !this.device.opened) { throw new OtaError('HID 设备未连接'); }
-    var buf = new Uint8Array(REPORT_LEN);
-    buf[0] = MAGIC[0]; buf[1] = MAGIC[1]; buf[2] = MAGIC[2];
-    buf[3] = sub;
-    if (args && args.length) { buf.set(args.subarray(0, ARGS_LEN), 4); }
-    await this.device.sendReport(0, buf);
-    this.log('INFO', '→ SUB=0x' + sub.toString(16).toUpperCase().padStart(2, '0') + ' ' + hex(args));
-  };
-
-  HidOta.prototype._waitReply = function (sub, timeoutMs) {
-    var self = this;
-    return new Promise(function (resolve, reject) {
-      self.pending = {
-        sub: sub,
-        resolve: resolve,
-        reject: reject,
-        timer: setTimeout(function () {
-          if (self.pending && self.pending.sub === sub) { self.pending = null; }
-          reject(new OtaTimeout('等待 SUB=0x' + sub.toString(16).toUpperCase() + ' 应答超时 (' + timeoutMs + 'ms)'));
-        }, timeoutMs)
-      };
-    });
-  };
-
-  /** 放弃当前待答：清掉其超时定时器、置空 pending 并吞掉未处理拒绝。
-   *  重试前必须先调用：否则上一轮的陈旧定时器会在重试等待期间触发，
-   *  按 sub 相同误清新 pending，把重试的应答当作「无 waiter」丢弃。 */
-  HidOta.prototype._dropPending = function (p) {
-    if (this.pending) { clearTimeout(this.pending.timer); this.pending = null; }
-    if (p && p.catch) { p.catch(function () {}); }
+    if (fr.type === F.TYPE.STATUS && fr.payload.length === 8 && p.wantStatus) {
+      if (fr.seq !== p.seq || !p.gotAck) { return; }
+      clearTimeout(p.timer);
+      this.pending = null;
+      p.resolve(fr);
+    }
   };
 
   HidOta.prototype._handleReport = function (e) {
     if (e.reportId !== 0) { return; }
-    var u8 = new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength);
-    var status = u8.length ? u8[0] : 0;
-    var data = u8.subarray(1);
-    var waiter = this.pending;
-    if (!waiter) {
-      this.log('INFO', '← status=' + F.bridgeErrName(status) + ' data=' + hex(data));
+    var b = new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength);
+    if (b.length !== REPORT_LEN) {
+      this._rejectPending(new OtaError('BOOT 回复报告长度错误（期望64B）'));
       return;
     }
-    this.pending = null;
-    clearTimeout(waiter.timer);
-    if (status !== 0) {
-      waiter.reject(new OtaError('设备返回错误：' + F.bridgeErrName(status), status));
-    } else {
-      waiter.resolve({ status: status, data: data });
+    if (b[0] === 0xAA && b[1] === 0x55) {
+      this._rejectPending(new OtaError('检测到旧AA55帧；请先更新BOOT为v3帧协议'));
+      return;
     }
+    var frames = this.parser.feed(b);
+    for (var i = 0; i < frames.length; i++) { this._handleFrame(frames[i]); }
   };
 
-  /** 发子命令并等 EP3 IN 应答 */
-  HidOta.prototype.request = async function (sub, args, timeoutMs, retries) {
+  HidOta.prototype._nextSeq = function () {
+    this.seq = (this.seq + 1) & 0xFF;
+    return this.seq;
+  };
+
+  /** 发送 v3 COMMAND 并等待匹配 ACK；wantStatus 时还需等待同 seq 的 STATUS。 */
+  HidOta.prototype.request = async function (cmd, params, timeoutMs, retries, wantStatus) {
+    if (this.pending) { throw new OtaError('已有 HID 请求等待应答'); }
     timeoutMs = timeoutMs || 1200;
-    retries = (retries === undefined) ? 1 : retries;
+    retries = retries === undefined ? 1 : retries;
+    var seq = this._nextSeq();
     var lastErr = null;
-    var tag = 'SUB=0x' + sub.toString(16).toUpperCase();
     for (var attempt = 0; attempt <= retries; attempt++) {
-      var p = this._waitReply(sub, timeoutMs);
-      var wrote = true;
-      try {
-        await this._send(sub, args);
-      } catch (e) {
-        /* 瞬时写失败（USB/HID 抖动，并非断开）：按一次「无应答」重试同一帧。
-         * 设备对重复帧幂等确认（见 core/bridge_ota.c 的 bridge_ota_data），重发安全。
-         * 否则传输途中任意一次 sendReport 抖动都会中断整轮升级。 */
-        wrote = false;
-        this._dropPending(p);
-        lastErr = e;
-        this.log('WARN', tag + ' 写失败（第 ' + (attempt + 1) + '/' + (retries + 1) + ' 次）：' + e.message);
-      }
-      if (wrote) {
-        try {
-          var r = await p;
-          this.log('OK', '← status=OK data=' + hex(r.data));
-          return r;
-        } catch (e) {
-          lastErr = e;
-          if (e instanceof OtaError && !(e instanceof OtaTimeout)) { throw e; }
-          this.log('WARN', tag + ' 第 ' + (attempt + 1) + '/' + (retries + 1) + ' 次无应答');
-        }
-      }
-      /* 退避后再试：给设备留出恢复窗口（Flash 擦写/端点忙等瞬时状态） */
-      if (attempt < retries) { await sleep(20 + 40 * attempt); }
-    }
-    throw lastErr;
-  };
-
-  /* ---------------- 业务命令 ---------------- */
-
-  /** → { mode, fwRev, vid, pid }；mode：0=App / 1=IAP */
-  HidOta.prototype.getInfo = async function (timeoutMs, retries) {
-    var r = await this.request(SUB.GET_INFO, null, timeoutMs || 1200, (retries === undefined) ? 1 : retries);
-    var d = r.data;
-    return {
-      mode: d.length > 0 ? d[0] : MODE_APP,
-      fwRev: d.length >= 3 ? (d[1] | (d[2] << 8)) : 0,
-      vid: d.length >= 5 ? (d[3] | (d[4] << 8)) : 0,
-      pid: d.length >= 7 ? (d[5] | (d[6] << 8)) : 0
-    };
-  };
-
-  /** 通知 App 释放残留按键（方案A：不复位、不应答；FW_* 收包仍在 App 内完成） */
-  HidOta.prototype.enterOta = async function () {
-    try {
-      await this._send(SUB.ENTER_OTA, null);
-    } catch (e) {
-      /* 设备可能在报告落地瞬间即复位，导致传输报错——视为已触发 */
-      this.log('WARN', 'ENTER_OTA 传输报错（设备可能已复位）：' + e.message);
-    }
-  };
-
-  HidOta.prototype.fwBegin = async function (totalLen, crc) {
-    var a = new Uint8Array(6);
-    a[0] = totalLen & 0xFF; a[1] = (totalLen >>> 8) & 0xFF;
-    a[2] = (totalLen >>> 16) & 0xFF; a[3] = (totalLen >>> 24) & 0xFF;
-    a[4] = crc & 0xFF; a[5] = (crc >> 8) & 0xFF;
-    var r = await this.request(SUB.FW_BEGIN, a, 1500, 1);
-    return r.data.length ? r.data[0] : 0;
-  };
-
-  HidOta.prototype.fwData = async function (offset, data) {
-    var a = new Uint8Array(4 + data.length);
-    a[0] = offset & 0xFF; a[1] = (offset >>> 8) & 0xFF;
-    a[2] = (offset >>> 16) & 0xFF; a[3] = (offset >>> 24) & 0xFF;
-    a.set(data, 4);
-    /* 数据帧重试 4 次（含首试共 5 次）：HID 写偶发失败是长传输最常见的中断点，
-     * 固件 bridge_ota_data 对重复帧幂等，重发安全，可显著提升整轮成功率。 */
-    await this.request(SUB.FW_DATA, a, 1500, 4);
-  };
-
-  HidOta.prototype.fwEnd = async function () {
-    await this.request(SUB.FW_END, null, 3000, 0);
-  };
-
-  HidOta.prototype.fwAbort = async function () {
-    try { await this.request(SUB.FW_ABORT, null, 1000, 0); } catch (e) { /* ignore */ }
-  };
-
-  /**
-   * 静默等待「期望模式的设备」出现并打开（不弹选择框）。
-   * 依赖首次 requestDevice 授予的权限：getDevices() 直接拿回设备句柄。
-   * 逐个试开后用 GET_INFO.mode 校验，不匹配则关闭并继续轮询。
-   */
-  HidOta.prototype.waitForMode = async function (expectedMode, timeoutMs) {
-    var deadline = Date.now() + (timeoutMs || 20000);
-    var announced = false;
-    var tries = 0;
-    var hot = [];   /* navigator.hid 'connect' 事件捕获的新句柄（复位后由浏览器推送） */
-    var onConnect = function (e) { if (e && e.device && hot.indexOf(e.device) < 0) { hot.push(e.device); } };
-    try { navigator.hid.addEventListener('connect', onConnect); } catch (e) { /* ignore */ }
-
-    /* 关键：先把上一阶段的句柄**真正关闭**（_detach 只摘监听、不释放连接）。
-     * 否则复位/重枚举后 getDevices() 仍返回旧对象且 opened===true，下面的
-     * 「复用已打开句柄」分支会一直用它发报文——永远收不到新模式的应答，
-     * 表现为「等待设备进入 X 模式超时」，须人工再点一次「选择设备」才恢复。 */
-    try { await this.close(); } catch (e) { /* ignore */ }
-
-    try {
-      while (Date.now() < deadline) {
-        tries++;
-        var list = [];
-        try { list = await navigator.hid.getDevices(); } catch (e) { list = []; }
-        for (var k = 0; k < hot.length; k++) {
-          if (list.indexOf(hot[k]) < 0) { list.push(hot[k]); }
-        }
-        var cand = [];
-        for (var i = 0; i < list.length; i++) {
-          if (this._isOtaIface(list[i])) { cand.push(list[i]); }
-        }
-        if (!announced || (tries % 5) === 0) {
-          this.log('INFO', '等待设备进入 ' + modeName(expectedMode) + ' 模式…（可见 ' + list.length +
-            '，其中 OTA 接口 ' + cand.length + '，第 ' + tries + ' 次）');
-          announced = true;
-        }
-        for (var j = 0; j < cand.length; j++) {
-          var dev = cand[j];
-          /* 强制 close+open 重新取连接，绝不信任 opened 标志（见上文注释）。 */
-          try { if (dev.opened) { await dev.close(); } } catch (e) { /* ignore */ }
-          try { await dev.open(); } catch (e) { continue; }
-          this._attach(dev);
-          var info = null;
-          /* 设备刚复位/重枚举后首包 IN 极易丢失；重试 2 次（不 close 重开，只重发）。 */
-          try { info = await this.getInfo(1000, 2); } catch (e) { info = null; }
-          if (info && info.mode === expectedMode) {
-            this._attach(dev);   /* getInfo 里未改动 attach，保险起见幂等重挂 */
-            return { device: dev, info: info };
+      var self = this;
+      var reply = new Promise(function (resolve, reject) {
+        var p = { seq: seq, wantStatus: !!wantStatus, gotAck: false, resolve: resolve, reject: reject };
+        p.timer = setTimeout(function () {
+          if (self.pending === p) {
+            self._rejectPending(new OtaTimeout('等待 CMD=0x' + cmd.toString(16) + (wantStatus ? ' STATUS' : ' ACK') + ' 超时'));
           }
-          this._detach();
-          try { await dev.close(); } catch (e) { /* ignore */ }
-        }
-        await sleep(200);
+        }, timeoutMs);
+        self.pending = p;
+      });
+      reply.catch(function () {});
+      try {
+        try { await this._send(cmd, params, seq); } catch (e) { this._rejectPending(e); throw e; }
+        return await reply;
+      } catch (e) {
+        lastErr = e;
+        if (!(e instanceof OtaTimeout) || attempt === retries || !this.isConnected()) { throw e; }
+        this.log('WARN', 'BOOT 应答超时，重试同一帧 seq=' + seq);
       }
-      throw new OtaTimeout('等待设备进入 ' + modeName(expectedMode) + ' 模式超时');
-    } finally {
-      try { navigator.hid.removeEventListener('connect', onConnect); } catch (e) { /* ignore */ }
     }
+    throw lastErr || new OtaTimeout('请求失败');
   };
 
-  /** 准备镜像（补齐到 CHUNK(24B) 整数倍 + 整包 CRC）
-   *  必须按 CHUNK 而非 4B 补齐：HID OUT 报告固定 32B，设备无法从报告长度判断末帧
-   *  的真实数据量；若末帧短于 24B，剩余字节会被 USB 层零填充，设备将把零填充当作
-   *  有效数据写入并计入 CRC → FW_END 校验失败。补齐到 24B 可保证每帧恒为 24B 有效。 */
+  HidOta.prototype.getInfo = async function (timeoutMs, retries) {
+    var fr = await this.request(F.CMD.GET_STATUS, null, timeoutMs || 1000, retries === undefined ? 1 : retries, true);
+    var info = F.parseBootStatus(fr.payload);
+    if (info.role !== F.ROLE_DONGLE) {
+      throw new OtaError('当前连接不是接收器 BOOT（role=' + info.role + '）');
+    }
+    if (info.versionCode < F.MIN_VERSION_CODE) {
+      throw new OtaError('BOOT v' + info.version + ' 仅支持CRC16；请先用ROM烧录v0.3.0及以上BOOT');
+    }
+    if (!info.chunkMax || info.chunkMax % 4 || info.chunkMax > CHUNK) {
+      throw new OtaError('BOOT 返回分片长度非法：' + info.chunkMax);
+    }
+    info.vid = this.device.vendorId;
+    info.pid = this.device.productId;
+    info.maxImage = MAX_IMAGE;
+    this.chunkMax = info.chunkMax;
+    this.maxImage = info.maxImage;
+    return info;
+  };
+  HidOta.prototype.enterOta = async function () {
+    await this.request(F.CMD.ENTER_BOOT, null, 1500, 0, false);
+  };
+  HidOta.prototype.fwBegin = async function (totalLen, crc) {
+    if (!Number.isInteger(totalLen) || totalLen <= 0 || totalLen > this.maxImage || totalLen % 4) {
+      throw new OtaError('镜像长度必须4字节对齐且不超过' + this.maxImage + 'B');
+    }
+    var a = new Uint8Array(8);
+    var view = new DataView(a.buffer);
+    view.setUint32(0, totalLen, true); view.setUint32(4, crc >>> 0, true);
+    await this.request(F.CMD.FW_BEGIN, a, 3000, 1, false);
+    return this.chunkMax;
+  };
+  HidOta.prototype.fwData = async function (offset, data) {
+    if (!Number.isInteger(offset) || offset < 0 || offset % 4 || !data.length || data.length > this.chunkMax ||
+        data.length % 4 || offset + data.length > this.maxImage) { throw new OtaError('FW_DATA 偏移/长度错误'); }
+    var a = new Uint8Array(4 + data.length);
+    new DataView(a.buffer).setUint32(0, offset, true);
+    a.set(data, 4);
+    await this.request(F.CMD.FW_DATA, a, 1500, 4, false);
+  };
+  HidOta.prototype.fwEnd = async function () {
+    await this.request(F.CMD.FW_END, null, 3000, 0, false);
+  };
+  HidOta.prototype.fwAbort = async function () {
+    try { await this.request(F.CMD.FW_ABORT, null, 1000, 0, false); } catch (e) { /* ignore */ }
+  };
+  HidOta.prototype.waitForMode = async function (expectedMode, timeoutMs) {
+    if (!this.identity) { throw new OtaError('未绑定原设备，禁止自动重连'); }
+    if (expectedMode !== MODE_IAP) { throw new OtaError('APP 不支持 BOOT OTA 查询，请手动验证新固件'); }
+    var deadline = Date.now() + (timeoutMs || 20000);
+    await this.close();
+    while (Date.now() < deadline) {
+      var list = (await navigator.hid.getDevices()).filter(function (dev) {
+        return this._sameDevice(dev) && this._isOtaIface(dev);
+      }, this);
+      if (list.length > 1) { throw new OtaError('存在多个相同 VID/PID 的设备，请仅保留目标接收器后手动选择'); }
+      if (list.length === 1) {
+        try { return { device: list[0], info: await this.open(list[0], expectedMode) }; }
+        catch (e) { this.log('WARN', '原设备 BOOT 校验失败：' + e.message); }
+      }
+      await sleep(200);
+    }
+    throw new OtaTimeout('等待原设备进入 BOOT 模式超时');
+  };
   HidOta.prepare = function (raw) {
-    if (raw.length > MAX_IMAGE) {
-      throw new OtaError('镜像 ' + raw.length + 'B 超过上限 216KB');
-    }
-    var pad = (CHUNK - (raw.length % CHUNK)) % CHUNK;
-    var total = raw.length + pad;
+    var total = Math.ceil(raw.length / 4) * 4;
+    if (!raw.length || total > MAX_IMAGE) { throw new OtaError('镜像必须非空且不超过176KiB（180224B）'); }
     var data = new Uint8Array(total);
-    data.set(raw, 0);
-    if (pad) { data.fill(0xFF, raw.length); }
-    return { raw: raw, data: data, rawLen: raw.length, total: total, crc: global.OtaCrc.crc16(data) };
+    data.fill(0xFF); data.set(raw);
+    return { raw: raw, data: data, rawLen: raw.length, total: total, crc: F.crc32(data) };
   };
-
-  /** 整包升级（App 直接收包，无需先切 IAP）：FW_BEGIN → FW_DATA 循环 → FW_END（SPEC §5.6） */
   HidOta.prototype.flash = async function (raw, opts) {
     opts = opts || {};
     var prepared = HidOta.prepare(raw);
     this.abortRequested = false;
-
-    this.log('INFO', '镜像 原始 ' + prepared.rawLen + 'B → 补齐 ' + prepared.total +
-      'B，CRC 0x' + prepared.crc.toString(16).toUpperCase().padStart(4, '0'));
-
-    var chunkMax = await this.fwBegin(prepared.total, prepared.crc);
-    if (!chunkMax) { throw new OtaError('FW_BEGIN 被拒绝（chunk_max=0），IAP 当前不允许升级'); }
-    var n = Math.min(chunkMax, CHUNK);
-    n -= n % 4;
-    if (n <= 0) { n = 4; }
-    this.log('OK', 'FW_BEGIN 通过，chunk_max=' + chunkMax + '，分片 ' + n + 'B/帧，共 ' +
-      Math.ceil(prepared.total / n) + ' 帧');
-
-    var data = prepared.data;
-    for (var off = 0; off < prepared.total; off += n) {
-      if (this.abortRequested) {
-        await this.fwAbort();
-        throw new OtaError('用户已中止升级');
-      }
-      await this.fwData(off, data.subarray(off, Math.min(off + n, prepared.total)));
-      this.onProgress(Math.min(off + n, prepared.total), prepared.total);
+    var info = await this.getInfo(1000, 1);
+    if (prepared.total > info.maxImage) {
+      throw new OtaError('接收器镜像 ' + prepared.total + 'B 超过上限 ' + info.maxImage + 'B');
     }
-
-    this.log('INFO', '数据发送完毕，发 FW_END 触发校验与搬运');
-    try {
-      await this.fwEnd();
-      this.log('OK', 'FW_END 已应答，设备将搬运并复位');
-    } catch (e) {
-      if (e instanceof OtaTimeout || (e instanceof OtaError && e.message.indexOf('未连接') >= 0)) {
-        this.log('WARN', 'FW_END 无应答 —— 设备已复位搬运（视为成功）');
-      } else {
-        throw e;
-      }
+    this.log('INFO', 'BOOT 版本 ' + info.version + '，分片 ' + this.chunkMax + 'B');
+    await this.fwBegin(prepared.total, prepared.crc);
+    var chunk = this.chunkMax;
+    for (var off = 0; off < prepared.total; off += chunk) {
+      if (this.abortRequested) { await this.fwAbort(); throw new OtaError('用户已中止升级'); }
+      await this.fwData(off, prepared.data.subarray(off, Math.min(off + chunk, prepared.total)));
+      this.onProgress(Math.min(off + chunk, prepared.total), prepared.total);
     }
+    await this.fwEnd();
+    this.log('OK', 'FW_END 已确认，BOOT 将搬运并复位；新 APP 运行情况需手动验证');
     return prepared;
   };
-
   HidOta.prototype.abort = function () { this.abortRequested = true; };
-
-  function modeName(mode) { return mode === MODE_IAP ? 'IAP/OTA' : 'App'; }
-  function hex(u8) {
-    if (!u8 || !u8.length) { return ''; }
-    var s = [];
-    for (var i = 0; i < u8.length; i++) { s.push(u8[i].toString(16).toUpperCase().padStart(2, '0')); }
-    return s.join(' ');
-  }
-
-  var api = {
-    HidOta: HidOta, SUB: SUB, USAGE_PAGE: USAGE_PAGE, REPORT_LEN: REPORT_LEN,
-    CHUNK: CHUNK, MAX_IMAGE: MAX_IMAGE, MODE_APP: MODE_APP, MODE_IAP: MODE_IAP, modeName: modeName
-  };
+  function modeName(mode) { return mode === MODE_IAP ? 'BOOT/OTA' : 'APP'; }
+  var api = { HidOta: HidOta, USAGE_PAGE: USAGE_PAGE, REPORT_LEN: REPORT_LEN,
+    CHUNK: CHUNK, MAX_IMAGE: MAX_IMAGE, MODE_APP: MODE_APP, MODE_IAP: MODE_IAP, modeName: modeName };
   global.OtaHid = api;
   if (typeof module === 'object' && module.exports) { module.exports = api; }
 })(typeof window !== 'undefined' ? window : globalThis);
