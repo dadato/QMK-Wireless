@@ -2183,7 +2183,15 @@ static void adv_supervisor(link_context_t *ctx, uint32_t now_ms)
 
     if (!ctx->adv_undirect && ctx->adv_undirect_at_ms != 0u &&
         (int32_t)(now_ms - ctx->adv_undirect_at_ms) >= 0) {
-        /* 定向广播没人应答：改用普通广播，让主控的扫描直接看到我们。 */
+        /*
+         * 定向广播没人应答：改用普通广播，让主控的扫描直接看到我们。
+         * 必须先停掉正在跑的那条定向广播：协议栈不接受「广播进行中重设参数」，
+         * 否则这一步会被静默丢弃，设备就一直挂在指向错误对端的定向广播上，
+         * 主控既扫不到也连不上（切入 DONGLE 再切回 BLE 时最容易踩到）。
+         */
+        if (ctx->ble != NULL && ctx->ble->stop_advertising != NULL) {
+            (void)ctx->ble->stop_advertising();
+        }
         ctx->adv_undirect = true;
         ctx->adv_undirect_at_ms = 0u;
         ctx->last_adv_retry_ms = now_ms;

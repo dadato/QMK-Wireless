@@ -61,4 +61,13 @@ void sp_gatt_add_service(void);
   */
 uint8_t dongle_mode_sent_data(const uint8_t *data, uint8_t len);
 
+/**
+  * @fn      sp_send_raw
+  * @brief   把一段 32 字节 VIA 原始报文封装成 RAW 帧，从 TX 特征通知给主机。
+  * @param   data: 原始报文字节
+  * @param   len: 报文长度，必须等于 PROTOCOL_V2_RAW_SIZE
+  * @retval  1 表示已提交通知；0 表示未订阅、MTU 不足或构造失败
+  */
+uint8_t sp_send_raw(const uint8_t *data, uint8_t len);
+
 #endif

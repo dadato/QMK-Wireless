@@ -27,6 +27,7 @@
 #include "hid_service.h"
 #include "batt_service.h"
 #include "dev_info_service.h"
+#include "simple_gatt_service.h"
 #include "app_config.h"
 #include "sys_utils.h"
 #include "driver_system.h"
@@ -177,10 +178,16 @@ static void fill_adv_data(uint8_t channel, uint8_t *adv, uint8_t *adv_len,
     for (i = 0u; i < name_length; ++i) {
         adv[at++] = (uint8_t)name[i];
     }
-    adv[at++] = 0x03;
+    adv[at++] = 0x05;
     adv[at++] = GAP_ADVTYPE_16BIT_COMPLETE;
     adv[at++] = LO_UINT16(HID_SERV_UUID);
     adv[at++] = HI_UINT16(HID_SERV_UUID);
+    /*
+     * 一并广播 0xFFF0 私有桥服务：BLE 模式的 VIA 走它而不是厂商 HID，
+     * 扫描端（含接收器）据此识别本机具备透传能力。
+     */
+    adv[at++] = LO_UINT16(SP_SVC_UUID);
+    adv[at++] = HI_UINT16(SP_SVC_UUID);
     adv[at++] = 0x06;
     adv[at++] = 0xff;
     adv[at++] = 0x06; adv[at++] = 0x00; adv[at++] = 0x03; adv[at++] = 0x00; adv[at++] = 0x80;
@@ -276,6 +283,15 @@ static bool ble_init(void)
     dis_gatt_add_service();
     batt_gatt_add_service();
     hid_gatt_add_service();
+    /*
+     * 0xFFF0 私有桥服务在 BLE 模式同样注册。
+     * Windows 只加载标准 HID，厂商 HID 集合被 mshidumdf 挡住，
+     * VIA 的原始报文因此改由这个非 HID 服务承载；
+     * 同一条链路上 HOGP 与它互不影响。
+     */
+    sp_gatt_add_service();
+    /* 41 字节 RAW 帧要求 MTU ≥ 45，这里向主机声明 128。 */
+    gap_set_mtu(128u);
     gap_local_bond_info_manager_init(BLE_LOCAL_BONDING_INFO_SAVE_ADDR, 3u, true);
     return true;
 }
@@ -508,6 +524,15 @@ static bool ble_send_report(uint8_t report_id, const uint8_t *data, uint16_t len
 {
     /* 这里的 report_id 是 BLE report-info 索引。 */
     if (report_id == 5u && length != 31u) { return false; }
+    /*
+     * VIA 原始报文优先走 0xFFF0 私有桥：主机一般不会给厂商 HID 集合建管道，
+     * 而 0xFFF0 是普通 GATT 特征，任何主机都能订阅。
+     * 没人订阅时退回 HID 原始报告，原有通路保持不变。
+     */
+    if (report_id == HID_RAW_LOGICAL_REPORT_ID && length == HID_RAW_REPORT_SIZE &&
+        sp_send_raw(data, (uint8_t)length) != 0u) {
+        return true;
+    }
     return hid_gatt_report_notify(app_get_context()->link.active_conidx,
                                   report_id, (uint8_t *)data, length);
 }

@@ -210,3 +210,34 @@ uint8_t dongle_mode_sent_data(const uint8_t *data, uint8_t len)
     --nb_report;
     return 1u;
 }
+
+/**
+  * @fn      sp_send_raw
+  * @brief   把一段 32 字节 VIA 原始报文封装成 RAW 帧，从 TX 特征通知给主机。
+  * @param   data: 原始报文字节
+  * @param   len: 报文长度，必须等于 PROTOCOL_V2_RAW_SIZE
+  * @retval  1 表示已提交通知；0 表示未订阅、MTU 不足或构造失败
+  * @note    BLE 模式的 VIA 上行入口：Windows 不会加载厂商 HID 集合
+  *          （mshidumdf 只接标准 HID），所以原始报文改由非 HID 的
+  *          0xFFF0 服务承载，主机侧用普通 GATT 订阅即可收到。
+  */
+uint8_t sp_send_raw(const uint8_t *data, uint8_t len)
+{
+    protocol_v2_frame_t frame;
+    uint8_t raw[PROTOCOL_V2_MAX_FRAME_SIZE];
+    uint16_t total;
+    static uint8_t seq;
+
+    if (!protocol_v2_build_raw(seq, data, len, &frame)) {
+        return 0u;
+    }
+    total = protocol_v2_encode(&frame, raw, sizeof(raw));
+    if (total == 0u) {
+        return 0u;
+    }
+    if (dongle_mode_sent_data(raw, (uint8_t)total) == 0u) {
+        return 0u;
+    }
+    ++seq;
+    return 1u;
+}
