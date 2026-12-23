@@ -122,6 +122,11 @@ static bool hid_ccc_force_save;
 static uint32_t hid_ccc_dirty_ms;
 static uint8_t hid_raw_svc_id;
 static gatt_service_t hid_raw_svc;
+#if ((HID_DEV & HID_DEV_PROTO_MODE) == HID_DEV_PROTO_MODE)
+/* 主机当前选择的 HID 协议：1 = Report Protocol（默认），0 = Boot Protocol。
+   本固件只在 Report Protocol 下上报报告，Boot 值仅记录不切换。 */
+static uint8_t hid_protocol_mode = 1u;
+#endif
 /*
  * 第二个 HID 服务（自定义 128 位风格厂商报告）的 Report Map：
  * 单个 32 字节的 Input/Output 报告，用于透传主控下发的原始数据。
@@ -151,7 +156,7 @@ static const gatt_attribute_t hid_raw_att_table[RAW_ATT_NB] = {
     [RAW_INFO_DECL_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_CHARACTER_UUID)}, GATT_PROP_READ, 0, NULL},
     [RAW_INFO_IDX] = {{UUID_SIZE_2, UUID16_ARR(HID_INFORMATION_UUID)}, GATT_PROP_READ, sizeof(hid_info_value), (uint8_t *)hid_info_value},
     [RAW_CONTROL_DECL_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_CHARACTER_UUID)}, GATT_PROP_READ, 0, NULL},
-    [RAW_CONTROL_IDX] = {{UUID_SIZE_2, UUID16_ARR(HID_CTRL_PT_UUID)}, GATT_PROP_WRITE | GATT_PROP_AUTHEN, 1, NULL},
+    [RAW_CONTROL_IDX] = {{UUID_SIZE_2, UUID16_ARR(HID_CTRL_PT_UUID)}, GATT_PROP_WRITE, 1, NULL},
     [RAW_MAP_DECL_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_CHARACTER_UUID)}, GATT_PROP_READ, 0, NULL},
     [RAW_MAP_IDX] = {{UUID_SIZE_2, UUID16_ARR(REPORT_MAP_UUID)}, GATT_PROP_READ, sizeof(hid_raw_report_map), (uint8_t *)hid_raw_report_map},
     [RAW_IN_DECL_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_CHARACTER_UUID)}, GATT_PROP_READ, 0, NULL},
@@ -380,7 +385,7 @@ const gatt_attribute_t hid_profile_att_table[] =
     
     [HID_INFO_IDX]                  =   { 
                                             { UUID_SIZE_2, UUID16_ARR(HID_INFORMATION_UUID) },
-                                            GATT_PROP_READ | GATT_PROP_AUTHEN,     //GATT_PROP_AUTHEN
+                                            GATT_PROP_READ,
                                             sizeof(hid_info_value), 
                                             NULL,
                                         },
@@ -397,7 +402,7 @@ const gatt_attribute_t hid_profile_att_table[] =
     // HID Control Point characteristic value
     [HID_CONTROL_POINT_IDX]         =   { 
                                             { UUID_SIZE_2, UUID16_ARR(HID_CTRL_PT_UUID) },
-                                            GATT_PROP_WRITE | GATT_PROP_AUTHEN, 
+                                            GATT_PROP_WRITE, 
                                             sizeof(uint8_t), 
                                             NULL,
                                         },
@@ -736,6 +741,14 @@ static uint16_t hid_gatt_msg_handler(gatt_msg_t *p_msg)
                 memcpy(p_msg->param.msg.p_msg_data, hid_info_value, sizeof(hid_info_value));
                 return sizeof(hid_info_value);
             }
+#if ((HID_DEV & HID_DEV_PROTO_MODE) == HID_DEV_PROTO_MODE)
+            else if (p_msg->att_idx == HID_PROTOCOL_MODE_IDX)
+            {
+                /* HOGP 要求该特征存在且可读，默认 Report Protocol。 */
+                p_msg->param.msg.p_msg_data[0] = hid_protocol_mode;
+                return 1u;
+            }
+#endif
             else
             {
                 for(uint8_t idx=0; idx<HID_NUM_REPORTS; idx++)
@@ -758,6 +771,15 @@ static uint16_t hid_gatt_msg_handler(gatt_msg_t *p_msg)
         case GATTC_MSG_WRITE_REQ:
             //if(hid_link_enable[p_msg->conn_idx] == false)
                 //return 0xffff;  //save this msg
+#if ((HID_DEV & HID_DEV_PROTO_MODE) == HID_DEV_PROTO_MODE)
+            if (p_msg->att_idx == HID_PROTOCOL_MODE_IDX)
+            {
+                /* 本固件只支持 Report Protocol：Protocol Mode 必须恒为 1。
+                   主机写 0（Boot）时不能真的切换，否则主机会按 Boot 语义收发，
+                   vendor 报告（0xFF60）将不再下发。这里直接忽略写入。 */
+                break;
+            }
+#endif
 //co_printf("boot_key_ntf_enable:");
             if(p_msg->att_idx == HID_BOOT_KEY_IN_CCCD_IDX)
             {

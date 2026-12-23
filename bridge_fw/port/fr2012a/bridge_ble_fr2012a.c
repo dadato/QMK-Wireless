@@ -73,15 +73,28 @@
   * @param   None
   * @retval  支持 double rate 时返回 1.25ms 对应单位，否则返回 7.5ms 规范下限
   */
-static uint16_t fr_itvl_min(void)
-{
-    return sdk_rf_fast_response_supported() ? FR_LINK_ITVL_FAST
-                                            : FR_LINK_ITVL_UNITS;
-}
-
 #if !BRIDGE_BOARD_IS_DONGLE
 static uint8_t  s_radio;
 #endif
+
+/* BLE HOGP 键盘链路的连接间隔下限：Apple Accessory Design Guidelines 要求
+   Interval Min ≥ 15ms，小于该值的 L2CAP 参数更新会被 macOS 直接拒绝；
+   2.4G 私有链路对端是自家 dongle，不受此限制，继续用 7.5ms 低延迟档。 */
+#define FR_LINK_ITVL_UNITS_BLE_HID  12u   /* 15ms */
+
+static uint16_t fr_itvl_min(void)
+{
+#if BRIDGE_BOARD_IS_DONGLE
+    /* dongle 侧只跑 2.4G 私有链路，对端是自家模组 */
+    return FR_LINK_ITVL_UNITS;
+#else
+    if (s_radio == BRIDGE_RADIO_2G4) {
+        return FR_LINK_ITVL_UNITS;
+    }
+    return FR_LINK_ITVL_UNITS_BLE_HID;
+#endif
+}
+
 static uint8_t  s_conidx = FR_CONN_NONE;
 static bool     s_started;
 

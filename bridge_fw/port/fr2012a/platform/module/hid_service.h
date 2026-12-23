@@ -52,11 +52,12 @@
 *        Current only support keyboard device.
 */
 /**
-  * @brief  本工程实际启用的设备能力：键盘 + 鼠标。
-  * @note   HID_DEV 决定属性索引表的条件编译分支，改动后需同步 hid_service.c
-  *         中的属性表与报告描述符。
+  * @brief  本工程实际启用的设备能力：键盘 + 鼠标 + Protocol Mode。
+  * @note   Protocol Mode（0x2A4E）在 HOGP 里是强制特征，Windows 不读它也能工作，
+  *         但 macOS 会读并在缺失时判定设备不合规，故必须编进属性表。
+  *         改动后需同步 hid_service.c 中的属性表与报告描述符。
   */
-#define HID_DEV (HID_DEV_KEYBOARD|HID_DEV_MOUSE)
+#define HID_DEV (HID_DEV_KEYBOARD|HID_DEV_MOUSE|HID_DEV_PROTO_MODE)
 // Number of HID reports defined in the service
 /*
  * 服务内定义的报告数量：Keyboard 输入、Keyboard 输出、Mouse、Consumer、
