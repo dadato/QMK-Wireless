@@ -171,9 +171,8 @@ uint8_t USB_HID_Keyboard_ReportDesc[] = {
 //    0xC0                // End Collection	
 //};
 /* HID device report Descriptor */
-/* 接口2/EP3：无 RID，IN/OUT 均为 64 个 8bit 字节；此处沿用通用桌面
- * Usage Page 0x01/Usage 0 的自定义布局，不是下方 EP4 的厂商页描述符。
- * OUT 在应用中分类 bridge raw/VIA，IN 用于无线 VIA/raw 回传（尾部补零）。 */
+#ifdef BRIDGE_FR_BOOT_BUILD
+/* BOOT 沿用 0x01/0x00 + 64B：HID OTA 收发 64B 报表，不能改长度。 */
 uint8_t USB_HID_custom_ReportDesc[] = 
 {
     0x1D,          /* Length */
@@ -194,6 +193,31 @@ uint8_t USB_HID_custom_ReportDesc[] =
     0x91, 0x02,
 
     0xC0,
+#else
+/* 接口2/EP3：VIA 标准 Raw HID 通道，Usage Page 0xFF60 / Usage 0x61，
+ * 无 RID，IN/OUT 各 32 个 8bit 字节（QMK RAW_EPSIZE）。VIA 桌面/网页
+ * 只枚举该 usage，改前用 0x01/0x00+64B 会被过滤掉，识别不到设备。
+ * OUT 由主机发 32B VIA 报表（兼容历史 64B 补零包），IN 回传无线 32B。 */
+uint8_t USB_HID_custom_ReportDesc[] = 
+{
+    0x22,          /* Length */
+
+    0x06, 0x60, 0xFF,  /* Usage Page (Vendor 0xFF60) */
+    0x09, 0x61,        /* Usage (0x61) */
+    0xA1, 0x01,        /* Collection (Application) */
+    0x09, 0x62,        /*   Usage (0x62) */
+    0x15, 0x00,
+    0x26, 0xFF, 0x00, /*   0~0xff */
+    0x95, 0x20,        /*   Report Count 32 */
+    0x75, 0x08,        /*   Report Size 8 */
+    0x81, 0x02,        /*   Input */
+    0x09, 0x63,        /*   Usage (0x63) */
+    0x15, 0x00,
+    0x26, 0xFF, 0x00,
+    0x95, 0x20,
+    0x75, 0x08,
+    0x91, 0x02,        /*   Output */
+    0xC0,
 //	33,
 //    0x06, 0x01, 0xFF,   // Usage Page = 0xFF00 (Vendor Defined Page 1)
 //    0x09, 0x01,         // Usage (Vendor Usage 1)
@@ -213,6 +237,7 @@ uint8_t USB_HID_custom_ReportDesc[] =
 //		0xb1, 0x02,		      //Feature(Data, Variable, Relative)
 //    0xC0                // End Collection		
 };
+#endif
 
 /* 接口3/EP4：厂商 Usage Page 实际为 0xFF01，无 RID，IN/OUT 各64B，Feature 8B。
  * 应用桥响应使用 IN；本文件未处理 EP4 OUT，也未实现 Feature GET/SET 数据通道。 */

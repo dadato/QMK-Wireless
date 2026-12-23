@@ -1,0 +1,15 @@
+{
+  "name": "SK32 Wireless 2.4G VIA",
+  "vendorId": "0x3A27",
+  "productId": "0xFFC1",
+  "matrix": {
+    "rows": 2,
+    "cols": 3
+  },
+  "layouts": {
+    "keymap": [
+      ["0,0", "0,1", "0,2"],
+      ["1,0", "1,1", "1,2"]
+    ]
+  }
+}

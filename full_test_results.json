@@ -300,7 +300,7 @@
     "物理拔插COM6对应DAP，确认HID命令响应后部署EP4和USB reset修复固件",
     "确认COM7模组供电、启动条件及PA5日志，部署最新诊断版本并定位启动失败",
     "接通模组业务UART PD6 RX/PD7 TX至可控适配器（或一致配置PA0/PA1），使用460800",
-    "确认目标BLE设备身份后运行真实VIA蓝牙/2.4G端到端和可靠性压力",
+    "2.4G VIA 端到端已用 via_kb_sim 模拟器在 VIA 桌面实测通过（改键往返 + 回归）；仍需接真实键盘固件复测，并确认目标 BLE 设备身份后跑 BLE 侧 VIA 与压力",
     "恢复浏览器自动化后完成设备授权、标签交互及真实网页升级"
   ],
   "usb_identity_20261222": {
@@ -433,5 +433,43 @@
       "USB selective suspend 测试依赖主机电源管理参数：本机已在 HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_3A27&PID_FFC1（复合设备与 MI_00..MI_03）的 Device Parameters 写入 DWORD SelectiveSuspendEnabled=1、EnhancedPowerManagementEnabled=1；测试用 hub cycle_port(3) 重新枚举后约 11.7s 进入挂起",
       "接收器远程唤醒后的总线恢复判定依赖 SOF：主机恢复后可能不下发 RESUME 状态位，但会下发 CLEAR_FEATURE 与 SOF；因此 SOF 中断只在挂起时打开并在首个 SOF 后关闭，不能常开"
     ]
+  },
+  "via_desktop_20261223": {
+    "overall": "PASS",
+    "tool": "VIA 桌面 via-nativia 4.7.4（内部 usevia.app + WebHID）；键盘侧由 bridge_fw/tools/via_kb_sim.py 经 COM11 扮演，非真实键盘",
+    "receiver_interface": {
+      "interface": 2,
+      "usage_page": "0xFF60",
+      "usage": "0x61",
+      "report_id": 0,
+      "input_report_bytes": 32,
+      "output_report_bytes": 32,
+      "enumeration": "hid.enumerate(0x3A27,0xFFC1) 返回 IF2 为 0xFF60/0x61、input/output 32B；APP 描述符共 34 字节"
+    },
+    "definition": {
+      "file": "bridge_fw/tools/via/sk32_wireless_3a27_ffc1.json",
+      "vendor_id": "0x3A27",
+      "product_id": "0xFFC1",
+      "matrix": "2x3",
+      "layers": 4,
+      "prerequisite": "VIA 4 只连接其定义库已收录的 VID/PID；自定义 VID/PID 必须先把 v3 定义写入 VIA 本地定义库（definitions[vpid].v3 + definitionIndex.supportedVendorProductIdMap[vpid]），否则界面一直停在“正在搜索设备……”"
+    },
+    "handshake": {
+      "request": "01 00 ... 00 (GET_PROTOCOL_VERSION)",
+      "response": "01 00 0c ... 00 (protocol 0x000C)",
+      "followups": "0x02 value=4 固件版本、0x11 层数=4、0x12 键表分块读取 48B(4层x6键x2B)/每次12B、0x0c/0x0e 宏表大小与分块读取"
+    },
+    "remap": {
+      "action": "VIA 界面点击 L0(0,0)，在键码列表点 Q",
+      "wire": "05 00 00 00 00 14 00 ... (DYNAMIC_KEYMAP_SET_KEYCODE)",
+      "responder_log": "[via] DYNAMIC_KEYMAP_SET_KEYCODE L0 (0,0) <- 0x0014",
+      "ui_after": "L0(0,0) 显示 Q"
+    },
+    "host_write_semantics": "Chromium/WebHID sendReport(0, 32B) 首字节不被剥离，VIA 直连即可；hidapi 写路径仍会剥离首字节并补零，脚本必须写 b'\\x00'+32B 才能得到 32B 载荷",
+    "regression": {
+      "via_kb_sim_selftest": "SUMMARY 请求=7 写=2 FAIL=0",
+      "sk32sim_selftest": "178 通过 / 0 失败（离线协议与压力，非真实无线链路）"
+    },
+    "not_verified": "未接真实键盘固件；未验证 BLE 侧 VIA；未验证 VIA 键码宏写入落盘与掉电保存"
   }
 }

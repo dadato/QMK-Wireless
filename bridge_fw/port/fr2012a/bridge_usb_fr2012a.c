@@ -211,12 +211,15 @@ static bool usb_ready(void)
     return !s_usb_suspended && usbdev_get_device_configuration_num() != 0u;
 }
 
-/* 主循环向 endpoint（EP3/EP4）最多提交 queue 的一个固定 64B 槽；返回无。
+/* 主循环向 endpoint（EP3/EP4）最多提交 queue 的一个槽；返回无。
+ * EP3 是 32B VIA 报表，其余（EP4 桥帧）按 64B 缓冲发送。
  * 仅 FIFO 接受后出队，未就绪或端点忙不改动队列。 */
 static void usb_queue_drain(fr_usb_queue_t *queue, uint8_t endpoint)
 {
+    uint8_t len = (endpoint == ENDPOINT_3) ? 32u : FR_USB_RAW_SIZE;
+
     if (usb_ready() && queue->count != 0u &&
-        usb_hid_try_send(endpoint, queue->data[queue->head], FR_USB_RAW_SIZE)) {
+        usb_hid_try_send(endpoint, queue->data[queue->head], len)) {
         queue->head = (uint8_t)((queue->head + 1u) % FR_USB_RAW_QUEUE);
         queue->count--;
     }
