@@ -229,18 +229,41 @@ static bool ble_init(void)
                           BLE_REMOTE_SERVICE_SAVE_ADDR, 4, true);
     memset(&param, 0, sizeof(param));
     param.mitm = false;
+    /*
+     * 关闭 LE Secure Connections，走传统配对（Just Works）。
+     * 打开 SC 时 Windows 能一路走到 DHKEY_CHECK，却在绑定落盘阶段
+     * 由主机回 Pairing Failed(0x08)，协议栈报 pair failed(hl code):0x78；
+     * 传统配对下 Windows 可正常完成绑定并生成 HOGP 子设备。
+     * 与厂商 ble_hid_kbd_mice 参考实现（ble_secure_conn=false）一致。
+     */
     param.ble_secure_conn = false;
     param.io_cap = GAP_IO_CAP_NO_INPUT_NO_OUTPUT;
     param.pair_init_mode = GAP_PAIRING_MODE_WAIT_FOR_REQ;
     param.bond_auth = true;
     param.password = 0;
     gap_security_param_init(&param);
+    /*
+     * 由应用接管配对应答，声明不分发身份密钥（IRK）。
+     * 三个通道共用同一份本地 IRK（协议栈密钥区只有一份），若每个通道都把它
+     * 分发给主机，Windows 会以 BTHUSB Event 35「正在分发已被其他已配对设备
+     * 使用的 IRK」为由拒绝第二个身份，表现为主机回 Pairing Failed(0x08)、
+     * 协议栈报 pair failed(hl code):0x78。
+     * 本设备用公共地址广播，主机不需要 IRK 解析私有地址，故干脆不分发；
+     * 加密密钥仍由 bond_auth 负责，回连不受影响。
+     */
+    gap_user_pairing_rsp_enable(true);
 
     /*
      * 在第一次广播之前做，这样从第一帧起
      * GATT 名称和广播载荷就是一致的。
      */
     load_device_name();
+
+    /*
+     * 声明成 HID 键盘，主机在发现阶段就能拿到正确的外观值，
+     * 不必等 GATT 发现完再猜设备类别。
+     */
+    gap_set_dev_appearance(GAP_APPEARE_HID_KEYBOARD);
 
     if (bond_store_load_ble_ids(&ble_vid, &ble_pid)) {
         dis_set_pnp_id(ble_vid, ble_pid);

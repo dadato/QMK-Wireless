@@ -143,6 +143,8 @@ typedef struct {
     /* 持久化标志与延迟动作（对应旧版 g_sys.need_save_idx / need_reset）。 */
     bool need_save_config;              /*!< 需要把配置写回 Flash */
     bool need_reset;                    /*!< 需要在当前动作结束后软复位 */
+    bool reset_announced;               /*!< 已进入复位预告期：非 RESET 命令一律拒绝 */
+    uint32_t reset_at_ms;               /*!< 预告期结束、允许软复位的时刻，单位 ms */
     uint8_t save_fail_count;            /*!< 连续写 Flash 失败次数，用于退避 */
     uint32_t conn_param_update_at_ms;   /*!< 计划发起连接参数更新的时刻，单位 ms */
 

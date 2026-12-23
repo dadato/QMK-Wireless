@@ -241,7 +241,9 @@
     var seq = this.nextSeq();
     var key = F.TYPE.COMMAND + ':' + seq;
     var lastErr = null;
-    for (var attempt = 0; attempt <= retries; attempt++) {
+    var attempt = 0;
+    var transient = 0;
+    while (attempt <= retries) {
       if (attempt) { this.statsRetries++; }
       var p = this._waitReply(key, timeoutMs); p.catch(function () {});
       try {
@@ -259,8 +261,19 @@
         return fr;
       } catch (e) {
         lastErr = e;
-        if (e instanceof F.BridgeError) { throw e; }
+        if (e instanceof F.BridgeError) {
+          if (e.code !== 6 && e.code !== 7) { throw e; }
+          /* BUSY(6)/LINK_UNAVAILABLE(7) 是协议里明确「可重试」的码：
+             模组受理软复位后会先预告一段时间，这期间命令都会被拒，
+             直接抛错会把「正在重启」误报成失败。用原序号重试穿过复位黑窗。 */
+          if (transient >= 8) { throw e; }
+          transient++;
+          this.log('WARN', F.cmdName(cmd) + ' 被拒（' + F.errCodeName(e.code) + '），重试第 ' + transient + ' 次');
+          await sleep(300);
+          continue;
+        }
         this.log('WARN', F.cmdName(cmd) + ' seq=' + seq + ' 第 ' + (attempt + 1) + ' 次无应答');
+        attempt++;
       }
     }
     throw lastErr || new F.BridgeTimeout('请求失败');

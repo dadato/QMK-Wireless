@@ -7,7 +7,23 @@ from . import proto
 class BridgeClient:
     def __init__(self, link):
         self.link = link
-    def get_status(self):
+    def request(self, command, params=b"", timeout=0.5, total_timeout=8.0):
+        """发命令并等 ACK；模组软复位期间会回 LINK_UNAVAILABLE(或干脆不响应)，自动重试。
+
+        复位前模组会先「预告」，这期间命令一定拿不到 ACK，所以只能靠重试穿过黑窗。
+        """
+        end = time.monotonic() + total_timeout
+        while True:
+            try:
+                return self.link.request(command, params, timeout=timeout)
+            except BridgeError as exc:
+                if exc.code != proto.ERR_LINK_UNAVAILABLE or time.monotonic() >= end:
+                    raise
+            except BridgeTimeout:
+                if time.monotonic() >= end:
+                    raise
+            time.sleep(0.1)
+    def get_status(self, total_timeout=8.0):
         # 先移除旧周期状态，避免把发送前的状态当作查询结果。
         deferred = []
         while not self.link.events.empty():
@@ -16,16 +32,27 @@ class BridgeClient:
                 deferred.append(frame)
         for frame in deferred:
             self.link.events.put(frame)
-        self.link.request(proto.CMD_GET_STATUS)
+        self.request(proto.CMD_GET_STATUS, total_timeout=total_timeout)
         return proto.parse_status(self.link.wait_event(proto.TYPE_STATUS).payload)
+    def wait_ready(self, timeout=8.0):
+        """等模组真正醒来：软复位期间命令会回 LINK_UNAVAILABLE 或没有 ACK。
+
+        只有「命令拿到 ACK」才算就绪——复位前推上来的周期 STATUS 是旧值，不可信。
+        """
+        return self.get_status(timeout)
+
     def set_mode(self, mode):
         if mode not in proto.MODE_NAMES:
             raise ValueError("模式必须0 BLE / 1 DONGLE / 2 USB")
-        return self.link.request(proto.CMD_SET_MODE, bytes((mode,)))
+        try:
+            self.request(proto.CMD_SET_MODE, bytes((mode,)), total_timeout=0.6)
+        except (BridgeTimeout, BridgeError):
+            pass  # 切换模式会触发软复位，ACK 可能正好被复位吞掉；靠就绪探测兜底
+        return self.wait_ready()
     def set_channel(self, channel):
         if channel not in range(3):
             raise ValueError("BLE槽必须0..2")
-        return self.link.request(proto.CMD_SET_CHANNEL, bytes((channel,)))
+        return self.request(proto.CMD_SET_CHANNEL, bytes((channel,)))
     def reconnect(self):
         return self.link.request(proto.CMD_RECONNECT)
     def pair(self):

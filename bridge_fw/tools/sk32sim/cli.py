@@ -15,7 +15,7 @@ def main():
     sub.add_parser("info")
     sub.add_parser("monitor")
     run = sub.add_parser("run")
-    run.add_argument("scenario", choices=["smoke"])
+    run.add_argument("scenario", choices=["smoke", "mode_switch_channel"])
     cmd = sub.add_parser("cmd")
     cmd.add_argument("name", choices=["get_status", "set_mode", "set_channel", "reconnect", "pair", "clear_bonding", "reset", "set_offline", "set_battery", "config_battery_sample", "set_battery_source", "get_battery_voltage", "get_build_time", "set_name", "set_usb_name", "set_usb_ids", "set_usb_manufacturer", "set_usb_auto_sync", "set_ble_ids", "set_ble_battery_report", "factory_reset", "set_ble_manufacturer", "set_ble_product_name", "rf_test_start", "rf_test_stop", "get_rf_test_status"])
     cmd.add_argument("params", nargs="*")
@@ -47,6 +47,8 @@ def main():
             except KeyboardInterrupt:
                 pass
         elif args.action == "run":
+            if args.scenario == "mode_switch_channel":
+                return scenarios.mode_switch_channel(client)
             return scenarios.smoke(client)
         elif args.action == "raw":
             client.raw(bytes.fromhex(args.hex))

@@ -963,7 +963,15 @@ void app_run(system_context_t *ctx)
         if ((uint32_t)(now_ms - ctx->last_status_publish_ms) >=
             APP_STATUS_PUBLISH_INTERVAL_MS) {
             ctx->last_status_publish_ms = now_ms;
-            publish_status(ctx);
+                    /*
+             * 软复位已排队的这段时间不要再推 STATUS：
+             * 这一拍里的模式/通道还是复位前的旧值，主控收到会当成「已经就绪」，
+             * 于是把下一条命令正好发进复位空窗里丢掉。
+             * 停推之后主控只能靠「命令是否拿到 ACK」判断模块是否起来。
+             */
+            if (!ctx->link.need_reset) {
+                publish_status(ctx);
+            }
         }
 
         if (ctx->hal.wdt != NULL && ctx->hal.wdt->feed != NULL) {

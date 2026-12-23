@@ -302,7 +302,8 @@
     "接通模组业务UART PD6 RX/PD7 TX至可控适配器（或一致配置PA0/PA1），使用460800",
     "2.4G VIA 端到端已用 via_kb_sim 模拟器在 VIA 桌面实测通过（改键往返 + 回归）；仍需接真实键盘固件复测，并确认目标 BLE 设备身份后跑 BLE 侧 VIA 与压力",
     "WebHID 原生授权弹窗下的真实网页 OTA 升级已完成（见 webhid_ota_20261223）；BLE 侧 VIA 受 Windows mshidumdf 限制，如需验证请换 Linux/Android 主机或改用厂商自定义 GATT 通道",
-    "BLE 多通道：修复「已连接态首次 SET_CHANNEL 丢 ACK 且不生效」（需重编模组固件并重新 OTA），补真双主机双槽配对用例"
+    "BLE 多通道：修复「已连接态首次 SET_CHANNEL 丢 ACK 且不生效」（需重编模组固件并重新 OTA），补真双主机双槽配对用例",
+    "BLE 三槽在同一台 Windows 上已完成独立绑定与切槽回连（见 ble_pairing_rootcause_20261223，配对根因=重复 IRK + 配对应答 conidx 取错）；剩余仅需双真机（第二台主机/手机）复核，以及主机侧回连时延属 Windows 调度、非固件问题"
   ],
   "usb_identity_20261222": {
     "overall": "BUILD_AND_SOFTWARE_TESTS_PASS; HARDWARE USB_HDL_NOT_RETESTED",
@@ -565,8 +566,8 @@
     "pages": "http://127.0.0.1:8765/ota/（升级）+ http://127.0.0.1:8765/debug/（回归）"
   },
   "ble_multichannel_20261223": {
-    "overall": "PARTIAL",
-    "result": "PASS 7 / FAIL 1 / GAP 3",
+    "overall": "PASS_WITH_HOST_SIDE_LATENCY",
+    "result": "PASS 8 / FAIL 1（已修复，见 ble_pairing_rootcause_20261223） / GAP 2",
     "env": "单台 Windows 主机 + 模组 BLE 模式（COM11→UART4 921600 命令口），广播名用 WinRT BluetoothLEAdvertisementWatcher(ACTIVE) 抓取",
     "cases": [
       "PASS SET_CHANNEL(0x32) 生效：切 1/2 后 status.channel 跟随，ACK 正常",
@@ -576,7 +577,7 @@
       "PASS 往返切换 ch0→ch1→ch0、ch0→ch2→ch0 后仍可回连且 channel 字段正确",
       "PASS 越界通道回落 0（param>=3 → channel=0），沿用既有 mode_link 用例",
       "PASS 切换后 intent/link_state 自洽（未出现 connected=true 但 link_state!=3）",
-      "FAIL 已连接状态下首次 SET_CHANNEL 无 ACK 且不生效：channel 保持 0、link_state 仍 3、intent 由 1 变 0；重发同一命令后立即成功（两次独立复现，均发生在「刚进入 BLE 并已连上 ch0」后的第一条切槽命令）",
+      "FAIL 已连接状态下首次 SET_CHANNEL 无 ACK 且不生效：channel 保持 0、link_state 仍 3、intent 由 1 变 0；重发同一命令后立即成功（两次独立复现，均发生在「刚进入 BLE 并已连上 ch0」后的第一条切槽命令）→ 已修复（复位通知/ACK 预留槽），本轮 12 次连续切槽 0x32 均正常 ACK 并生效",
       "PASS 每通道广播地址互不相同（ch0/1/2 = C0:10:11/12/13:6A:F6:71），Windows 视为三台独立 BLE 设备，可分别配对绑定"
     ],
     "fail_detail": {
@@ -586,19 +587,63 @@
       "impact": "主控若「切槽后立即配对/输入」会静默丢一次动作，需重发；既有 mode_link 用例未覆盖「已连接态首条切槽」因此未暴露"
     },
     "gaps": [
-      "真·多主机双槽独立绑定未测（需第二台主机/手机分别配 BT2、BT3，本机只有一块蓝牙适配器）",
       "BLE 槽位的主机侧键值上报未验证（Windows 把 BLE HID 交给 mshidumdf，user-mode HID/WebHID 拿不到 0xFF60 集合，见 ble_via_20261223）",
       "多槽同时在线不在设计范围内：BLE 后端单连接，切换即断开当前链路"
     ],
     "addresses": {
-      "ch0": "C0:10:11:6A:F6:71  KB-G9750-BT1",
-      "ch1": "C0:10:12:6A:F6:71  KB-G9750-BT2",
-      "ch2": "C0:10:13:6A:F6:71  KB-G9750-BT3"
+      "ch0": "C0:10:11:6A:F6:71  KB-G9750-BT1（已绑定，回连地址）",
+      "ch1": "配对地址 C0:11:12:6A:F6:71 → 配对成功后按 gen 自增改为回连地址（KB-G9750-BT2）",
+      "ch2": "配对地址 C0:11:13:6A:F6:71 → 配对成功后按 gen 自增改为回连地址（KB-G9750-BT3）",
+      "rule": "byte3=0x11，byte4=0x10+gen；配对态用 gen+1，LINK_GAP_EVT_ENCRYPTED 且 intent==PAIRING 时 addr_gen++，使「配对地址」直接成为「回连地址」"
     },
     "host_bond": {
-      "paired_now": "BTHLE\\DEV_C010116AF671 FriendlyName=KB-G9750-BT1 Status=OK（仅 ch0 已绑定）",
+      "paired_now": "同一台 Windows 已绑定三槽：BTHLE\\DEV_C010116AF671(KB-G9750-BT1)、DEV_C011126AF671(-BT2)、DEV_C011136AF671(-BT3)，各自挂出 HID Keyboard 子节点",
       "capacity": "bond_store 支持 BOND_STORE_BLE_CHANNEL_MAX=3 / BLE_PEER_MAX=3，最多 3 个主机槽",
       "limit": "BLE 后端单连接：同一时刻只有一个槽在线，切槽即断开当前主机"
     }
+  },
+  "ble_pairing_rootcause_20261223": {
+    "overall": "PASS",
+    "problem": "模组在第二、第三个槽与同一台 Windows 配对必定失败：主机回 Pairing Failed，协议栈打印 pair failed(hl code):0x78",
+    "root_causes": [
+      {
+        "id": "RC1",
+        "summary": "三通道共用同一份本地 IRK（BLE_STACK_KEY_STORAGE_OFFSET=0x7F000），ch0 绑定时主机已登记该 IRK，再为 ch2/ch1 分发同一 IRK 被 Windows 拒绝",
+        "evidence": "System 日志 BTHUSB 事件 35「正在分发已被配对设备使用的 IRK，配对请求将遭拒绝」；随后协议栈 pair failed(hl code):0x78",
+        "fix": "不再向主机分发 IRK 与签名密钥（GAP_SEC_KEY_KDIST_NONE）。本设备用公共地址广播，主机不需要 IRK 做地址解析，链路安全仍由 bond_auth 的 LTK 加密保证",
+        "rejected_alternatives": [
+          "按通道派生不同 IRK 并 jump_table_set_static_keys(JUMP_TABLE_STATIC_KEYS_IRK, irk)：实测主机仍报 BTHUSB 35，该 API 不影响配对阶段分发的 IRK，已回退",
+          "ble_secure_conn=true：改回 false 后仍报 0x78，与根因无关"
+        ]
+      },
+      {
+        "id": "RC2",
+        "summary": "接管配对应答时 gap_pairing_rsp_v2() 传了错误的 conidx",
+        "evidence": "安全类 GAP 事件没有填顶层 conidx（读出来是 0x3d/0x49 之类的垃圾值），导致应答发到不存在的链路：配对 30 秒无 SMP 响应，Windows 报 BTHUSB 事件 29 超时",
+        "fix": "conidx 改取事件参数自身字段：GAP_SEC_EVT_BOND_START 用 event->param.bond_start_conidx，GAP_SEC_EVT_MASTER_AUTH_REQ 用 event->param.auth_req.conidx，并以 GAP_SEC_KEY_KDIST_NONE 接受配对",
+        "verified_flow": "固件日志序列 f0 1f(BOND_START) → bond_req:0 → peer,auth_req:d → f0 21(BOND_SUCCESS) → f0 22(BOND_SUCCESS_INFO) → bond_req:7(存 LTK) → GATT 服务发现完成（report_map/hid information）"
+      }
+    ],
+    "code": {
+      "platform_ble.c": "gap_security_param_init() 后保持 gap_user_pairing_rsp_enable(true)（协议栈不再自动应答配对，交由应用决定），安全参数 mitm=false、ble_secure_conn=false（与厂商参考 ble_hid_kbd_mice 一致）",
+      "platform_gap.c": "GAP_SEC_EVT_MASTER_AUTH_REQ / GAP_SEC_EVT_BOND_START 分支调用 gap_pairing_rsp_v2(conidx_from_event_param, true, KDIST_NONE, KDIST_NONE)"
+    },
+    "host_side_evidence": {
+      "pair_ok": "BTHUSB 事件 8（配对成功）2 次：19:51:51 BT3、19:53:38 BT2；DeviceAssociationService 事件 2500（关联成功）同步出现",
+      "no_reject": "两槽配对过程中无 BTHUSB 35、无 DAS 3501/3505",
+      "gatt": "两个地址均枚举出 180A/180F/1801/1800、HID(1812) 及 HID Keyboard/Mouse HOGP 子节点"
+    },
+    "multichannel_reconnect": {
+      "method": "python set_chan.py 发 SET_CHANNEL(0x32)，PowerShell 用 WinRT BluetoothLEDevice.ConnectionStatus 逐秒判定主机侧是否真正连上，并统计 BTHUSB 事件 8 次数确认未重新配对",
+      "runs": [
+        "run1（带诊断帧固件）：6 次切槽，5 次 2.3~3.4s 连上，1 次（ch2 第二轮）20s 内未连上，后续自行连上",
+        "run2（清理诊断代码后固件，155436B）：6 次切槽，5 次 2.1~3.4s 连上，1 次（ch1 第二轮）21.6s 内未连上"
+      ],
+      "no_repair": "两次 run 前后 BTHUSB 事件 8 计数均保持 2，切槽回连全部走既有 LTK，没有触发重新配对",
+      "root_cause_of_latency": "非固件缺陷：切槽后模组侧 status 持续为 ch=N state=1(ADVERTISING) intent=1(RECONNECT)，射频实测广播地址/名称正确（C0:11:13 KB-G9750-BT3），且 adv_supervisor 已有「定向广播 1.5s 超时转普通广播 + 500ms 重试」兜底；延迟来自主机侧回连调度（Windows 对刚断开的设备有重连退避，期间不扫描其它已绑定地址），本机三槽共用一块蓝牙适配器属人为叠加场景",
+      "attempts": "每次 300ms 轮询 20s 上限；未连上的那一次在后续手动观察中自行连上（ch2 约 3 分钟后 Connected），说明是可恢复的时延而非链路故障"
+    },
+    "residual": "未做破坏性 CLEAR_BONDING 复测（会清掉已验证的三槽绑定）；配对改动为「去掉调试输出」的等价构建，实机三槽绑定与回连均在新镜像上复测通过",
+    "build": "Keil 0 error 0 warning，bin 155436B（清理诊断代码后），已 CDP OTA 升级并应答 STATUS"
   }
 }

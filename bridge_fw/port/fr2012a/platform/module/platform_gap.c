@@ -207,6 +207,23 @@ static void gap_event_adapter(gap_event_t *event)
                      event->param.link_reject.status);
         break;
 
+    case GAP_SEC_EVT_MASTER_AUTH_REQ:
+    case GAP_SEC_EVT_BOND_START:
+        /*
+         * 应用接管配对应答（见 ble_init 里的 gap_user_pairing_rsp_enable）：
+         * 接受配对，但既不申请也不分发身份／签名密钥，只保留 bond_auth
+         * 控制的加密密钥。这样三个通道不会把同一份本地 IRK 发给主机，
+         * 主机才不会以「IRK 已被其他已配对设备使用」拒绝第二个通道。
+         * 注意 conidx 必须取事件参数里的那一份：协议栈没有填顶层 conidx。
+         */
+        gap_pairing_rsp_v2((event->type == GAP_SEC_EVT_BOND_START)
+                               ? event->param.bond_start_conidx
+                               : event->param.auth_req.conidx,
+                           true,
+                           (uint8_t)GAP_SEC_KEY_KDIST_NONE,
+                           (uint8_t)GAP_SEC_KEY_KDIST_NONE);
+        break;
+
     default:
         break;
     }

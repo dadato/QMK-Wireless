@@ -52,6 +52,12 @@
 #define LINK_ADV_SETTLE_MS        120u
 #define LINK_ADV_DIRECT_WINDOW_MS 1500u
 #define LINK_ADV_RETRY_MS         500u
+    /*
+     * 软复位预告期：模式切换受理后先「挂牌」这段时间，
+     * 期间除 RESET 外的命令一律回 LINK_UNAVAILABLE，
+     * 主控才有机会看到「正在重启」而不是把命令发进复位黑窗里丢掉。
+     */
+#define LINK_RESET_NOTICE_MS      300u
 
 static void pending_flush(link_context_t *ctx);
 static void battery_report_flush(link_context_t *ctx);
@@ -1082,6 +1088,15 @@ bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame
         return false;
     }
     command_id = frame->payload[0];
+        /*
+     * 已受理软复位就不要继续吃命令：
+     * 复位是异步的（先落盘、再等串口空闲），这时执行的命令会被随即到来的复位抹掉，
+     * 主控却已经收到 ACK —— 表现为「命令成功但没生效」。
+     * 这里统一回 LINK_UNAVAILABLE（可重试），让主控等复位完成后再发。
+     */
+    if (ctx->need_reset && command_id != PROTOCOL_V2_CMD_RESET) {
+        return false;
+    }
     if ((ctx->rf_test_active || ctx->rf_test_reset_pending) &&
         command_id != PROTOCOL_V2_CMD_RF_TEST_STOP &&
         command_id != PROTOCOL_V2_CMD_RF_TEST_GET_STATUS &&
@@ -1106,17 +1121,28 @@ bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame
                 (int)frame->payload_len);
 
     switch ((protocol_v2_command_id_t)command_id) {
-    case PROTOCOL_V2_CMD_SET_MODE:
+    case PROTOCOL_V2_CMD_SET_MODE: {
+        device_mode_t target_mode =
+            (param <= DEVICE_MODE_USB) ? (device_mode_t)param : DEVICE_MODE_BLE;
+        /*
+         * 模式没变就不再复位：软复位是异步的（先落盘、再等串口空闲），
+         * 期间主控看到的仍是旧链路状态，紧跟其后的命令会落进复位的空窗里丢掉。
+         * 需要强制重启时用 RESET(0x37)。
+         */
+        if (target_mode == ctx->device->mode && !ctx->need_reset) {
+            return true;
+        }
         (void)link_controller_release_all_reports(ctx);
         ctx->pending_head = 0u;
         ctx->pending_count = 0u;
         uart_link_clear_raw(&app_get_context()->uart_link);
-        ctx->device->mode = (param <= DEVICE_MODE_USB) ? (device_mode_t)param : DEVICE_MODE_BLE;
+        ctx->device->mode = target_mode;
         ctx->device->link_intent = LINK_INTENT_RECONNECT;
         ctx->need_save_config = true;
         ctx->need_reset = true;
         /* 保存和复位已受理，无需用即将废弃的后端重开广播。 */
         return true;
+    }
     case PROTOCOL_V2_CMD_SET_CHANNEL:
         diag_tag(ctx, 6u);
         (void)link_controller_release_all_reports(ctx);
@@ -2258,11 +2284,24 @@ void link_controller_tick(link_context_t *ctx, uint32_t now_ms)
      * save_config() 在成功时、或者在有界重试预算耗尽之后，
      * 都会清掉 need_save_config。
      */
-    if (ctx->need_reset && !ctx->need_save_config &&
-        !uart_link_is_busy(&app_get_context()->uart_link) &&
+    if (ctx->need_reset &&
         ctx->hal != NULL && ctx->hal->system != NULL &&
         ctx->hal->system->reset != NULL) {
-        ctx->need_reset = false;
-        ctx->hal->system->reset(0u);
+        /*
+         * 复位要先把「预告」打出去，不能一拿到空闲就重启：
+         * 复位前后串口会黑一段，主控若正好在这时发命令，帧就凭空消失
+         * （收到 ACK 的下一条命令却永远没有回应）。
+         * 预告期内 handle_command 只放行 RESET，其余回 LINK_UNAVAILABLE 让主控重试。
+         */
+        if (!ctx->reset_announced) {
+            ctx->reset_announced = true;
+            ctx->reset_at_ms = now_ms + LINK_RESET_NOTICE_MS;
+        } else if ((int32_t)(now_ms - ctx->reset_at_ms) >= 0 &&
+                   !ctx->need_save_config &&
+                   !uart_link_is_busy(&app_get_context()->uart_link)) {
+            ctx->need_reset = false;
+            ctx->reset_announced = false;
+            ctx->hal->system->reset(0u);
+        }
     }
 }
