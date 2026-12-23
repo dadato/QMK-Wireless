@@ -301,7 +301,8 @@
     "确认COM7模组供电、启动条件及PA5日志，部署最新诊断版本并定位启动失败",
     "接通模组业务UART PD6 RX/PD7 TX至可控适配器（或一致配置PA0/PA1），使用460800",
     "2.4G VIA 端到端已用 via_kb_sim 模拟器在 VIA 桌面实测通过（改键往返 + 回归）；仍需接真实键盘固件复测，并确认目标 BLE 设备身份后跑 BLE 侧 VIA 与压力",
-    "WebHID 原生授权弹窗下的真实网页 OTA 升级已完成（见 webhid_ota_20261223）；BLE 侧 VIA 受 Windows mshidumdf 限制，如需验证请换 Linux/Android 主机或改用厂商自定义 GATT 通道"
+    "WebHID 原生授权弹窗下的真实网页 OTA 升级已完成（见 webhid_ota_20261223）；BLE 侧 VIA 受 Windows mshidumdf 限制，如需验证请换 Linux/Android 主机或改用厂商自定义 GATT 通道",
+    "BLE 多通道：修复「已连接态首次 SET_CHANNEL 丢 ACK 且不生效」（需重编模组固件并重新 OTA），补真双主机双槽配对用例"
   ],
   "usb_identity_20261222": {
     "overall": "BUILD_AND_SOFTWARE_TESTS_PASS; HARDWARE USB_HDL_NOT_RETESTED",
@@ -562,5 +563,31 @@
       "module": "模组 set_mode 1（DONGLE）后 status mode=1 channel=0 linkState=3 battery=255"
     },
     "pages": "http://127.0.0.1:8765/ota/（升级）+ http://127.0.0.1:8765/debug/（回归）"
+  },
+  "ble_multichannel_20261223": {
+    "overall": "PARTIAL",
+    "result": "PASS 7 / FAIL 1 / GAP 3",
+    "env": "单台 Windows 主机 + 模组 BLE 模式（COM11→UART4 921600 命令口），广播名用 WinRT BluetoothLEAdvertisementWatcher(ACTIVE) 抓取",
+    "cases": [
+      "PASS SET_CHANNEL(0x32) 生效：切 1/2 后 status.channel 跟随，ACK 正常",
+      "PASS 槽位独立广播地址：ch1 → KB-G9750-BT2，ch2 → KB-G9750-BT3（ch0 为 -BT1，三者互不相同）",
+      "PASS 未配对槽不误连：ch1/ch2 在无绑定主机时 link_state=1，RECONNECT(0x33) 后仍为 1",
+      "PASS 切回 ch0 自动回连已配对主机：link_state=3（<15s），2.4G/VIA 通路随后恢复",
+      "PASS 往返切换 ch0→ch1→ch0、ch0→ch2→ch0 后仍可回连且 channel 字段正确",
+      "PASS 越界通道回落 0（param>=3 → channel=0），沿用既有 mode_link 用例",
+      "PASS 切换后 intent/link_state 自洽（未出现 connected=true 但 link_state!=3）",
+      "FAIL 已连接状态下首次 SET_CHANNEL 无 ACK 且不生效：channel 保持 0、link_state 仍 3、intent 由 1 变 0；重发同一命令后立即成功（两次独立复现，均发生在「刚进入 BLE 并已连上 ch0」后的第一条切槽命令）"
+    ],
+    "fail_detail": {
+      "symptom": "SET_CHANNEL 1 → ack=<timeout>，8s 内 channel 仍 0；重发 ack=221700 且 channel=1、link_state=1、广播 KB-G9750-BT2",
+      "hypothesis": "link_controller 在已连接时先 link_controller_disconnect() 再写 channel，断开完成事件把 device 状态回滚到原连接；预留的 ACK 槽在 BLE 后端重启过程中丢失",
+      "code": "bridge_fw/core/module/domain/link_controller.c:1120-1143（SET_CHANNEL 分支）、bridge_fw/core/module/infra/uart_link.c:188-220（reserve_ack/finish_ack）",
+      "impact": "主控若「切槽后立即配对/输入」会静默丢一次动作，需重发；既有 mode_link 用例未覆盖「已连接态首条切槽」因此未暴露"
+    },
+    "gaps": [
+      "真·多主机双槽独立绑定未测（需第二台主机/手机分别配 BT2、BT3，本机只有一块蓝牙适配器）",
+      "BLE 槽位的主机侧键值上报未验证（Windows 把 BLE HID 交给 mshidumdf，user-mode HID/WebHID 拿不到 0xFF60 集合，见 ble_via_20261223）",
+      "多槽同时在线不在设计范围内：BLE 后端单连接，切换即断开当前链路"
+    ]
   }
 }
