@@ -28,14 +28,15 @@
 
 | 信号 | 引脚 | 方向 | 说明 |
 | --- | --- | --- | --- |
-| UART0_RXD | PA0 | 输入 | 接 SK32 TX（桥数据面，复用号 0x04） |
-| UART0_TXD | PA1 | 输出 | 接 SK32 RX（复用号 0x04） |
+| UART1_RXD | PD6 | 输入 | 接 SK32 TX（桥数据面，复用号 0x05） |
+| UART1_TXD | PD7 | 输出 | 接 SK32 RX（桥数据面，复用号 0x05） |
+| ROM_UART | PA0/PA1 | 输入/输出 | 仅芯片 ROM 串口烧录（FREQCHIP_Download TX→PA0、RX→PA1），不接 SK32 |
 | WAKE | PB2 | 输出 | 高有效；唤醒主机/指示模组活动 |
 | nRESET | PB3 | 输入上拉 | 由 SK32 控制模组复位 |
 | DBG_TX | PA5 | 输出 | UART2_TXD（复用号 0x0B），仅日志发送 |
 
-> PA0/PA1 同时是 ROM 串口烧录口（FREQCHIP_Download TX→PA0、RX→PA1），
-> 烧录时需断开与 SK32 的连接。
+> PA0/PA1 仅用于 ROM 串口烧录，协议指令与 OTA 走 PD6/PD7（UART1）；两类引脚都在
+> `pin_map.h` 锁定，不能被 GPIO 配置表改作普通 IO。
 
 与 CH58x 版一致：无 MODE_SEL、LINK、BAT_ADC、CHRG_STAT 引脚；上电缺省 USB
 （射频关闭），模式由 SK32 经 `SET_MODE` 下发；电量/充电状态只由 `SET_BATTERY` 输入。
@@ -45,7 +46,7 @@
 | 信号 | 引脚 | 方向 | 说明 |
 | --- | --- | --- | --- |
 | USB_DP | PA4 | 双向 | USB 2.0 Full-Speed |
-| USB_DM | PA5 | 双向 | 与 DP 成对，需 `pmu_usb_pad_ctrl(1)` |
+| USB_DM | PA5 | 双向 | 与 DP 成对；需 `pmu_usb_pad_ctrl(false)` + PA4/PA5 复用 USB_DP/DM，并把 `0x5000003C` 设为 `0x000C5F09`（GPIO 代 USB PHY） |
 | LED_STAT | PB1 | 输出 | 链路指示（`port_gpio_set_link`） |
 | PAIR_KEY | PB0 | 输入上拉 | 预留（当前配对由命令触发） |
 | DBG_TX | PA1 | 输出 | UART0_TXD，仅日志发送 |
@@ -53,17 +54,20 @@
 USB 标识（可在运行时改）：`port/fr2012a/board/dongle/bridge_board.h` 里的
 `BRIDGE_USB_VID`/`BRIDGE_USB_PID`（默认 `0x3A27`/`0xFFC1`）只是 **NV 首次初始化的默认值**。
 
-SK32 通过桥协议下发后立即生效并重新枚举：
+模组通过 UART v3 下发后立即生效并重枚举：
 
 | 命令 | 作用 | 实现 |
 | --- | --- | --- |
-| `CMD_SET_USB_ID (0x20)` | 改 idVendor/idProduct，2B+2B LE | 改写设备描述符偏移 8/10 → 拉低/拉高 D+ 上拉重枚举 |
-| `CMD_SET_NAME (0x1F)` target=USB | 改产品名字符串 | 重建 UTF-16LE 字符串描述符 → 重枚举 |
+| `SET_USB_IDS (0x45)` | 改 idVendor/idProduct，VID/PID 各 2B LE | 改写设备描述符偏移 8/10 → PA4/PA5 切 GPIO 输出低 200ms 后恢复 USB 复用并重枚举 |
+| `SET_USB_NAME (0x44)` | 改产品名字符串（1..21 可打印 ASCII） | 重建 UTF-16LE 字符串描述符 → 重枚举 |
+| `SET_USB_MANUFACTURER (0x4F)` | 改厂商名字符串（1..21 可打印 ASCII） | 重建厂商描述符 → 重枚举 |
+| `SET_USB_AUTO_SYNC (0x50)` | 模组配对/连接后是否自动下发上述三项，默认开 | 模组侧持久化并自动同步缓存 |
 
-两条命令都由 core 先写入 NV（掉电保持），再调用 `port_set_usb_ids` / `port_set_name`。
-厂商 USB 栈本身没有运行时改 ID 的例程，但它用 `usbdev_get_dev_desc()` /
-`usbdev_get_string_Product()` 注册描述符指针——本端口就是借助该入口替换成可写缓冲，
-因此不需要改厂商 `usb/usb_hid_user.c` 里的常量描述符。
+命令由接收器先写入 NV（掉电保持），再调用 `port_set_usb_ids` / `port_set_name` /
+`bridge_usb_fr2012a_set_manufacturer`。GPIO 复用 USB 仅切 `USB_IO_PS0` 不会让主机看到断开，
+因此重枚举通过 PA4/PA5 短暂切回 GPIO 输出低电平实现。
+厂商 USB 栈用 `usbdev_get_dev_desc()` / `usbdev_get_string_Product()` 注册描述符指针，
+本端口替换成可写缓冲，因此不需要改厂商 `usb/usb_hid_user.c` 里的常量描述符。
 
 ## 4. 时钟 / 内存 / Flash 分区
 
@@ -84,8 +88,9 @@ SK32 通过桥协议下发后立即生效并重新枚举：
 | `BRIDGE_RADIO_BLE` | HOGP 直连主机（HID 报表 notify） | 同左（`hid_service.c`，8B 键盘 / 2B 多媒体 / 4B 鼠标） |
 | `BRIDGE_RADIO_2G4` | 厂商 2.4G RF_PHY 私有用例 | **低延迟 BLE 私有链路**（服务 0xFFF0，模组侧广播、接收器扫描连接） |
 
-私有链路下行帧（接收器 → 模组）：`[0x01][LED]`、`[0x02][host_power]`。
-上行帧（模组 → 接收器）：直接是 HID 报文本体（长度即类型）。
+私有链路（服务 0xFFF0 / RX 0xFFF1 / TX 0xFFF2）承载 protocol_v2 帧（`D3 91 03 TYPE SEQ LEN PAYLOAD CRC32_LE`）：
+接收器 → 模组经 FFF1 写：`HID_OUTPUT(0x25)` LED、`RAW(0x27)` VIA 32B、`COMMAND(0x22)` USB 配置、`ACK(0x23)`；
+模组 → 接收器经 FFF2 通知：`STATUS(0x20)`、`HID_INPUT(0x21)`、`RAW(0x27)`、`ACK(0x23)`。
 
 ### 5.1 为什么不是厂商私有 2.4G
 
@@ -152,8 +157,9 @@ make images   CHIP=fr2012a       # v1 无常驻 BOOT：只构建 App
 - 无 BLE 多主机（`port_ble_slots` / `port_radio_connect_profile` 未实现）。
 - 无 2.4G 定频/诊断（`port_radio_test_mode` / `port_radio_diag` 返回 `UNSUPPORTED`）。
 - **无私有 2.4G 物理层**：`BRIDGE_RADIO_2G4` 由低延迟 BLE 链路承载（见 5.1）。
-- 接收器 USB 报表沿用厂商描述符：8B 键盘报文在送入 EP2 前转换为 RID 8 的 15B NKRO 位图；
-  多媒体为 RID 2、系统控制为 RID 1；鼠标未实现（与 CH58x BLE 通路一致）。
+- 接收器 USB HID：4B 鼠标→EP1；8B 6KRO 键盘转为 RID 8 的 17B NKRO→EP2；2B 多媒体→RID 2；
+  1B 系统控制→RID 1；EP3 为 64B 无 RID VIA/raw（OUT 32B 透传、IN 回传）；EP4 为桥响应通道。
+  LED 由键盘中断 OUT（EP2 OUT，RID 8 + 1B）或控制 SET_REPORT 接收后经 2.4G 下发模组。
 - 接收器断开后 1s 自动重新扫描；配对（`PAIR_START`）会清绑定并重新扫描/广播。
 
 ## 8. 待硬件验证项

@@ -60,6 +60,22 @@ static void forward(system_context_t *ctx, link_gap_event_id_t id,
     forward_addr(ctx, id, conidx, peer_address, 0u);
 }
 
+/* 断链/参数拒绝要把 SDK 的 reason/status 带上去，否则上层拿不到断链原因。 */
+static void forward_code(system_context_t *ctx, link_gap_event_id_t id,
+                         uint8_t conidx, uint8_t reason)
+{
+    link_gap_event_t event;
+
+    if (ctx == NULL || !ctx->is_initialized) {
+        return;
+    }
+    memset(&event, 0, sizeof(event));
+    event.id = id;
+    event.conidx = conidx;
+    event.reason = reason;
+    link_controller_on_gap_event(&ctx->link, &event);
+}
+
 static void gap_event_adapter(gap_event_t *event)
 {
     system_context_t *ctx = s_context;
@@ -74,7 +90,7 @@ static void gap_event_adapter(gap_event_t *event)
         break;
 
     case GAP_EVT_ALL_SVC_ADDED:
-                /*
+        /*
          * 两种原始模式都是在 GATT 就绪之后才开始广播。
          * 这也是 gap_start_advertising() 唯一会被真正执行的时刻，
          * 所以先把就绪标志抬起来：
@@ -103,8 +119,9 @@ static void gap_event_adapter(gap_event_t *event)
         break;
 
     case GAP_EVT_DISCONNECT:
-        forward(ctx, LINK_GAP_EVT_DISCONNECTED,
-                event->param.disconnect.conidx, NULL);
+        forward_code(ctx, LINK_GAP_EVT_DISCONNECTED,
+                     event->param.disconnect.conidx,
+                     event->param.disconnect.reason);
         break;
 
     case GAP_EVT_LINK_PARAM_UPDATE:
@@ -113,8 +130,9 @@ static void gap_event_adapter(gap_event_t *event)
         break;
 
     case GAP_EVT_LINK_PARAM_REJECT:
-        forward(ctx, LINK_GAP_EVT_PARAM_REJECTED,
-                event->param.link_reject.conidx, NULL);
+        forward_code(ctx, LINK_GAP_EVT_PARAM_REJECTED,
+                     event->param.link_reject.conidx,
+                     event->param.link_reject.status);
         break;
 
     default:

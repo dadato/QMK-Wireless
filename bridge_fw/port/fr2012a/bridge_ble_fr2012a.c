@@ -68,6 +68,8 @@ static bool     s_started;
 
 #if BRIDGE_BOARD_IS_DONGLE
 static uint32_t s_last_scan_ms;
+static bool     s_connecting;
+static uint32_t s_connect_start_ms;
 static uint8_t  s_client_id;
 static uint16_t s_mtu = 23u;
 static uint16_t s_rx_handle;
@@ -204,6 +206,7 @@ static void fr_scan_start(void)
     param.duration    = 0;          /* 持续扫描 */
 
     gap_start_scan(&param);
+    s_connecting = false;
     s_last_scan_ms = port_millis();
     LOG_I(BRIDGE_MOD_BLE, "scan start");
 }
@@ -343,6 +346,8 @@ static void fr_gap_evt_cb(gap_event_t *evt)
             uint16_t itvl = fr_itvl_min();
 
             gap_stop_scan();
+            s_connecting = true;
+            s_connect_start_ms = port_millis();
             gap_start_conn(&evt->param.adv_rpt->src_addr.addr,
                            evt->param.adv_rpt->src_addr.addr_type,
                            itvl, itvl, 0u, FR_LINK_TIMEOUT_UNITS);
@@ -350,7 +355,19 @@ static void fr_gap_evt_cb(gap_event_t *evt)
         }
         break;
 
+    case GAP_EVT_CONN_END:
+#if BRIDGE_BOARD_IS_DONGLE
+        /* 连接尝试结束但未建立链路（例如模组刚好进入深睡/断电），重新扫描。 */
+        if (s_conidx == FR_CONN_NONE) {
+            s_connecting = false;
+            s_last_scan_ms = port_millis() - 1000u;
+            LOG_I(BRIDGE_MOD_BLE, "conn end, rescan");
+        }
+#endif
+        break;
+
     case GAP_EVT_MASTER_CONNECT:
+        s_connecting = false;
         s_conidx = evt->param.master_connect.conidx;
         bridge_gatt_set_link(s_conidx, true);
         s_mtu = 23u;
@@ -370,6 +387,9 @@ static void fr_gap_evt_cb(gap_event_t *evt)
 #endif
 
     case GAP_EVT_DISCONNECT:
+#if BRIDGE_BOARD_IS_DONGLE
+        s_connecting = false;
+#endif
         if (evt->param.disconnect.conidx == s_conidx) {
             s_conidx = FR_CONN_NONE;
 #if BRIDGE_BOARD_IS_DONGLE
@@ -593,8 +613,9 @@ int bridge_fr_ble_send_raw(const uint8_t *payload, uint8_t len)
 
 int bridge_fr_ble_send_host_power(uint8_t state)
 {
-    (void)state;
-    return BRIDGE_ERR_UNSUPPORTED;
+    uint8_t payload = (uint8_t)(state != 0u ? 1u : 0u);
+
+    return fr_send_frame(FR_FRAME_HOST_POWER, &payload, 1u);
 }
 
 /* 把上报周期（ms）换算成 BLE 连接间隔；仅在链路已建立时下发参数更新 */
@@ -677,9 +698,21 @@ void bridge_fr_ble_poll(void)
         /* SDK明确提供有响应写请求，等待WRITE_REQ完成，不用计时器伪完成。 */
         gatt_client_write_req(wr);
     }
-    if (s_started && (s_conidx == FR_CONN_NONE) &&
-        ((port_millis() - s_last_scan_ms) >= 1000u)) {
-        fr_scan_start();
+    if (s_started && (s_conidx == FR_CONN_NONE)) {
+        uint32_t now_ms = port_millis();
+
+        if (!s_connecting) {
+            if ((now_ms - s_last_scan_ms) >= 1000u) {
+                fr_scan_start();
+            }
+        } else if ((now_ms - s_connect_start_ms) >= 3000u) {
+            /* 对端在连接过程中消失时，主动取消连接尝试并重新扫描，
+             * 避免 BLE 控制器卡在 connecting 状态后不再回连。 */
+            gap_stop_conn();
+            s_connecting = false;
+            s_last_scan_ms = now_ms - 1000u;
+            LOG_I(BRIDGE_MOD_BLE, "connect timeout, rescan");
+        }
     }
 #endif
 }

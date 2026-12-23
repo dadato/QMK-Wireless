@@ -99,7 +99,13 @@ void user_main(void)
 {
     pmu_sub_init();
     system_set_clock(5u);
+    system_regs->mdm_qspi_cfg.qspi_ref_128m_en = 1;
+    system_regs->mdm_qspi_cfg.qspi_ref_clk_sel = 1;
+    system_enable_internal_flash_q_read(0x01);
+    system_set_internal_flash_clock_div(0);
     __SYSTEM_GPIO_CLK_ENABLE();
+    /* 与 APP 启动一致：禁止 MCU 自动休眠，避免 UART1 空闲时丢整帧。 */
+    system_sleep_disable();
     (void)flash_init(FLASH_RD_TYPE_DUAL, FLASH_WR_TYPE_SINGLE);
     fr_boot_run();
 

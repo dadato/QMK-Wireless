@@ -246,10 +246,19 @@ int port_ble_slots(uint8_t out[5])
 
 int port_tunnel_send(uint8_t kind, const uint8_t *payload, uint8_t len)
 {
+#if BRIDGE_BOARD_IS_DONGLE
+    /* 接收器：主机 VIA Raw HID（EP3 OUT）经私有桥 RAW 帧发给模组，
+     * 模组再以 UART TYPE_RAW 透传给键盘主控。 */
+    if (kind != BRIDGE_TUNNEL_USB) {
+        return BRIDGE_ERR_UNSUPPORTED;
+    }
+    return bridge_fr_ble_send_raw(payload, len);
+#else
     (void)kind;
     (void)payload;
     (void)len;
     return BRIDGE_ERR_UNSUPPORTED;
+#endif
 }
 
 int port_set_name(uint8_t target, const uint8_t *name, uint8_t len)

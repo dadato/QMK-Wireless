@@ -34,13 +34,13 @@ extern "C" {
  * 而是两条会永久失去对芯片控制权的路：
  *   PC6 = SW_TCK，PC7 = SW_DIO → 调试口。改了就只剩「上电时序竞态」
  *                                 这一条恢复路径，没法再靠重新烧录救回。
- *   PA0/PA1 = 芯片自带 BOOT UART 烧录口，必须始终保留。
- *   模组与主控通信默认共用 UART0：PA0 = RX、PA1 = TX。
+ *   PA0/PA1 = 芯片自带 BOOT UART 烧录口，必须始终保留，仅用于 ROM 烧录。
+ *   模组与主控通信使用 UART1：PD6 = RX、PD7 = TX（功能号 0x05）。
  * 因为两者都会被拒掉，一张坏表最坏也只是弄坏某个功能，
  * 永远不会弄坏「通过同一条串口把它改回来」的能力。
  */
 #ifndef FR_UART_USE_PA01
-#define FR_UART_USE_PA01 1
+#define FR_UART_USE_PA01 0
 #endif
 #if FR_UART_USE_PA01
 #define FR_UART_PORT 0u

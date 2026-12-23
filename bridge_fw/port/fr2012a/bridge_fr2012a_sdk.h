@@ -31,6 +31,7 @@ void     sdk_dbg_uart_write(const uint8_t *d, uint16_t len);
 /* ---------------- GPIO ---------------- */
 void     sdk_gpio_out_init(char port, uint8_t pin, bool high);
 void     sdk_gpio_in_pullup(char port, uint8_t pin);
+
 void     sdk_gpio_write(char port, uint8_t pin, bool high);
 bool     sdk_gpio_read(char port, uint8_t pin);
 /* 把 UART0 的 RX/TX 引脚印到给定端口/引脚（板级头指定） */

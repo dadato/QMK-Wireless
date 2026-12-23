@@ -84,7 +84,7 @@ Makefile 仅包装 PowerShell，脚本等待 UV4 `-r` 重建并输出日志，�
 
 ### 模组 BOOT 升级流程
 
-- 指令口：默认 UART0 `PA0/PA1`（`FR_UART_USE_PA01=1`），921600 8N1；可选 PD6/PD7。ROM 烧录仍使用 115200。
+- 指令口：UART1 `PD6/PD7`（`FR_UART_USE_PA01=0`），921600 8N1；`PA0/PA1` 仅保留给芯片 ROM 烧录口（115200），不再承载桥协议。
 - 外层帧与 APP 指令一致：`D3 91 03 TYPE SEQ LEN PAYLOAD CRC32_LE`；请求 `TYPE=0x22`（`COMMAND`），载荷 `[cmd,param_len,params]`，应答 `TYPE=0x23`（`ACK`）载荷 `[0x22,seq,status]`。
 - `GET_STATUS(0x38)` 在 BOOT 中先回 ACK 再回 8B `STATUS`：`[mode=5, role=2, ver_major, ver_minor, ver_patch, chunk_max=56, app_valid, layout=1]`；APP 的 `GET_STATUS` 仍返回原 8B 应用状态，因此主机以首字节 `5` 识别 BOOT。
 - APP 中 `ENTER_BOOT(0x08)` 写入持久化 `REQUEST` 并等 ACK 发完后复位；BOOT 驻留。`FW_BEGIN(0x21)` 参数为 `total_len:u32 LE + crc32:u32 LE`（8B，与v3帧同一标准CRC32，覆盖4B对齐补齐后的完整镜像）；`FW_DATA(0x22)`、`FW_END(0x23)`、`FW_ABORT(0x24)` 与接收器命令号/状态码一致。FW_DATA 数据分片 4B 对齐，模组最大 56B，接收器 HID 最大 48B。BOOT 版本自 `0.3.0` 起使用 CRC32 镜像/元数据，旧 `0.2.0` CRC16 BOOT 会被 OTA 主机明确拒绝。

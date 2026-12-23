@@ -17,6 +17,7 @@
 #define FR_FRAME_RAW 0x27u
 #define FR_FRAME_LED 0x25u
 #define FR_FRAME_STATUS 0x20u
+#define FR_FRAME_HOST_POWER 0x2Bu
 
 static inline uint32_t bridge_fr_frame_crc(const uint8_t *data, uint8_t len)
 {

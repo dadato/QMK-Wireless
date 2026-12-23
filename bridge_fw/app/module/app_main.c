@@ -34,6 +34,24 @@ static system_context_t s_system;
 static bool s_stack_sleep_disabled = true;
 static bool s_enter_boot_pending;
 static uint32_t s_enter_boot_at_ms;
+static bool s_deep_sleep_pending;
+static uint32_t s_deep_sleep_at_ms;
+/* 深睡唤醒后 flash 命令通道失效，必须整机复位回干净状态（见 proj_main 说明）。 */
+static bool s_wake_reboot_pending;
+static uint32_t s_wake_reboot_at_ms;
+static bool s_host_power_valid;
+static uint8_t s_host_power_state;
+static bool s_host_power_pending;
+
+void app_on_host_power(uint8_t state)
+{
+    state = (uint8_t)(state != 0u ? 1u : 0u);
+    if (!s_host_power_valid || s_host_power_state != state) {
+        s_host_power_valid = true;
+        s_host_power_state = state;
+        s_host_power_pending = true;
+    }
+}
 
 system_context_t *app_get_context(void)
 {
@@ -337,6 +355,15 @@ static bool process_event_accepted(system_context_t *ctx, const app_event_t *eve
             s_enter_boot_pending = true;
             s_enter_boot_at_ms = ctx->hal.system->get_tick_ms();
             return true;
+        case PROTOCOL_V2_CMD_DEEP_SLEEP:
+            if (ctx->device.mode == DEVICE_MODE_USB ||
+                ctx->link.rf_test_active || ctx->link.rf_test_reset_pending ||
+                !link_controller_enter_deep_sleep(&ctx->link)) {
+                return false;
+            }
+            s_deep_sleep_pending = true;
+            s_deep_sleep_at_ms = ctx->hal.system->get_tick_ms();
+            return true;
         case PROTOCOL_V2_CMD_GET_STATUS:
             publish_status(ctx);
             return true;
@@ -532,6 +559,15 @@ static void app_emit_state_events(system_context_t *ctx)
             s_state_events.low_notified = true;
         }
     }
+
+    if (s_host_power_pending) {
+        event.event_id = PROTOCOL_V2_EVT_HOST_POWER_CHANGED;
+        event.param_len = 1u;
+        event.params[0] = s_host_power_state;
+        if (uart_link_send_event(&ctx->uart_link, &event)) {
+            s_host_power_pending = false;
+        }
+    }
 }
 
 static void publish_status(system_context_t *ctx)
@@ -679,11 +715,63 @@ void app_run(system_context_t *ctx)
         hal_uart_poll_tx_complete();
         uart_link_tick(&ctx->uart_link, now_ms);
         uart_link_poll(&ctx->uart_link); /* 解码与派发，接收走中断。 */
+        if (s_wake_reboot_pending) {
+            uint32_t waited = (uint32_t)(now_ms - s_wake_reboot_at_ms);
+
+            /* 等 WAKEUP/STATUS 发完再复位；极端情况下 200ms 兜底。 */
+            if (waited >= 200u ||
+                (waited >= 20u && !uart_link_is_busy(&ctx->uart_link))) {
+                fr_boot_reset();
+            }
+        }
         if (s_enter_boot_pending) {
             /* 等 ACK 发完再软复位，BOOT 依据持久化 REQUEST 驻留收包模式。 */
             if ((uint32_t)(now_ms - s_enter_boot_at_ms) >= 20u &&
                 !uart_link_is_busy(&ctx->uart_link)) {
                 fr_boot_reset();
+            }
+            if (ctx->hal.wdt != NULL && ctx->hal.wdt->feed != NULL) {
+                ctx->hal.wdt->feed();
+            }
+            run_stack_and_sleep();
+            continue;
+        }
+        if (s_deep_sleep_pending) {
+            /* 等 ACK 发完再进真正深睡；主控通过协议 UART RX 唤醒。 */
+            if ((uint32_t)(now_ms - s_deep_sleep_at_ms) >= 20u &&
+                !uart_link_is_busy(&ctx->uart_link)) {
+                protocol_v2_event_t event;
+                bool slept;
+
+                s_deep_sleep_pending = false;
+                                /*
+                 * 这两种情形对主控来说都是「模块已经醒了」，都必须回 EVENT_WAKEUP：
+                 *   1) 真睡下去并被 UART RX 唤醒；
+                 *   2) 协议栈还没排空、或主控的唤醒脉冲在入睡之前就到了，
+                 *      这一次根本没睡成 —— 模块本来就在运行，
+                 *      不回事件会让主控误以为它还睡着，只能反复补发脉冲。
+                 */
+                slept = platform_deep_sleep_enter();
+                now_ms = ctx->hal.system->get_tick_ms();
+                ctx->last_status_publish_ms = now_ms;
+                (void)link_controller_wake_from_deep_sleep(&ctx->link);
+                memset(&event, 0, sizeof(event));
+                event.event_id = PROTOCOL_V2_EVT_WAKEUP;
+                event.param_len = 1u;
+                event.params[0] = 0u;   /* 0 = UART RX 唤醒 */
+                (void)uart_link_send_event(&ctx->uart_link, &event);
+                publish_status(ctx);
+                if (slept) {
+                                        /*
+                     * 真睡过就必须复位：深睡唤醒后 SDK 的 flash 命令通道失效，
+                     * 协议栈在 ENC 完成时写 bond 会永久卡死（WDT 复位表现为
+                     * 「唤醒后约 5s 掉链、再二次回连」）。这里先让 WAKEUP/STATUS
+                     * 发完，再从 PMU WDT 整机复位，用干净状态重新回连。
+                     * 没睡成的那一路（脉冲早到）不碰 flash，可以继续跑。
+                     */
+                    s_wake_reboot_at_ms = now_ms;
+                    s_wake_reboot_pending = true;
+                }
             }
             if (ctx->hal.wdt != NULL && ctx->hal.wdt->feed != NULL) {
                 ctx->hal.wdt->feed();

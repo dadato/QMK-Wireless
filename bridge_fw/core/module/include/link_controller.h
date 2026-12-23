@@ -23,6 +23,8 @@ bool link_controller_start_advertising(link_context_t *ctx);
 bool link_controller_stop_advertising(link_context_t *ctx);
 bool link_controller_disconnect(link_context_t *ctx);
 bool link_controller_enter_usb_mode(link_context_t *ctx);
+bool link_controller_enter_deep_sleep(link_context_t *ctx);
+bool link_controller_wake_from_deep_sleep(link_context_t *ctx);
 void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *event);
 bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame_t *frame);
 bool link_controller_forward_usb_config(link_context_t *ctx, const protocol_v2_frame_t *frame);

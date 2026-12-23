@@ -72,7 +72,19 @@ static bool dongle_start_advertising(bool is_directed, bool is_pairing, uint16_t
     uint8_t adv_rsp_len;
     gap_adv_param_t adv_param;
 
-    (void)duration; /* 原版 SDK 调用里这个参数就是固定的 100 */
+    (void)is_directed;
+    (void)is_pairing;
+    (void)duration;
+
+    /*
+     * 协议栈还没准备好接受请求之前先拒绝掉：
+     * gap_start_advertising() 返回 void，在 GATT 服务注册完成之前
+     * 请求会被静默丢弃，而调用方却会以为设备已经在广播。
+     * GAP_EVT_ALL_SVC_ADDED 到达后会由 GAP 适配层重试一次。
+     */
+    if (!platform_services_ready()) {
+        return false;
+    }
 
     memset(&adv_param, 0, sizeof(adv_param));
     adv_param.adv_addr_type = GAP_ADDR_TYPE_PUBLIC;
@@ -80,26 +92,17 @@ static bool dongle_start_advertising(bool is_directed, bool is_pairing, uint16_t
     adv_param.adv_filt_policy = GAP_ADV_ALLOW_SCAN_ANY_CON_ANY;
     adv_param.adv_intv_min = 32;
     adv_param.adv_intv_max = 32;
+    /*
+     * 接收器是持续扫描 FFF0 的 central，只对带 FFF0 广播数据的
+     * 无定向广播发起连接；HDC_DIRECT 不带广播数据（且未绑定时
+     * 对端地址为全 0），接收器永远不会识别它。
+     * 因此配对与回连统一使用带 FFF0 的 UNDIRECT 广播，持续发送。
+     */
+    adv_param.adv_mode = GAP_ADV_MODE_UNDIRECT;
+    gap_set_advertising_param(&adv_param);
 
-    if (is_directed && !is_pairing) {
-        /* HDC_DIRECT 定向回连已存的 central，2 秒 × 29 次重试。 */
-        gap_mac_addr_t peer;
-        adv_param.adv_mode = GAP_ADV_MODE_HDC_DIRECT;
-        memset(&peer, 0, sizeof(peer));
-        if (s_dongle_bond.bonded) {
-            memcpy(peer.addr.addr, s_dongle_bond.peer_addr, 6u);
-            peer.addr_type = s_dongle_bond.addr_type;
-        }
-        memcpy(&adv_param.peer_mac_addr, &peer, sizeof(gap_mac_addr_t));
-        gap_set_advertising_param(&adv_param);
-        s_dongle_adv_retry_count = 0u;
-        os_timer_start(&s_dongle_adv_timer, DONGLE_ADV_RETRY_MS, 1);
-    } else {
-        /* UNDIRECT 配对：广播带 FFF0 服务 UUID 和设备名。 */
+    {
         const char name[] = DONGLE_DEVICE_NAME;
-        adv_param.adv_mode = GAP_ADV_MODE_UNDIRECT;
-        gap_set_advertising_param(&adv_param);
-
         adv_rsp_len = 0u;
         scan_rsp_data[adv_rsp_len++] = (uint8_t)(sizeof(name) - 1u + 1u);
         scan_rsp_data[adv_rsp_len++] = GAP_ADVTYPE_LOCAL_NAME_COMPLETE;
@@ -108,10 +111,10 @@ static bool dongle_start_advertising(bool is_directed, bool is_pairing, uint16_t
         scan_rsp_data[adv_rsp_len++] = 0x02;
         scan_rsp_data[adv_rsp_len++] = GAP_ADVTYPE_POWER_LEVEL;
         scan_rsp_data[adv_rsp_len++] = 0u;
-        gap_set_advertising_data(adv_data, sizeof(adv_data));
-        gap_set_advertising_rsp_data(scan_rsp_data, adv_rsp_len);
     }
-    gap_start_advertising(100);
+    gap_set_advertising_data(adv_data, sizeof(adv_data));
+    gap_set_advertising_rsp_data(scan_rsp_data, adv_rsp_len);
+    gap_start_advertising(0);
     return true;
 }
 

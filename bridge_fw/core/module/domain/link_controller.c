@@ -24,6 +24,17 @@
 #define LINK_CONN_LATENCY  0u
 #define LINK_CONN_TIMEOUT  300u
 
+/*
+ * 回连广播加固的三个时间常数：
+ *   SETTLE   —— 深睡刚退出时 RTC／事件调度才恢复，先让协议栈跑几毫秒再开广播；
+ *   DIRECT   —— 定向广播只发给已绑定的那台主机，若它当时没在扫就没人应答，
+ *               这个窗口过后换成带名称的普通广播，任何扫描端都能看到；
+ *   RETRY    —— 广播请求被后端拒绝或意外停下时的兜底重试间隔。
+ */
+#define LINK_ADV_SETTLE_MS        120u
+#define LINK_ADV_DIRECT_WINDOW_MS 1500u
+#define LINK_ADV_RETRY_MS         500u
+
 static void pending_flush(link_context_t *ctx);
 static void battery_report_flush(link_context_t *ctx);
 static void usb_sync_arm(link_context_t *ctx);
@@ -42,6 +53,18 @@ volatile uint8_t g_link_dbg_save_channel;  /* 交给 bond_store 的通道值 */
 volatile uint8_t g_link_dbg_adv_ok;        /* 后端接受的广播请求数 */
 volatile uint8_t g_link_dbg_adv_fail;      /* 后端拒绝的广播请求数 */
 volatile uint32_t g_link_pending_overflow;
+
+/* 断链原因与被谁清的加密标志，调试器从 RAM 读出来回查。 */
+volatile uint8_t g_link_dbg_disc_reason;
+volatile uint8_t g_link_dbg_disc_enc;
+volatile uint8_t g_link_dbg_disc_tag;
+
+/* 记录「谁可能去断链」，DISC 之后可回查最后一次的 tag。 */
+static void diag_tag(link_context_t *ctx, uint8_t tag)
+{
+    (void)ctx;
+    g_link_dbg_disc_tag = tag;
+}
 
 static void save_config(link_context_t *ctx)
 {
@@ -282,6 +305,7 @@ void link_controller_derive_ble_address(link_context_t *ctx, uint8_t out_address
 bool link_controller_start_advertising(link_context_t *ctx)
 {
     bool is_pairing;
+    bool is_directed;
 
     if (ctx == NULL || !ctx->is_initialized || ctx->device->mode == DEVICE_MODE_USB ||
         ctx->device->is_offline || ctx->device->link_state == LINK_STATE_OFFLINE ||
@@ -289,9 +313,10 @@ bool link_controller_start_advertising(link_context_t *ctx)
         return false;
     }
     is_pairing = (ctx->device->link_intent == LINK_INTENT_PAIRING);
-    RF_V2_DBG_I("[RF][LINK] start adv mode=%d channel=%d pairing=%d state=%d\r\n",
+    is_directed = !is_pairing && !ctx->adv_undirect;
+    RF_V2_DBG_I("[RF][LINK] start adv mode=%d channel=%d pairing=%d direct=%d state=%d\r\n",
                 (int)ctx->device->mode, (int)ctx->device->channel,
-                (int)is_pairing, (int)ctx->device->link_state);
+                (int)is_pairing, (int)is_directed, (int)ctx->device->link_state);
 
     if (ctx->device->mode == DEVICE_MODE_BLE) {
         uint8_t mac[6];
@@ -308,7 +333,7 @@ bool link_controller_start_advertising(link_context_t *ctx)
          * 原来先设状态，结果一次被拒的调用看起来像广播成功，
          * 主控侧测到的 link_state 是 ADVERTISING，空中却什么都没有。
          */
-        if (!ctx->ble->start_advertising(!is_pairing, is_pairing, 0u)) {
+        if (!ctx->ble->start_advertising(is_directed, is_pairing, 0u)) {
             g_link_dbg_adv_fail++;
             RF_V2_DBG_W("[RF][LINK] adv refused mode=%d channel=%d pairing=%d\r\n",
                         (int)ctx->device->mode, (int)ctx->device->channel,
@@ -317,6 +342,17 @@ bool link_controller_start_advertising(link_context_t *ctx)
         }
         g_link_dbg_adv_ok++;
         ctx->device->link_state = LINK_STATE_ADVERTISING;
+                /*
+         * 定向广播窗口从这一刻开始算：窗口内主控若正好在扫就秒连，
+         * 扫不到则由 adv_supervisor() 换成普通广播，不再干等主控重试。
+         */
+        if (ctx->hal != NULL && ctx->hal->system != NULL &&
+            ctx->hal->system->get_tick_ms != NULL) {
+            ctx->adv_undirect_at_ms = is_directed
+                                          ? (ctx->hal->system->get_tick_ms() +
+                                             LINK_ADV_DIRECT_WINDOW_MS)
+                                          : 0u;
+        }
         return true;
     }
 
@@ -344,6 +380,11 @@ bool link_controller_stop_advertising(link_context_t *ctx)
     if (ctx == NULL) {
         return false;
     }
+    /* 主动停广播（配对、换通道、切模式）时把加固状态清干净，
+     * 让下一次仍然从「定向广播」开始计时。 */
+    ctx->adv_start_pending = false;
+    ctx->adv_undirect = false;
+    ctx->adv_undirect_at_ms = 0u;
     if (ctx->device->link_state == LINK_STATE_ADVERTISING) {
         ctx->device->link_state = LINK_STATE_IDLE;
     }
@@ -379,12 +420,63 @@ bool link_controller_enter_usb_mode(link_context_t *ctx)
     if (ctx == NULL) {
         return false;
     }
+    diag_tag(ctx, 1u);
     (void)link_controller_release_all_reports(ctx);
     (void)link_controller_disconnect(ctx);
     (void)link_controller_stop_advertising(ctx);
     ctx->device->mode = DEVICE_MODE_USB;
     ctx->device->link_state = LINK_STATE_OFFLINE;
     ctx->is_link_encrypted = false;
+    return true;
+}
+
+/* 进入深度睡眠前停掉射频活动，避免协议栈在休眠期间仍有待处理事件。 */
+bool link_controller_enter_deep_sleep(link_context_t *ctx)
+{
+    if (ctx == NULL || ctx->device == NULL || ctx->device->mode == DEVICE_MODE_USB) {
+        return false;
+    }
+    diag_tag(ctx, 2u);
+    /* 先置离线再断链：GAP 断链事件是异步/同步回调的，
+     * is_offline 必须已经在位，否则回调会立刻重启广播并导致深睡条件失败。 */
+    ctx->device->is_offline = true;
+    (void)link_controller_release_all_reports(ctx);
+    (void)link_controller_disconnect(ctx);
+    (void)link_controller_stop_advertising(ctx);
+    ctx->device->link_state = LINK_STATE_OFFLINE;
+    ctx->is_link_encrypted = false;
+    ctx->adv_start_pending = false;
+    ctx->adv_undirect = false;
+    ctx->adv_undirect_at_ms = 0u;
+    return true;
+}
+
+/* 主控唤醒后恢复离线前状态：重新广播/回连已绑定主机。 */
+bool link_controller_wake_from_deep_sleep(link_context_t *ctx)
+{
+    if (ctx == NULL || ctx->device == NULL || ctx->device->mode == DEVICE_MODE_USB) {
+        return false;
+    }
+    ctx->device->is_offline = false;
+    if (ctx->device->link_state == LINK_STATE_OFFLINE) {
+        ctx->device->link_state = LINK_STATE_IDLE;
+    }
+    ctx->device->link_intent = LINK_INTENT_RECONNECT;
+    ctx->adv_undirect = false;
+        /*
+     * 不在这一刻直接开广播：深睡退出时 RTC 和协议栈事件调度刚刚恢复，
+     * 立刻下发广播参数容易让主控的第一次连接「连上就掉」，
+     * 表现就是唤醒后首次回连失败、要等主机自己重试一次才稳。
+     * 交给 link_controller_tick() 里的广播监督器延迟 LINK_ADV_SETTLE_MS 再开，
+     * 并且定向窗口过后自动退回普通广播。
+     */
+    ctx->adv_start_pending = true;
+    ctx->adv_start_at_ms = (ctx->hal != NULL && ctx->hal->system != NULL &&
+                            ctx->hal->system->get_tick_ms != NULL)
+                               ? (ctx->hal->system->get_tick_ms() + LINK_ADV_SETTLE_MS)
+                               : 0u;
+    ctx->adv_undirect_at_ms = 0u;
+    ctx->last_adv_retry_ms = ctx->adv_start_at_ms;
     return true;
 }
 
@@ -400,11 +492,16 @@ void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *e
                 (int)event->id, (int)event->conidx, (int)ctx->device->mode,
                 (int)ctx->device->link_state, (int)ctx->is_link_encrypted);
     switch (event->id) {
-    case LINK_GAP_EVT_ADVERTISING_END:
+    case LINK_GAP_EVT_ADVERTISING_END:                /*
+         * 连接建立时协议栈也会报 ADV_END（广播被连接终止）。
+         * 已连接时不能重启广播，否则会把 CONNECTED 覆盖回 ADVERTISING。
+         */
+        if (ctx->device->link_state == LINK_STATE_CONNECTED) {
+            break;
+        }
                 /*
          * B-06/D-05：保持广播。
-         * Dongle 即使 intent 为 NONE 也要继续定向广播
-         * （这正是旧代码里的那个 P0 缺陷）。
+         * Dongle 即使 intent 为 NONE 也要继续广播。
          */
         if (!ctx->device->is_offline && ctx->device->mode != DEVICE_MODE_USB &&
             !(ctx->device->mode == DEVICE_MODE_BLE &&
@@ -417,6 +514,7 @@ void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *e
         if (ctx->device->is_offline) {
             if (ctx->device->mode == DEVICE_MODE_BLE && ctx->ble != NULL &&
                 ctx->ble->disconnect != NULL) {
+                diag_tag(ctx, 10u);
                 (void)ctx->ble->disconnect(event->conidx);
             }
             break;
@@ -425,6 +523,10 @@ void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *e
         ctx->active_conidx = event->conidx;
         ctx->tx_credit = LINK_TX_CREDIT_DEFAULT;
         ctx->is_link_encrypted = false;
+        /* 连上了：下次断链重新从「定向广播」开始计时。 */
+        ctx->adv_start_pending = false;
+        ctx->adv_undirect = false;
+        ctx->adv_undirect_at_ms = 0u;
         if (ctx->device->mode == DEVICE_MODE_BLE && ctx->ble != NULL) {
             if (event->peer_address != NULL && ctx->ble->save_peer != NULL) {
                 (void)ctx->ble->save_peer(event->peer_address, event->peer_addr_type);
@@ -505,6 +607,8 @@ void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *e
         break;
 
     case LINK_GAP_EVT_DISCONNECTED:
+        g_link_dbg_disc_reason = event->reason;
+        g_link_dbg_disc_enc = ctx->is_link_encrypted ? 1u : 0u;
         ctx->is_link_encrypted = false;
         ctx->tx_credit = LINK_TX_CREDIT_DEFAULT;
         usb_sync_cancel(ctx);
@@ -512,6 +616,9 @@ void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *e
         ctx->pending_head = 0u;
         ctx->pending_count = 0u;
         uart_link_clear_raw(&app_get_context()->uart_link);
+        ctx->adv_start_pending = false;
+        ctx->adv_undirect = false;
+        ctx->adv_undirect_at_ms = 0u;
         if (ctx->device->is_offline) {
             ctx->device->link_state = LINK_STATE_OFFLINE;
             break;
@@ -534,7 +641,9 @@ void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *e
         break;
 
     case LINK_GAP_EVT_PARAM_UPDATED:
+        break;
     case LINK_GAP_EVT_PARAM_REJECTED:
+        break;
     default:
         break;
     }
@@ -682,6 +791,7 @@ static bool rf_test_start(link_context_t *ctx, uint8_t mode, uint8_t channel,
     now_ms = ctx->hal->system->get_tick_ms();
 
     /* 自动释放按键、断链、停广播并清空待发队列，再独占射频。 */
+    diag_tag(ctx, 5u);
     (void)link_controller_release_all_reports(ctx);
     ctx->pending_head = 0u;
     ctx->pending_count = 0u;
@@ -774,6 +884,7 @@ bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame
         /* 保存和复位已受理，无需用即将废弃的后端重开广播。 */
         return true;
     case PROTOCOL_V2_CMD_SET_CHANNEL:
+        diag_tag(ctx, 6u);
         (void)link_controller_release_all_reports(ctx);
         ctx->pending_head = 0u;
         ctx->pending_count = 0u;
@@ -797,6 +908,7 @@ bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame
         restart_adv = true;
         break;
     case PROTOCOL_V2_CMD_RECONNECT:
+        diag_tag(ctx, 7u);
         (void)link_controller_release_all_reports(ctx);
         (void)link_controller_disconnect(ctx);
         ctx->device->is_offline = false;
@@ -808,6 +920,7 @@ bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame
         restart_adv = true;
         break;
     case PROTOCOL_V2_CMD_PAIR:
+        diag_tag(ctx, 8u);
         (void)link_controller_release_all_reports(ctx);
         (void)link_controller_disconnect(ctx);
         ctx->device->is_offline = false;
@@ -840,6 +953,7 @@ bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame
         /* 保存和复位已受理，无需用即将废弃的后端重开广播。 */
         return true;
     case PROTOCOL_V2_CMD_SLEEP:
+        diag_tag(ctx, 3u);
                 /*
          * 睡眠／离线必须「停止」广播并断开当前链路，否则空中仍连着主机、
          * 软件状态却变成 OFFLINE，后续无法通过 SET_OFFLINE(0) 正常重连。
@@ -856,6 +970,7 @@ bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame
     case PROTOCOL_V2_CMD_SET_OFFLINE:
         (void)link_controller_release_all_reports(ctx);
         if (param != 0u) {
+            diag_tag(ctx, 4u);
             (void)link_controller_disconnect(ctx);
             (void)link_controller_stop_advertising(ctx);
             ctx->device->is_offline = true;
@@ -1591,6 +1706,58 @@ static void usb_config_tick(link_context_t *ctx, uint32_t now_ms)
     }
 }
 
+/*
+ * BLE 广播监督器。
+ *
+ * 深睡唤醒、异常断链之后，链路最怕的是「以为自己在广播，其实空中什么都没有」，
+ * 或者「一直在对着一台没在扫描的主机做定向广播」。
+ * 这里用三个时间点兜住这两种情况：
+ *   1) 唤醒后延迟一小会儿再开广播（等协议栈时钟恢复）；
+ *   2) 定向窗口内没人应答就换成带名称的普通广播；
+ *   3) 广播请求被拒绝时每 500ms 重试一次。
+ * DONGLE 侧有自己的扫描/定向重试节拍，不受这里影响。
+ */
+static void adv_supervisor(link_context_t *ctx, uint32_t now_ms)
+{
+    if (ctx->device->mode != DEVICE_MODE_BLE || ctx->device->is_offline ||
+        ctx->rf_test_active || ctx->rf_test_reset_pending ||
+        ctx->device->link_state == LINK_STATE_CONNECTED ||
+        ctx->device->link_state == LINK_STATE_OFFLINE) {
+        return;
+    }
+
+    if (ctx->adv_start_pending) {
+        if ((int32_t)(now_ms - ctx->adv_start_at_ms) < 0) {
+            return;
+        }
+        ctx->adv_start_pending = false;
+        ctx->last_adv_retry_ms = now_ms;
+        (void)link_controller_start_advertising(ctx);
+        return;
+    }
+
+    if (ctx->device->link_intent == LINK_INTENT_NONE) {
+        return;
+    }
+
+    if (!ctx->adv_undirect && ctx->adv_undirect_at_ms != 0u &&
+        (int32_t)(now_ms - ctx->adv_undirect_at_ms) >= 0) {
+        /* 定向广播没人应答：改用普通广播，让主控的扫描直接看到我们。 */
+        ctx->adv_undirect = true;
+        ctx->adv_undirect_at_ms = 0u;
+        ctx->last_adv_retry_ms = now_ms;
+        RF_V2_DBG_I("[RF][LINK] direct adv timeout -> undirected\r\n");
+        (void)link_controller_start_advertising(ctx);
+        return;
+    }
+
+    if (ctx->device->link_state != LINK_STATE_ADVERTISING &&
+        (uint32_t)(now_ms - ctx->last_adv_retry_ms) >= LINK_ADV_RETRY_MS) {
+        ctx->last_adv_retry_ms = now_ms;
+        (void)link_controller_start_advertising(ctx);
+    }
+}
+
 void link_controller_tick(link_context_t *ctx, uint32_t now_ms)
 {
     if (ctx == NULL || !ctx->is_initialized) {
@@ -1599,6 +1766,7 @@ void link_controller_tick(link_context_t *ctx, uint32_t now_ms)
     if (ctx->factory_reset_pending) {
         if (!uart_link_is_busy(&app_get_context()->uart_link)) {
             ctx->factory_reset_pending = false;
+            diag_tag(ctx, 9u);
             (void)link_controller_stop_advertising(ctx);
             (void)link_controller_disconnect(ctx);
             ctx->device->link_state = LINK_STATE_OFFLINE;
@@ -1640,6 +1808,7 @@ void link_controller_tick(link_context_t *ctx, uint32_t now_ms)
     save_config(ctx);
     pending_flush(ctx);
     battery_report_flush(ctx);
+    adv_supervisor(ctx, now_ms);
 
     /* 加密后延迟 3 秒再发连接参数更新请求。 */
     if (ctx->conn_param_update_at_ms != 0u) {

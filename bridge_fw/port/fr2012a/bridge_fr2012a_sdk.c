@@ -14,6 +14,7 @@
 #include "driver_uart_ex.h"
 #include "driver_flash.h"
 #include "driver_wdt.h"
+#include "driver_timer.h"
 #include "os_timer.h"
 #include "sys_utils.h"
 
@@ -38,12 +39,12 @@
 static enum_GPIOx_t gpio_port(char p);
 
 static volatile uint32_t s_ms;
-static os_timer_t        s_ms_timer;
 static bool              s_ms_timer_ready;
 
-static void ms_timer_cb(void *arg)
+/* Timer0 1ms 硬件节拍：os_timer 在接收器最小系统上只回调一次，不能作为时基。 */
+__attribute__((section("ram_code"))) void timer0_isr(void)
 {
-    (void)arg;
+    timer_int_clear(Timer0);
     s_ms++;
 }
 
@@ -63,12 +64,17 @@ void sdk_sys_init(void)
     system_sleep_disable();
 }
 
-/* 1ms 时基：必须等协议栈 os_timer 环境初始化之后再启动 */
+/* 1ms 时基：96MHz / 96000 = 1kHz，Timer0 硬件中断累加 s_ms */
 void sdk_tick_init(void)
 {
     if (!s_ms_timer_ready) {
-        os_timer_init(&s_ms_timer, ms_timer_cb, 0);
-        os_timer_start(&s_ms_timer, 1u, true);
+        __SYSTEM_TIMER_CLK_ENABLE();
+        timer_init(Timer0, 96000u - 1u, TIMER_DIV_NONE);
+        timer_start(Timer0);
+        timer_int_clear(Timer0);
+        NVIC_ClearPendingIRQ(TIMER0_IRQn);
+        NVIC_SetPriority(TIMER0_IRQn, 4);
+        NVIC_EnableIRQ(TIMER0_IRQn);
         s_ms_timer_ready = true;
     }
 }

@@ -86,7 +86,7 @@ void protocol_v2_decoder_reset(protocol_v2_decoder_t *decoder)
 
 static bool protocol_v2_is_known_type(uint8_t type)
 {
-    return type >= PROTOCOL_V2_TYPE_STATUS && type <= PROTOCOL_V2_TYPE_BUILD_TIME;
+    return type >= PROTOCOL_V2_TYPE_STATUS && type <= PROTOCOL_V2_TYPE_HOST_POWER;
 }
 
 protocol_v2_error_t protocol_v2_validate_command(const protocol_v2_frame_t *frame)
@@ -132,6 +132,7 @@ protocol_v2_error_t protocol_v2_validate_command(const protocol_v2_frame_t *fram
     case PROTOCOL_V2_CMD_RF_TEST_GET_STATUS:
     case PROTOCOL_V2_CMD_GET_BUILD_TIME:
     case PROTOCOL_V2_CMD_FACTORY_RESET:
+    case PROTOCOL_V2_CMD_DEEP_SLEEP:
         return len == 0u ? PROTOCOL_V2_ERR_OK : PROTOCOL_V2_ERR_BAD_LENGTH;
     case PROTOCOL_V2_CMD_SET_USB_NAME:
         if (len == 0u || len > PROTOCOL_V2_USB_NAME_MAX) {
@@ -214,6 +215,8 @@ static bool protocol_v2_payload_length_valid(const protocol_v2_frame_t *frame)
         return frame->payload_len == 9u;
     case PROTOCOL_V2_TYPE_BUILD_TIME:
         return frame->payload_len == 8u;
+    case PROTOCOL_V2_TYPE_HOST_POWER:
+        return frame->payload_len == 1u;
     case PROTOCOL_V2_TYPE_RAW:
         return frame->payload_len == PROTOCOL_V2_RAW_SIZE;
     default:

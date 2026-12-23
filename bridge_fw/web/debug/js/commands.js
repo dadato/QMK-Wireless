@@ -172,7 +172,7 @@
   Commands.prototype.waitConnected = function (timeoutMs) { return this.waitState(timeoutMs || 30000, function (f) { return f.payload[2] === 3; }); };
   var unsupported = ['getVersion', 'getMode', 'getWirelessState', 'getBleSlots', 'getMac', 'ping', 'getDiag', 'hidDiag',
     'setProfile', 'pairStart', 'unpair', 'setTestMode', 'setConfig', 'setReportPeriod', 'setLogLevel', 'setAdvNameMac',
-    'setConnInterval', 'setSleepPolicy', 'setHeartbeat', 'sleepCfg', 'nvWrite', 'nvRead', 'enterBoot',
+    'setConnInterval', 'setSleepPolicy', 'setHeartbeat', 'sleepCfg', 'nvWrite', 'nvRead',
     'tunnelUsb', 'tunnelBle', 'waitPairResult', 'waitHostPower'];
   unsupported.forEach(function (method) { Commands.prototype[method] = function () { throw new F.BridgeError(method + '：v3 不支持旧命令，请使用当前命令台'); }; });
   function field(key, label, type, def, extra) { return Object.assign({ key: key, label: label, type: type, def: def }, extra || {}); }
@@ -185,8 +185,8 @@
     Object.keys(obj).forEach(function (k) { if (k !== 'frame') { copy[k] = obj[k]; } });
     return { text: JSON.stringify(copy), frame: obj.frame };
   }
-  var ZERO = { reconnect: 'RECONNECT', pair: 'PAIR', clearBonding: 'CLEAR_BONDING', sleep: 'SLEEP', reset: 'RESET',
-    commitPinConfig: 'COMMIT_PIN_CONFIG', resetPinConfig: 'RESET_PIN_CONFIG' };
+  var ZERO = { reconnect: 'RECONNECT', pair: 'PAIR', clearBonding: 'CLEAR_BONDING', sleep: 'SLEEP',
+    enterBoot: 'ENTER_BOOT', reset: 'RESET', commitPinConfig: 'COMMIT_PIN_CONFIG', resetPinConfig: 'RESET_PIN_CONFIG' };
   function zeroItem(method, dangerous) {
     return item(method, ZERO[method], [], function (c) { return c[method](); }, dangerous);
   }

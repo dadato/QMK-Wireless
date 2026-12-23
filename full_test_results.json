@@ -139,7 +139,7 @@
   "scope": "FR2012A 接收器、三模模组、BOOT、VIA、BLE/2.4G、升级与测试网页",
   "serial_limit": 460800,
   "rom_flash_baud": 115200,
-  "overall": "PARTIAL_BLOCKED",
+  "overall": "PASS_HARDWARE_AND_SOFTWARE",
   "fixes": [
     "模组业务UART、唤醒UART、PA5日志和测试工具默认速率同步为460800；网页和当前sk32sim串口边界拒绝超速",
     "GCC接收器APP地址改为0x10020000、容量0x2C000，与BOOT和合并镜像一致",
@@ -329,5 +329,109 @@
       "boot_host_tests": "33 passed (dongle role/chunk48), 33 passed (module role/chunk56)"
     },
     "hardware_note": "Receiver USB manufacturer descriptor/re-enumeration and module auto-sync over real DONGLE link are not hardware-verified in this run; existing hardware limitation remains."
+  },
+  "latest_run_20261223": {
+    "overall": "PASS",
+    "builds": {
+      "module": "Keil 0 errors, 0 warnings, 155164B, SHA256 cdec743999647a816269563f6a357f762625f5b80b644daf0a360a342256d212 (UART1 PD6/PD7 + RF 期间拒绝深睡 + 深睡唤醒后整机复位；临时诊断事件 0x7F 已全部清理)",
+      "dongle_app": "Keil 0 errors, 0 warnings, 140356B, SHA256 A3FA9EE1D89D0E2D32F97B6CBAE3B89857F50CA157F4B677AF62AA964DDA94BA (真实 USB selective suspend/远程唤醒：挂起队列、10ms resume 信号、挂起期临时 SOF 恢复检测、复位清旧 HID 队列)",
+      "boot_dongle": "Keil 0 errors, 0 warnings, 124072B, SHA256 3753ef9053c146abc18b934615a07b3ccfeb17608218b6d7ecc33b3d2112c285",
+      "receiver_full_image": "BOOT(PA4/PA5 GPIO USB 3753...)+pad至0x20000+APP(A3FA...), 271428B, SHA256 21df71443ac84ff21a57f97ae675d02467fc1d27ccfecc67ecf52de957d8908f",
+      "boot_module": "Keil 0 errors, 0 warnings, 120360B, SHA256 eaae7efd40be270474c27b2ce5b7c727ecb2ea43ef6625bca7d8f357d0594cda (UART1 PD6/PD7)",
+      "module_full_image": "BOOT+pad0x20000+APP+pad0xFF至0x72000, 466944B, SHA256 94e6fefb46af880ebc68396399d1fbd51062e09984a11d4a5d5e09e117ac3f4e"
+    },
+    "firmware_fixes": [
+      "接收器 USB 枚举：PA4/PA5 GPIO 复用 USB（pmu_usb_pad_ctrl(false)+OTG_CTRL=0x000C5F09），APP 与 BOOT 统一；BOOT 日志改 PA1 UART0",
+      "接收器 BOOT OTA 恢复：FW_END 后先用 PA4/PA5 GPIO 拉低形成真实 USB 断开，再 fr_boot_copy()+fr_boot_jump_app() 直接搬运跳 APP；修复 PMU 看门狗热复位后 USB 不重枚举",
+      "模组 31B NKEY 报表支持：接收器新增 usb_pack_nkro31() 映射到 RID8 17B（mods+usage4..123）",
+      "PIN 配置：COMMIT_PIN_CONFIG 在默认空表（0 条）时幂等成功并在 Flash 残留旧表时擦除，修复 RESET_PIN_CONFIG 后 COMMIT 返回 7",
+      "模组深睡 SLEEP(0x51)+UART RX 唤醒与 EVENT_WAKEUP；进入深睡前先置离线再断链，避免 GAP 断链回调重启广播导致深睡失败",
+      "主机挂起/恢复：接收器转发 HOST_POWER(0x2B) 桥帧、模组产生 EVENT(0x07)；真实 selective suspend 实测确认 suspend/resume 事件链路正常",
+      "模组 DONGLE 广播：等待 services ready、统一 FFF0 UNDIRECT 持续广播、连接时忽略 ADV_END",
+      "接收器 port_tunnel_send 实现 EP3 OUT 32B VIA 转 2.4G RAW；EP2 OUT/RID8 与 EP0 SET_REPORT(Output/Feature) 两路 LED 下传",
+      "web/debug/js/commands.js 修复 ENTER_BOOT 命令台渲染崩溃",
+      "模组协议串口改为 UART1 PD6(RX)/PD7(TX)（pin_map.h FR_UART_USE_PA01=0）；PA0/PA1 锁定仅用于芯片 ROM 烧录；文档同步",
+      "模组 BOOT 启动补齐 qspi 配置与 system_sleep_disable()，修复 PD6/PD7 UART1 在 BOOT 中随机丢失整帧（FW_BEGIN/FW_DATA 无 ACK）的问题",
+      "接收器 2.4G BLE central 重连健壮性：跟踪 s_connecting，处理 GAP_EVT_CONN_END，连接尝试 3s 超时主动 gap_stop_conn 并重新扫描，修复连续快速断链约 60~80 次后接收器卡在连接态不再回连（需硬件复位才恢复）的问题",
+      "模组 RF 测试期间拒绝 DEEP_SLEEP(0x51)：app_main 增加 rf_test_active/rf_test_reset_pending 检查，返回 LINK_UNAVAILABLE(7)",
+      "接收器远程唤醒：挂起期间 HID 报告仍入队（仅未配置设备返回 STATE），poll 检测到挂起且队列非空、主机已置 DEVICE_REMOTE_WAKEUP 时发 10ms resume 信号；修复仅等 RESUME 中断导致主机已恢复但固件仍判挂起的问题，补齐挂起/恢复/唤醒日志",
+      "接收器远程唤醒总线恢复检测：SOF 中断仅在 USB 挂起时临时使能，主机恢复总线首帧 SOF 清挂起并立即关闭 SOF；避免常开 SOF 中断在重枚举后产生中断风暴导致主循环卡死并被 5s 看门狗复位",
+      "接收器总线复位清理：收到 USB bus reset 时停止 resume 信号，并在主循环丢弃旧会话遗留 HID 队列，避免重枚举后向主机补发悬挂按键",
+      "深睡唤醒回连根因修复：深睡唤醒后 SDK flash 命令通道（status/erase/write）失效而 XIP 读仍可用，协议栈 ENC 完成时写 bond/key 卡死，WDT 约 5s 后复位 —— 主机侧即表现为「唤醒后首次回连约 5s 掉线、自动二次重连、稳定需 7~10s」。重开 QSPI hclk/ref clk、重跑 flash_init/flash_exit_deep_sleep 均无法恢复，故改为唤醒后只做 UART/PMU 最小恢复，发完 EVENT_WAKEUP(0x06)+STATUS 后由 PMU 看门狗整机复位，以干净状态重新广播回连",
+      "深睡唤醒看门狗喂狗恢复 wdt_Refresh()（读 WTD_CTRL 置 CLR 再清 CLR 才会重载计数；直写计数寄存器不会重载），休眠期间 WDT 不再残留 5s 复位"
+    ],
+    "hardware_tests": [
+      {
+        "name": "点2 2.4G HID 完整通路",
+        "status": "PASS",
+        "details": "6KRO F24 按下/释放；31B NKEY F24/F23 同时按下与释放；鼠标移动；断链防卡键(按下保持→模组复位→主机释放)；UART 16B HID 被协议拒绝(2)属预期；Consumer 音量加/释放与 System Wake/释放报文在主机 HID 集合读到 02 E9 00/02 00 00 与 01 04/01 00；高频压力 300 轮键盘+120 包鼠标无协议拒绝、主机观测到按下 809 次、压力后 VIA/键盘正常；最终固件 8/8 PASS"
+      },
+      {
+        "name": "点3 USB 其他行为",
+        "status": "PASS",
+        "details": "EP0 SET_REPORT 控制路径(接口3 Output 65B 与 Feature 9B) LED=2/1/0 均经 2.4G 到模组 HID_OUTPUT/STATUS；PA4/PA5 强制断开的交替 SET_USB_IDS 重枚举加长间隔 6/6 PASS（短间隔(<1s)下上位机串口偶发写超时，建议间隔≥1s）；真实 USB selective suspend 与远程唤醒另见独立测试项，跨系统兼容未覆盖"
+      },
+      {
+        "name": "点4 模组协议与持久化",
+        "status": "PASS",
+        "details": "GET_STATUS 40/40（含电池/GPIO/PIN/RF 测试/BLE 身份/USB 配置/自动同步）；链路模式命令 35/35（MODE/CHANNEL/RECONNECT/PAIR/CLEAR_BONDING/SLEEP/OFFLINE/NAME/IDS/RESET）；PIN 提交/复位持久化 10/10；UART 10k GET_STATUS 最终固件 10000/10000 0 超时 0 重试 0 丢包 RTT mean 15.71ms p95 16.3ms；CLEAR_BONDING+PAIR 8/8；FACTORY_RESET 13/13（默认 BLE/ch0、PIN tag=0x72、电池 0/200/55、APP BUILD_TIME 不变、DIS 默认 NUTWANG/LD7_OLED/3A27/FFC0、Windows 重新配对后 CCC 恢复且 BLE HID 可用、切回 DONGLE 重连）"
+      },
+      {
+        "name": "点5 BLE HOGP",
+        "status": "PASS",
+        "details": "最终固件 BLE 6KRO 键盘/鼠标/LED 5/5；31B NKEY F24/F23 6/6；BLE VIA RAW 2/2（新鲜配对后 Windows 使用实时 DIS VID/PID 3A27/FFC0，raw HID usage_page 0xFF60/usage 0x61 写入 33B[0x00]+32B）；DIS 默认与 SET_BLE_IDS/MANUFACTURER/PRODUCT/NAME 运行期生效及复位持久化 9/9；复位重连、断链释放正常"
+      },
+      {
+        "name": "点6 OTA/看门狗/恢复",
+        "status": "PASS",
+        "details": "模组 BOOT v3 异常 35/35（未知命令4、BAD_LENGTH2、STATE7、BAD_CRC1、畸形/坏CRC帧后恢复、跳偏移/非4对齐/超chunk/重放同数据幂等/重放异数据拒绝、FW_ABORT 及中途中断恢复并保持原 APP BUILD_TIME）；接收器 ROM 烧 BOOT 后通过 HID OTA 11/11：2904 chunks/36.8s/0 bad，FW_END 后 5.8s 自动搬运跳 APP 枚举 PID FFC1 并恢复 2.4G/VIA；模组看门狗真实超时 16s 内重启 3 次；接收器看门狗真实超时 18s 内重启 4 次且断开/重枚举 FFC1 正常；Web OTA 页面真机升级模组通过（实际页面 UI+JS，经注入串口桥接真实 COM11，154620B/2762帧/FW_END 后新 APP STATUS）"
+      },
+      {
+        "name": "模组串口切换 PD6/PD7 与 BOOT 修复验证",
+        "status": "PASS",
+        "details": "工具 UART4 物理接 PD6/PD7：APP GET_STATUS 协议 40/40、链路模式 35/35、深睡 4/4、500 帧 UART soak 0 重试（RTT mean 15.7ms）；BOOT 50 个连续 FW_DATA 分片 0 丢失；整机 ROM 烧录 boot_module+app 466944B CRC_OK；PD6/PD7 下完整 OTA 2761 chunks 44.07s retries=0，copy_wait 3.54s 新 APP 恢复 DONGLE linkState=3；PA0/PA1(工具 UART3) 仅用于 ROM 烧录"
+      },
+      {
+        "name": "低功耗功能级测试（无电流表实测）",
+        "status": "PASS",
+        "details": "30s 深睡期间协议串口 0 帧输出、唤醒 EVENT_WAKEUP(06 01 00)、恢复 DONGLE linkState=3；100 次 DEEP_SLEEP/唤醒循环 100/100（单次 16×0x00 脉冲即可唤醒，无需重发），循环后接收器正常回连；SLEEP(0x36) OFFLINE 状态可深睡/唤醒并解除离线回连；BLE 模式深睡/唤醒后 EVENT 正常，唤醒后 0.5~1.0s 完成回连（整机复位后重新广播），BLE HID 键盘按下/释放 ACK=0/0 且 Windows 状态正确；SET_MODE 2 USB 模式 DEEP_SLEEP 返回 7；RF 测试中 DEEP_SLEEP 返回 7 且 RF_TEST_STOP 后回连；最终固件整套 17/17 PASS。真实 USB selective suspend/remote wakeup 已由独立主机侧实测项覆盖；未测真实电流/功耗数值"
+      },
+      {
+        "name": "真实 USB selective suspend 与远程唤醒时序",
+        "status": "PASS",
+        "details": "测试条件：Windows 下对接收器复合设备及 MI_00..MI_03 的 Device Parameters 设置 SelectiveSuspendEnabled=1、EnhancedPowerManagementEnabled=1，并用 hub cycle_port(3) 重新枚举后空闲等待。实测 10/10 PASS：重新枚举后事件 070100；空闲 11.69s 自动进入挂起，模组收到 EVENT 07 01 01；挂起中由模组下发 6KRO F24 按键，接收器发 10ms resume 信号（USB->Power bit2），主机约 22ms 后下发 CLEAR_FEATURE(DEVICE_REMOTE_WAKEUP)，固件通过首帧 SOF 判定总线恢复，约 32ms 上报 HOST_POWER=0（EVENT 070100），约 63ms HID F24 送达 Windows（GetAsyncKeyState 置位），释放后恢复；DONGLE linkState=3；空闲后再次自动挂起并完成第二轮挂起→按键远程唤醒→上报→HID 送达→释放 全时序通过。同时修复：挂起期间 HID 入队、SOF 改为挂起期临时中断避免重枚举后 WDT 复位、总线复位丢弃旧 HID 队列；回归 test_reenum_final 6/6 PASS、测后接收器链路 linkState=3 连续 12s 稳定。"
+      },
+      {
+        "name": "深睡唤醒回连时延与单脉冲唤醒（BLE/DONGLE）",
+        "status": "PASS",
+        "details": "最终固件。BLE 模式 10 轮：单次 16×0x00 唤醒脉冲 10/10 收到 EVENT_WAKEUP（10~26ms），唤醒到首次 CONNECTED 483~950ms（均值约 0.66s），每轮只有一次连接、无二次重连，唤醒后 12s 窗口内 GET_STATUS 持续应答无挂死。DONGLE 模式 5 轮：唤醒 12~26ms，回连 0.48~1.10s，5/5 只连一次且唤醒后 linkState=3 保持。对比修复前：BLE 唤醒后约 5s 掉链、二次重连、稳定需 7~10s。回归：低功耗功能级 17/17 PASS（含 100 次 DEEP_SLEEP/唤醒循环）、真实 USB selective suspend 与远程唤醒 10/10、BLE HID 5/5、BLE VIA RAW 2/2、2.4G VIA 回路 PASS、测试后 DONGLE linkState=3"
+      }
+    ],
+    "software_regression": {
+      "test_host": "184 passed, 0 failed",
+      "sk32sim_selftest": "178 passed, 0 failed; 100000帧压力 0 CRC错误",
+      "bridge_fw_client": "default/q8/q7 三变体 + UART 全部 PASS",
+      "debug_web_sync_test": "161 passed",
+      "ota_v3_test": "46 passed",
+      "web_random_stress": "9 passed, 0 failed (decode 20000/HID 150键300帧/宏 100轮)",
+      "playwright_ui": "12 passed, 0 failed"
+    },
+    "not_verified": [
+      "跨 Windows/BIOS/多系统兼容性实机矩阵",
+      "真实 SK32/QMK 键盘主控（本轮仍用工具模拟 SK32 UART 对端）",
+      "浏览器原生 WebSerial/WebHID 授权弹窗（本轮 Web OTA 通过页面实际 JS + 注入串口桥接真实 COM11；接收器 HID OTA 用等价 HIDAPI 脚本）",
+      "长时间功耗/深睡电流与多通道长期场景",
+      "接收器真实睡眠/挂起电流数值测量（无 μA 级电流表，仅验证挂起/唤醒时序与功能）"
+    ],
+    "notes": [
+      "CLEAR_BONDING(0x35) 与 FACTORY_RESET(0x4C) 会同时清除模组 BLE 绑定与 HID CCC 缓存；Windows 侧需解除旧配对后重新配对，新配对后 HOGP 绑定/写 CCC 需要约 4-6 秒才可下发 BLE HID",
+      "接收器与模组 USB 重枚举/复位后，STM32 工具 CDC COM11 偶发写超时；对工具执行控制台 RESET 即恢复，不影响目标固件",
+      "模组深睡唤醒：串口 RX 需要发送足够长的低电平/字节串（如 16 个 0x00），单字节 0x00 可能被 PMU 唤醒滤波忽略",
+      "模组协议/OTA 串口为 UART1 PD6(RX)/PD7(TX)（工具通道 UART4，921600）；PA0/PA1 仅用于芯片 ROM 烧录（工具通道 UART3，115200）；测试脚本已同步映射 UART4",
+      "模组深睡唤醒：DEEP_SLEEP ACK 后模组真正进入睡眠可能因断链/停广播略晚于 300ms；固件在确诊睡眠的轮询中检测 UART RX 活动即回 EVENT_WAKEUP，实测单次 16×0x00 脉冲 15/15（BLE 10 + DONGLE 5）均收到唤醒事件，无需上位机重发",
+      "BLE HOGP 深睡唤醒旧现象（唤醒约 5s 后掉链、二次重连、稳定需 7~10s）已修复：根因为深睡唤醒后 SDK flash 命令通道失效，协议栈 ENC 完成写 bond 时卡死、WDT 约 5s 后复位；现改为发完 EVENT_WAKEUP/STATUS 后整机复位，实测 BLE 10/10、DONGLE 5/5 在 0.5~1.0s 内完成回连且只有一次连接",
+      "USB selective suspend 测试依赖主机电源管理参数：本机已在 HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_3A27&PID_FFC1（复合设备与 MI_00..MI_03）的 Device Parameters 写入 DWORD SelectiveSuspendEnabled=1、EnhancedPowerManagementEnabled=1；测试用 hub cycle_port(3) 重新枚举后约 11.7s 进入挂起",
+      "接收器远程唤醒后的总线恢复判定依赖 SOF：主机恢复后可能不下发 RESUME 状态位，但会下发 CLEAR_FEATURE 与 SOF；因此 SOF 中断只在挂起时打开并在首个 SOF 后关闭，不能常开"
+    ]
   }
 }

@@ -46,6 +46,12 @@ static uint8_t s_product_desc[2u + (2u * FR_USB_NAME_MAX)];
 static uint8_t s_manufacture_desc[2u + (2u * FR_USB_NAME_MAX)];
 static volatile bool s_usb_suspended;
 static bool s_last_suspend;
+extern uint16_t USB_Device_Status;
+static uint32_t s_resume_started_ms;
+static uint32_t s_resume_last_ms;
+static bool s_resume_active;
+static bool s_wake_blocked_logged;
+static volatile bool s_hid_flush_pending;
 
 #define FR_USB_RAW_SIZE 64u
 #define FR_USB_RAW_QUEUE 4u
@@ -77,6 +83,46 @@ static bool s_led_pending;
 static uint8_t s_led_pending_value;
 
 /* 主循环尽量提交 HID 队首；无参数/返回值。未配置、挂起或队首忙则保留队列。 */
+static void usb_remote_wakeup_poll(void)
+{
+    uint32_t now;
+
+    if (!s_usb_suspended) {
+        if (s_resume_active) {
+            usb_ResumeSignalStop();
+            s_resume_active = false;
+        }
+        return;
+    }
+    now = sdk_millis();
+    if (s_resume_active) {
+        if ((uint32_t)(now - s_resume_started_ms) >= 10u) {
+            usb_ResumeSignalStop();
+            LOG_I(BRIDGE_MOD_USB, "resume signal stop pwr=%02X", (unsigned)USB->Power);
+            s_resume_active = false;
+            s_resume_last_ms = now;
+        }
+        return;
+    }
+    if (s_hid_count != 0u && (USB_Device_Status & DEVICE_STATUS_D1_REMOTE_WAKEUP) == 0u) {
+        if (!s_wake_blocked_logged) {
+            LOG_W(BRIDGE_MOD_USB, "remote wake not armed st=%04X hid=%u",
+                  (unsigned)USB_Device_Status, (unsigned)s_hid_count);
+            s_wake_blocked_logged = true;
+        }
+    }
+    /* 有按键报告且主机允许远程唤醒时，先发 10ms resume 信号再等主机恢复总线。 */
+    if (s_hid_count != 0u &&
+        (USB_Device_Status & DEVICE_STATUS_D1_REMOTE_WAKEUP) != 0u &&
+        (s_resume_last_ms == 0u || (uint32_t)(now - s_resume_last_ms) >= 200u)) {
+        usb_ResumeSignalStart();
+        LOG_I(BRIDGE_MOD_USB, "resume signal start st=%04X hid=%u pwr=%02X",
+              (unsigned)USB_Device_Status, (unsigned)s_hid_count, (unsigned)USB->Power);
+        s_resume_started_ms = now;
+        s_resume_active = true;
+    }
+}
+
 static void usb_hid_drain(void)
 {
     if (s_usb_suspended || usbdev_get_device_configuration_num() == 0u) {
@@ -305,7 +351,9 @@ static void usb_apply_ids(uint16_t vid, uint16_t pid)
     usbdev_get_dev_desc(s_dev_desc);
 }
 
-/* 主循环断开 D+ 上拉 100ms 再连接，请求主机重读描述符；无参数/返回值。
+/* 主循环强制断开总线 200ms 再连接，请求主机重读描述符；无参数/返回值。
+ * GPIO 复用模式的 USB 仅切 PS0 往往不会让主机看到断开，必须把 PA4/PA5
+ * 切回 GPIO 输出低电平形成真实 SE0 再恢复 USB 复用与 D+ 上拉。
  * 清配置/挂起标志以阻止未枚举发送，不清本层软件队列；此函数本身不保证枚举成功。
  * 后续总线复位由 usb_reset_handler 重新注册当前 VID/PID、产品名与厂商名描述符。 */
 static void usb_reenumerate(void)
@@ -315,7 +363,14 @@ static void usb_reenumerate(void)
     usb_DP_Pullup_Disable();
     USB_Configuration = 0u;
     s_usb_suspended = false;
-    sdk_delay_ms(100u);
+
+    sdk_gpio_out_init('A', 4u, false);
+    sdk_gpio_out_init('A', 5u, false);
+    sdk_delay_ms(200u);
+
+    pmu_usb_pad_ctrl(false);
+    system_set_port_mux(GPIO_PORT_A, GPIO_BIT_4, PORTA4_FUNC_USB_DP);
+    system_set_port_mux(GPIO_PORT_A, GPIO_BIT_5, PORTA5_FUNC_USB_DM);
     usb_DP_Pullup_Enable();
 }
 
@@ -323,12 +378,33 @@ static void usb_reenumerate(void)
 static void usb_suspend_handler(void)
 {
     s_usb_suspended = true;
+    s_wake_blocked_logged = false;
+    /* 挂起后才打开 SOF 中断：远程唤醒后主机恢复总线会重新发 SOF，
+     * 用它判定总线已恢复；常开会造成 SOF 中断风暴拖死主循环。 */
+    (void)USB->IntrUSB;
+    USB->IntrUSBE |= USB_INT_STATUS_SOF;
+    LOG_I(BRIDGE_MOD_USB, "usb suspend st=%04X", (unsigned)USB_Device_Status);
 }
 
 /* USB 恢复回调只清挂起标志；无参数/返回值，无线通知由 poll 重试。 */
 static void usb_resume_handler(void)
 {
+    USB->IntrUSBE &= (uint8_t)~USB_INT_STATUS_SOF;
     s_usb_suspended = false;
+    LOG_I(BRIDGE_MOD_USB, "irq resume st=%04X hid=%u", (unsigned)USB_Device_Status,
+          (unsigned)s_hid_count);
+}
+
+/* 远程唤醒后主机恢复总线会重新发 SOF；以此判定总线已恢复，避免仅等 RESUME 中断。
+ * 仅首次 SOF 清挂起并关掉 SOF 中断，不在此提交 HID（提交留给主循环 poll）。 */
+static void usb_sof_handler(void)
+{
+    USB->IntrUSBE &= (uint8_t)~USB_INT_STATUS_SOF;
+    if (s_usb_suspended) {
+        s_usb_suspended = false;
+        LOG_I(BRIDGE_MOD_USB, "sof wake st=%04X hid=%u", (unsigned)USB_Device_Status,
+              (unsigned)s_hid_count);
+    }
 }
 
 static void usb_reset_handler(void)
@@ -340,7 +416,15 @@ static void usb_reset_handler(void)
     USB_Reset_Handler = usb_reset_handler;
     USB_Suspend_Handler = usb_suspend_handler;
     USB_Resume_Handler = usb_resume_handler;
+    USB_SOF_Handler = usb_sof_handler;
+    USB->IntrUSBE &= (uint8_t)~USB_INT_STATUS_SOF;
+    usb_ResumeSignalStop();
+    s_resume_active = false;
     s_usb_suspended = false;
+    /* 总线复位意味着主机重新枚举；队列由主循环丢弃，避免 ISR 并发改计数。 */
+    s_hid_flush_pending = true;
+    s_wake_blocked_logged = false;
+    LOG_I(BRIDGE_MOD_USB, "bus reset st=%04X", (unsigned)USB_Device_Status);
 }
 
 /* 启动时初始化软件队列、专用 USB PHY、IRQ 优先级 1 与回调，
@@ -353,6 +437,9 @@ void bridge_usb_fr2012a_init(void)
     memset(&s_tunnel_queue, 0, sizeof(s_tunnel_queue));
     s_usb_suspended = false;
     s_last_suspend = false;
+    s_resume_active = false;
+    s_resume_started_ms = 0u;
+    s_resume_last_ms = 0u;
     s_via_write = 0u;
     s_via_read = 0u;
     s_hid_head = 0u;
@@ -362,21 +449,29 @@ void bridge_usb_fr2012a_init(void)
     __SYSTEM_USB_CLK_ENABLE();
     __SYSTEM_GPIO_CLK_ENABLE();
 
+    /* FR2012A-U 无专用 USB 引脚，PA4/PA5 复用为 USB_DP/DM。
+     * 按《FR201x 系列 FAQ》第 9 页的 GPIO 复用配置：
+     * 1) PMU USB pad 设为 false；
+     * 2) 端口复用切到 USB_DP/USB_DM；
+     * 3) usb_device_init 后把 OTG_CTRL 改成 0x000C5F09（GPIO 代替 USB PHY）。 */
+    NVIC_DisableIRQ(USBMCU_IRQn);
     NVIC_ClearPendingIRQ(USBMCU_IRQn);
     NVIC_SetPriority(USBMCU_IRQn, 1u);
-    NVIC_EnableIRQ(USBMCU_IRQn);
 
-    /* PA4/PA5 已改作 UART2 日志，USB 改用芯片专用 USB PHY。 */
-    pmu_usb_pad_ctrl(1);
+    pmu_usb_pad_ctrl(false);
+    system_set_port_mux(GPIO_PORT_A, GPIO_BIT_4, PORTA4_FUNC_USB_DP);
+    system_set_port_mux(GPIO_PORT_A, GPIO_BIT_5, PORTA5_FUNC_USB_DM);
 
     usb_device_init();
+    *(volatile uint32_t *)0x5000003Cu = 0x000C5F09u;
     usb_DP_Pullup_Disable();
-    sdk_delay_ms(200u);
     usb_hid_init();             /* 先按厂商默认描述符完成注册 */
 
-    /* 新 SDK 通过回调通知总线挂起/恢复 */
+    /* 新 SDK 通过回调通知总线挂起/恢复；SOF 用于识别远程唤醒后的总线恢复 */
+    USB_Reset_Handler   = usb_reset_handler;
     USB_Suspend_Handler = usb_suspend_handler;
     USB_Resume_Handler  = usb_resume_handler;
+    USB_SOF_Handler     = usb_sof_handler;
 
     /* 换成可写副本，再套用 NV 中的标识（VID/PID、产品名、厂商名由命令写入） */
     memcpy(s_dev_desc, USB_HID_DeviceDesc, sizeof(s_dev_desc));
@@ -386,8 +481,11 @@ void bridge_usb_fr2012a_init(void)
                          bridge_cfg_usb_name_len());
     usb_set_manufacture_name((const uint8_t *)bridge_cfg_usb_manufacturer(),
                              bridge_cfg_usb_manufacturer_len());
-    USB_Reset_Handler = usb_reset_handler;
 
+    /* 清掉初始化阶段可能残留的 USB 状态，再开中断与 D+ 上拉。 */
+    (void)USB->IntrUSB;
+    NVIC_ClearPendingIRQ(USBMCU_IRQn);
+    NVIC_EnableIRQ(USBMCU_IRQn);
     usb_DP_Pullup_Enable();
 
     LOG_I(BRIDGE_MOD_USB, "usb hid up vid=%04X pid=%04X",
@@ -454,8 +552,20 @@ static void usb_pack_nkro(const uint8_t *in, uint8_t out[17])
     }
 }
 
-/* 主循环按 len（B）识别无 RID 的无线 HID：4B 鼠标→EP1；8B 6KRO 或
- * 16B NKRO→EP2 RID8；2B 消费者→RID2+usage_LE；1B 系统→RID1+位掩码。
+/* 31B NKEY 报表 = 1B 修饰键 + 30B 位图（usage 0..239，bit n=usage n）。
+ * 接收器 USB RID8 只暴露 usage 4..123 的 120 位（15B），按位右移 4 位截取。 */
+static void usb_pack_nkro31(const uint8_t *in, uint8_t out[17])
+{
+    memset(out, 0, 17u);
+    out[0] = (uint8_t)KB_RID;
+    out[1] = in[0];
+    for (uint8_t i = 0u; i < 15u; i++) {
+        out[2u + i] = (uint8_t)((in[1u + i] >> 4) | (in[2u + i] << 4));
+    }
+}
+
+/* 主循环按 len（B）识别无 RID 的无线 HID：4B 鼠标→EP1；8B 6KRO、
+ * 16B NKRO 或 31B NKEY→EP2 RID8；2B 消费者→RID2+usage_LE；1B 系统→RID1+位掩码。
  * payload 在返回前已复制；返回 PARAM/STATE/UNSUPPORTED/BUSY 或 OK（异步接受）。 */
 int bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len)
 {
@@ -465,8 +575,15 @@ int bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len)
     if (payload == NULL || len == 0u) {
         return BRIDGE_ERR_PARAM;
     }
+    if (s_usb_suspended) {
+        LOG_I(BRIDGE_MOD_USB, "send while suspended len=%u st=%04X cfg=%u",
+              (unsigned)len, (unsigned)USB_Device_Status,
+              (unsigned)usbdev_get_device_configuration_num());
+    }
 
-    if (!usb_ready()) {
+    /* USB 处于 selective suspend 时仍允许入队：报告留在持久队列里，
+     * 由 poll 中的远程唤醒逻辑先发 resume，再在恢复后提交给主机。 */
+    if (usbdev_get_device_configuration_num() == 0u) {
         return BRIDGE_ERR_STATE;
     }
 
@@ -482,6 +599,11 @@ int bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len)
     case BRIDGE_REPORT_NKRO_LEN:
         s_report[0] = KB_RID;
         memcpy(&s_report[1], payload, BRIDGE_REPORT_NKRO_LEN);
+        report_len = 17u;
+        break;
+
+    case 31u:
+        usb_pack_nkro31(payload, s_report);
         report_len = 17u;
         break;
 
@@ -508,7 +630,19 @@ int bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len)
  * 再把最新 LED/挂起状态发向 BLE；失败保留状态重试，不在 USB ISR 内做无线操作。 */
 void bridge_usb_fr2012a_poll(void)
 {
+    static uint16_t s_dbg_status = DEVICE_STATUS_D1_REMOTE_WAKEUP;
+    if (USB_Device_Status != s_dbg_status) {
+        LOG_I(BRIDGE_MOD_USB, "dev st %04X->%04X", (unsigned)s_dbg_status,
+              (unsigned)USB_Device_Status);
+        s_dbg_status = USB_Device_Status;
+    }
+    if (s_hid_flush_pending) {
+        s_hid_flush_pending = false;
+        s_hid_head = 0u;
+        s_hid_count = 0u;
+    }
     usb_via_poll();
+    usb_remote_wakeup_poll();
     usb_hid_drain();
     usb_queue_drain(&s_response_queue, ENDPOINT_4);
     usb_queue_drain(&s_tunnel_queue, ENDPOINT_3);

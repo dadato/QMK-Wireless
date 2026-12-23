@@ -251,7 +251,20 @@ bool pin_config_set_table(const uint8_t *entries, uint8_t count)
 bool pin_config_commit(void)
 {
     if (s_count == 0u) {
-        return false;
+        /* 默认表没有额外 GPIO 条目：若 Flash 仍留有旧表则擦除，否则幂等成功，
+         * 让主控在 RESET_PIN_CONFIG 之后再次 COMMIT 不会收到失败。 */
+        pin_entry_t existing[PIN_MAP_MAX_ENTRIES];
+        uint8_t stored_count = 0u;
+
+        if (!bond_store_load_pin_table(existing, PIN_MAP_MAX_ENTRIES, &stored_count)) {
+            return true;
+        }
+        if (!bond_store_save_pin_table(s_table, 0u)) {
+            g_pin_dbg_commit_fail++;
+            return false;
+        }
+        g_pin_dbg_commit_ok++;
+        return true;
     }
     if (!bond_store_save_pin_table(s_table, s_count)) {
         g_pin_dbg_commit_fail++;

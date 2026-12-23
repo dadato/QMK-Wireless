@@ -103,6 +103,18 @@ typedef struct {
     uint32_t conn_param_update_at_ms;
 
         /*
+     * 广播加固（BLE 回连）：
+     *   adv_start_pending —— 深睡唤醒后先让协议栈沉降一小会儿再开广播；
+     *   adv_undirect      —— 定向广播迟迟没人应答时换成带名称的普通广播；
+     *   last_adv_retry_ms —— 广播请求被拒绝／意外停下时的兜底重试节拍。
+     */
+    bool adv_start_pending;
+    uint32_t adv_start_at_ms;
+    bool adv_undirect;
+    uint32_t adv_undirect_at_ms;
+    uint32_t last_adv_retry_ms;
+
+        /*
      * 有界的待发 HID 队列：链路忙或发送信用耗尽时报告先排队，
      * 在连接成功／发送完成时再冲出去。
      */

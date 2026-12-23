@@ -32,6 +32,13 @@ void platform_adapter_bind(system_context_t *ctx);
  */
 bool platform_services_ready(void);
 
+/*
+ * 进入 MCU 深度睡眠，主控通过协议 UART RX 唤醒后返回。
+ * 返回 true 表示确实进入并完成了一次睡眠；false 表示协议栈未在超时内空闲。
+ * 进入前会关闭看门狗，唤醒钩子中恢复时钟、UART 与看门狗。
+ */
+bool platform_deep_sleep_enter(void);
+
 #ifdef __cplusplus
 }
 #endif

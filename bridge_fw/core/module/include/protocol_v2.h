@@ -37,6 +37,7 @@ typedef enum {
     PROTOCOL_V2_TYPE_BATTERY_VOLTAGE = 0x28u,
     PROTOCOL_V2_TYPE_RF_TEST_STATUS  = 0x29u,
     PROTOCOL_V2_TYPE_BUILD_TIME      = 0x2Au,
+    PROTOCOL_V2_TYPE_HOST_POWER      = 0x2Bu,
 } protocol_v2_type_t;
 
 typedef enum {
@@ -83,6 +84,7 @@ typedef enum {
     PROTOCOL_V2_CMD_SET_BLE_PRODUCT_NAME = 0x4Eu,
     PROTOCOL_V2_CMD_SET_USB_MANUFACTURER = 0x4Fu,
     PROTOCOL_V2_CMD_SET_USB_AUTO_SYNC = 0x50u,
+    PROTOCOL_V2_CMD_DEEP_SLEEP         = 0x51u,
 } protocol_v2_command_id_t;
 
 #define PROTOCOL_V2_BATTERY_STATE_CHARGING 0x01u
@@ -99,6 +101,8 @@ typedef enum {
     PROTOCOL_V2_EVT_CHARGE_CHANGED     = 0x03u,
     PROTOCOL_V2_EVT_PROTOCOL_ERROR     = 0x04u,
     PROTOCOL_V2_EVT_USB_CONFIG_RESULT  = 0x05u,
+    PROTOCOL_V2_EVT_WAKEUP             = 0x06u,
+    PROTOCOL_V2_EVT_HOST_POWER_CHANGED = 0x07u,
 } protocol_v2_event_id_t;
 
 typedef struct {

@@ -15,7 +15,7 @@ HAL 接收中断 / TX DMA → uart_link 有界队列 → protocol_v2 编解码
 ```
 
 - UART：**921600 baud、8 数据位、1 停止位、无奇偶校验**；当前实现未配置 RTS/CTS 流控。
-- 默认 `FR_UART_USE_PA01=1`：**UART0，PA0=RX、PA1=TX**，与芯片 ROM 烧录口共用（ROM 烧录使用 115200），CPU 域、上拉、复用功能 4。若编译定义为 0，则 UART1，PD6=RX、PD7=TX，复用功能 5；以实际构建配置为准。
+- 当前模组使用 UART1：**PD6=RX、PD7=TX**（`FR_UART_USE_PA01=0`，复用功能 5，CPU 域、上拉）；`PA0/PA1` 仅保留给芯片 ROM 烧录口（115200），不承载桥协议。若编译定义为 1 才会切回 UART0 PA0/PA1（仅兼容旧测试接线）。
 - RX 开启 FIFO，中断阈值为至少 1 字节；中断排空 FIFO，将字节写入环缓冲，主循环再解码 / 分发，不采用定长 RX DMA。
 - TX 用 DMA Channel0 发完整帧，主循环处理 DMA 完成并等 UART 空闲；不是每字节阻塞发送。
 - [uart_context.h](../../core/module/include/uart_context.h)：RX 环缓冲 256 槽（保留一个空槽）；字节间隔超过 20 ms 重置解码，溢出时丢弃当前缓冲并复位解码。TX 队列 8 槽、独立 RAW 队列 8 条。

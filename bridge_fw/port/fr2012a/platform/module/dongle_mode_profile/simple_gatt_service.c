@@ -67,6 +67,9 @@ static bool sp_receive(const uint8_t *data, uint16_t length)
                                     frame.payload, PROTOCOL_V2_RAW_SIZE)) {
                 return false;
             }
+        } else if (frame.type == PROTOCOL_V2_TYPE_HOST_POWER &&
+                   frame.payload_len == 1u) {
+            app_on_host_power(frame.payload[0]);
         }
     }
     return true;

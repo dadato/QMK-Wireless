@@ -809,7 +809,9 @@ static void usb_hid_SetReport_Out(void)
     Endpoint_0_DataOut_Handler = NULL;
 
     if (count >= 1u) {
-        s_led_state   = buf[0];
+        /* 控制 SET_REPORT 有的主机带 RID 前缀、有的不带，统一提取 LED 字节。 */
+        uint8_t led = (count >= 2u && buf[0] == (uint8_t)KB_RID) ? buf[1] : buf[0];
+        s_led_state   = led;
         s_led_changed = 1u;
     }
 }
@@ -942,6 +944,15 @@ void usb_hid_Endpoints_Handler(uint8_t RxStatus, uint8_t TxStatus)
         }
         
         usb_read_fifo(ENDPOINT_2, lu8_Buffer, lu8_RxCount);
+
+        /* 主机键盘 LED 输出报表走中断 OUT（RID8 + 1B LED，部分主机省略 RID）。 */
+        if (lu8_RxCount >= 2u && lu8_Buffer[0] == (uint8_t)KB_RID) {
+            s_led_state = lu8_Buffer[1];
+            s_led_changed = 1u;
+        } else if (lu8_RxCount >= 1u && lu8_Buffer[0] != (uint8_t)KB_RID) {
+            s_led_state = lu8_Buffer[0];
+            s_led_changed = 1u;
+        }
 
         usb_Endpoints_FlushRxFIFO();
     }

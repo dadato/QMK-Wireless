@@ -33,7 +33,7 @@ void bridge_usb_fr2012a_receive(const uint8_t *data, uint16_t len);
 /* 主循环发送 payload，len 单位 B：鼠标4、6KRO键盘8、NKRO16、消费者2、系统1。
  * 返回 PARAM/UNSUPPORTED/STATE/BUSY 或 OK；数据返回前复制，可立即复用缓冲。 */
 /* HID按到达顺序复制进8槽持久队列，poll提交，满队列返回BUSY。
- * 挂起/未配置返回STATE；OK仅表示已接受，不能视作PC已收到。 */
+ * 未配置返回STATE；挂起时仍入队用于触发远程唤醒；OK仅表示已接受，不能视作PC已收到。 */
 int  bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len);
 
 /* PC bridge响应 -> EP4 IN，仅主循环调用；write接收完整编码帧，最大72B。

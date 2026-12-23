@@ -527,7 +527,13 @@ static bool hal_wdt_init(void)
     return true;
 }
 
-static void hal_wdt_feed(void) { wdt_Refresh(); }
+static void hal_wdt_feed(void)
+{
+    /* 只能用 wdt_Refresh()：它读 WTD_CTRL 后置 CLR 写回、延时、再清 CLR，
+     * 这一步才真正把计数重新装载；直接写计数寄存器（wdt_Set_Count）
+     * 不会重载，5 秒后照样触发复位。 */
+    wdt_Refresh();
+}
 
 static void hal_wdt_enable(void)
 {
@@ -542,7 +548,7 @@ static void hal_wdt_enable(void)
     }
 }
 
-static void hal_wdt_disable(void) { /* 驱动没有公开的关闭接口；空操作 */ }
+static void hal_wdt_disable(void) { wdt_Disable(); }
 
 /* -------------------------------- 系统 --------------------------------- */
 
