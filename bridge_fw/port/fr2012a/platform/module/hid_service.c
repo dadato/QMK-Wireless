@@ -155,11 +155,17 @@ static const gatt_attribute_t hid_raw_att_table[RAW_ATT_NB] = {
     [RAW_MAP_DECL_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_CHARACTER_UUID)}, GATT_PROP_READ, 0, NULL},
     [RAW_MAP_IDX] = {{UUID_SIZE_2, UUID16_ARR(REPORT_MAP_UUID)}, GATT_PROP_READ, sizeof(hid_raw_report_map), (uint8_t *)hid_raw_report_map},
     [RAW_IN_DECL_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_CHARACTER_UUID)}, GATT_PROP_READ, 0, NULL},
-    [RAW_IN_IDX] = {{UUID_SIZE_2, UUID16_ARR(REPORT_UUID)}, GATT_PROP_READ | GATT_PROP_NOTI | GATT_PROP_AUTHEN, HID_RAW_REPORT_SIZE, NULL},
+    /* Input/Output 报告不声明 AUTHEN，与 CH58x 参考实现
+       （hidReportRawInProps/hidReportRawOutProps）保持一致：
+       BLE 链路本身在绑定后即加密，额外要求认证只会让主机在加密刷新
+       窗口里的写/订阅被拒。 */
+    [RAW_IN_IDX] = {{UUID_SIZE_2, UUID16_ARR(REPORT_UUID)}, GATT_PROP_READ | GATT_PROP_NOTI, HID_RAW_REPORT_SIZE, NULL},
     [RAW_IN_REF_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_REPORT_REF_UUID)}, GATT_PROP_READ, 2, (uint8_t *)hid_raw_input_ref},
     [RAW_IN_CCC_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_CLIENT_CHAR_CFG_UUID)}, GATT_PROP_READ | GATT_PROP_WRITE, 2, NULL},
     [RAW_OUT_DECL_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_CHARACTER_UUID)}, GATT_PROP_READ, 0, NULL},
-    [RAW_OUT_IDX] = {{UUID_SIZE_2, UUID16_ARR(REPORT_UUID)}, GATT_PROP_READ | GATT_PROP_WRITE | GATT_PROP_AUTHEN, HID_RAW_REPORT_SIZE, NULL},
+    /* Output 报告按 CH58x 参考实现声明 READ|WRITE（该 SDK 里 write 位同时覆盖
+       Write Request 与 Write Command），主机两种写方式都能落地。 */
+    [RAW_OUT_IDX] = {{UUID_SIZE_2, UUID16_ARR(REPORT_UUID)}, GATT_PROP_READ | GATT_PROP_WRITE, HID_RAW_REPORT_SIZE, NULL},
     [RAW_OUT_REF_IDX] = {{UUID_SIZE_2, UUID16_ARR(GATT_REPORT_REF_UUID)}, GATT_PROP_READ, 2, (uint8_t *)hid_raw_output_ref},
 };
 
@@ -274,9 +280,21 @@ static uint16_t hid_raw_msg_handler(gatt_msg_t *p_msg)
         }
         break;
     case GATTC_MSG_WRITE_REQ:
-        if (p_msg->att_idx == RAW_OUT_IDX &&
-            p_msg->param.msg.msg_len == HID_RAW_REPORT_SIZE) {
-            if (!uart_link_send_raw(&app_get_context()->uart_link, data,
+        if (p_msg->att_idx == RAW_OUT_IDX) {
+            uint8_t n = (uint8_t)p_msg->param.msg.msg_len;
+            const uint8_t *payload = data;
+
+            /* 本报告的 Report ID 隐式为 0，HOGP 规定 ATT 值不含 ID 前缀；
+               但主机侧可能把 0x00 前缀一并写入（33B），只认 32B 时这类写会被
+               静默丢弃。两种长度都接受，剥掉前缀后与 32B 等价。 */
+            if (n == HID_RAW_REPORT_SIZE + 1u && payload[0] == 0u) {
+                ++payload;
+                --n;
+            }
+            if (n != HID_RAW_REPORT_SIZE) {
+                break;
+            }
+            if (!uart_link_send_raw(&app_get_context()->uart_link, payload,
                                     HID_RAW_REPORT_SIZE)) {
                 return ATT_ERR_INSUFF_RESOURCE;
             }

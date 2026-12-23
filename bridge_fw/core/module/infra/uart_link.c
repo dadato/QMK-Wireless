@@ -745,6 +745,9 @@ void uart_link_clear_raw(uart_link_context_t *ctx)
   * @retval  None
   * @note    入队失败即停止本轮搬运，未搬走的报文留在 RAW 队列里等下一拍；
   *          序号只在入队成功后自增，保证线程序号连续。
+  *          RAW 不可重传（主机的 VIA/RAW 请求丢了不会重发），因此按 ACK 级
+  *          优先级入队：只有 ACK 槽不可被挤占，其余 COMMAND/HID/EVENT/STATUS
+  *          槽都可让位，避免高频 EVENT 帧把 8 条 RAW 队列撑满后整批丢弃。
   */
 static void service_raw_queue(uart_link_context_t *ctx)
 {
@@ -753,7 +756,7 @@ static void service_raw_queue(uart_link_context_t *ctx)
     while (ctx->raw_count > 0u) {
         if (!protocol_v2_build_raw(ctx->seq, ctx->raw_queue[ctx->raw_head],
                                    PROTOCOL_V2_RAW_SIZE, &frame) ||
-            !enqueue_frame(ctx, &frame, UART_LINK_TX_PRIORITY_EVENT, false)) {
+            !enqueue_frame(ctx, &frame, UART_LINK_TX_PRIORITY_ACK, false)) {
             break;
         }
         ++ctx->seq;

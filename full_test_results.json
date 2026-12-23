@@ -545,7 +545,9 @@
       "DIS manufacturer=NUTWANG model=LD7_OLED，PnP ID 01 27 3a c0 ff 10 24，GAP 名 KB-G9750-BT1",
       "固件默认广播名 BOND_STORE_BLE_NAME_DEFAULT=\"KB-G9750\"，-BT1 后缀是既有行为（full_test_results.json:261 早已记录），非本轮缺陷"
     ],
-    "verified": "模组可切 BLE 并建立连接（link_state=3）；身份/PnP/GAP 名读取正常；断开后回到 DONGLE 模式可恢复 2.4G VIA"
+    "verified": "模组可切 BLE 并建立连接（link_state=3）；身份/PnP/GAP 名读取正常；断开后回到 DONGLE 模式可恢复 2.4G VIA",
+    "superseded_by": "ble_via_webhid_20261223",
+    "superseded_note": "本轮推翻原 BLOCKED 结论：mshidumdf 确实为 BLE HOGP 厂商集合建了 HID 接口，path 含 00001812、usage_page=0xFF60/usage=0x61、report id 0、IN/OUT 各 32B，WebHID 可打开并收发。原结论源于当时只按 usage_page 过滤路径、未命中该集合。"
   },
   "webhid_ota_20261223": {
     "overall": "PASS",
@@ -706,5 +708,75 @@
       "verify": "修复前：切回 BLE 后 3 分钟仍不回连、扫描无设备；修复后：切回 BLE 1.1s 内主机回连（同一台 Windows、同一槽位，DONGLE 侧 4.5s 连上接收器）"
     },
     "host_ack_note": "模组发出的 STATUS/HID/RAW 帧都需要主机回 TYPE_ACK(0x23)，否则 TX 槽一直被占，延迟复位（模式切换落盘）不会执行；本轮脚本已自动 ACK"
+  },
+  "ble_via_webhid_20261223": {
+    "overall": "PASS",
+    "goal": "对照 main 分支 CH582 平台的 BLE VIA 实现，解决 FR2012A 模组在蓝牙下 VIA 不通的问题并实测通过",
+    "env": {
+      "module": "FR2012A 模组 0x3A27/0xFFC0（BLE HOGP + USB），BLE 地址 C0:11:13:6A:F6:71（通道 2）",
+      "keyboard_side": "COM11（STM32 USB-UART 工具映射到模组业务 UART @921600）",
+      "via": "https://usevia.app（Chrome 独立 profile，WebHID 授权 3A27:FFC0）",
+      "definition": "sk32_ble_v3.json（name/vendorId/productId/matrix 1x7/layouts.keymap/lighting:\"none\"）"
+    },
+    "host_hid_interface": {
+      "usage_page": "0xFF60 (65376)",
+      "usage": "0x61 (97)",
+      "report_id": 0,
+      "report_size": "32B IN + 32B OUT",
+      "collections_seen_by_via": "65376:97",
+      "note": "与 main 分支 CH582 一致：两个 HID 服务实例（第一实例键盘/鼠标 report id 1/2/3/4/6，第二实例 vendor-only 隐式 id 0），多实例不是差异"
+    },
+    "root_causes": [
+      {
+        "layer": "firmware",
+        "file": "bridge_fw/port/fr2012a/platform/module/hid_service.c",
+        "problem": "RAW IN 特性带 AUTHEN，BLE 绑定后链路已加密，加密刷新窗口内主机的读/通知会被拒",
+        "fix": "RAW_IN_IDX 改为 GATT_PROP_READ | GATT_PROP_NOTI，与 CH58x hidReportRawInProps 对齐"
+      },
+      {
+        "layer": "firmware",
+        "file": "bridge_fw/port/fr2012a/platform/module/hid_service.c",
+        "problem": "RAW OUT 仅 WRITE，主机可能按 READ|WRITE|WRITE_NO_RSP 语义探测，属性不一致",
+        "fix": "RAW_OUT_IDX 改为 GATT_PROP_READ | GATT_PROP_WRITE，与 CH58x hidReportRawOutProps 对齐"
+      },
+      {
+        "layer": "firmware",
+        "file": "bridge_fw/port/fr2012a/platform/module/hid_service.c",
+        "problem": "部分主机会把隐式 report id 0 的前缀字节一并写入（33B），只接受 32B 时会静默丢弃整条请求",
+        "fix": "GATTC_MSG_WRITE_REQ 分支容错：n==33 且 payload[0]==0 时剥掉前缀后按 32B 处理"
+      },
+      {
+        "layer": "firmware",
+        "file": "bridge_fw/core/module/infra/uart_link.c",
+        "problem": "RAW 上行帧入队优先级为 EVENT，队列紧张时会被 STATUS/COMMAND 挤掉；RAW 不可重传，丢一帧就会让 VIA 的请求-响应序列错位",
+        "fix": "service_raw_queue() 改用 UART_LINK_TX_PRIORITY_ACK：只有 ACK 槽不可被挤占，其余槽都可让位"
+      },
+      {
+        "layer": "test_tool",
+        "file": "kb_uart_server.py（临时测试工具，不入库）",
+        "problem": "串口分帧在 buf.find(b\"\\xD3\\x91\") 失败时直接 clear，会把读缓冲末尾孤立的 0xD3（SOF 前半个字节）丢掉，连带整帧消失，此前观测到的 13%~20% 丢包全部来自这里",
+        "fix": "解析失败时保留末尾可能是半截 SOF 的 1 字节；修复后 via_echo_check.py 51/51 通过、0 失败"
+      }
+    ],
+    "checks": [
+      "PASS HID 直连（hidapi）往返：发 0E 02 14 1C → 回 0E 02 14 1C，offset≠0 的回显同样逐字节正确（4/4）",
+      "PASS 页面 WebHID 视角往返：sendReport(0,[0E,02,14,1C]) → inputreport 0E 02 14 1C，连续 3 次稳定一致",
+      "PASS VIA 协议面 51/51（via_echo_check.py）：协议版本 0x000D、层数 4、KEYCODES_VERSION=BCD 9、0x12 全量 56B、0x0E 宏 37 块、0x04/0x05 读写、越界与未知命令",
+      "PASS VIA 设备识别：顶部显示 \"SK32 WIRELESS BLE VIA\"，层 0/1/2/3 可选，键位图显示 7 键 A X C V A LCtl Enter",
+      "PASS VIA 初始化 0 错误：重新授权连接后错误徽标消失（此前 49 条 \"Receiving incorrect response for command\" 全部来自测试工具解析器丢帧期间）",
+      "PASS VIA 宏区全量读取：kb 侧 0x0E 累计 157 次（每轮 37 块，4 轮），crc_err 无记录，raw_in 221 / acked 5680",
+      "PASS VIA 页面视角双向读写：GET_KEYCODE=0x0004 → SET 0x0005 回显 \"05 00 00 00 00 05\" → 读回 0x0005 → 写回 0x0004 → 读回 0x0004",
+      "PASS 层切换交互：点层 1/2/3 键位图随之刷新（层 2 键位为空，与设备返回一致）"
+    ],
+    "known_limit": {
+      "item": "VIA 3 网页端「点击键位图改键」的 UI 手势未被自动化触发",
+      "detail": "CDP Input.dispatchMouseEvent（pointerType=mouse）、合成 PointerEvent、以及前置窗口后的真实 SetCursorPos+mouse_event 三种方式均已落到 canvas（页面侧确认收到 pointerdown/mousedown/pointerup @356,296），但键位未进入选中态；canvas 子树无事件监听（React root 委托），同页其它 DOM 控件（层切换、授权、错误面板）点击均正常",
+      "conclusion": "与 BLE 链路无关：同一页面 WebHID 的 GET/SET_KEYCODE 往返完全正常，键位数据已正确渲染；判断为 VIA 3 键位图在非人手交互下的命中判定差异，建议人手点选复核一次"
+    },
+    "artifacts": {
+      "via_screenshot": "VIA 配置界面截图（设备名/层/7 键 keymap/键码面板）",
+      "kb_counters": "{\"raw_in\": 221, \"acked\": 5680, \"cmds\": {\"0x1\":15,\"0x2\":11,\"0x11\":3,\"0x12\":14,\"0xc\":5,\"0xd\":6,\"0xe\":157,\"0x4\":6,\"0x5\":4}, \"crc_err\": null}",
+      "device_status": "00 02 03 01 ff 00 00 72 → mode=APP(0) channel=2 link=3(connected) led=1 battery=unknown"
+    }
   }
 }
