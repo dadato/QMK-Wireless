@@ -16,7 +16,7 @@
 #include "hal.h"
 
 /* USART alternate-function default (SK32 USART1 = PA9/PA10, AF10 mid-speed) is
- * used when wb_board_config.uart_pal_mode == 0. */
+ * used when wb_board_get_config()->uart_pal_mode == 0. */
 #ifndef WB_UART_PAL_MODE
 #define WB_UART_PAL_MODE (PAL_MODE_ALTERNATE(10) | PAL_SK32_OSPEED_MID)
 #endif
@@ -66,11 +66,11 @@ void wb_delay_ms(uint32_t ms) {
 }
 
 static uint32_t uart_baud(void) {
-    return wb_board_config.baud ? wb_board_config.baud : WB_BAUD;
+    return wb_board_get_config()->baud ? wb_board_get_config()->baud : WB_BAUD;
 }
 
 static uint32_t uart_pal_mode(void) {
-    return wb_board_config.uart_pal_mode ? wb_board_config.uart_pal_mode
+    return wb_board_get_config()->uart_pal_mode ? wb_board_get_config()->uart_pal_mode
                                          : (uint32_t)WB_UART_PAL_MODE;
 }
 
@@ -79,11 +79,11 @@ void wb_uart_start(void) {
         return;
     }
     /* USART1 on the configured TX/RX pins, AF10 (mid-speed OSPEED). */
-    if (wb_board_config.tx_line != PAL_NOLINE) {
-        palSetLineMode(wb_board_config.tx_line, uart_pal_mode());
+    if (wb_board_get_config()->tx_line != PAL_NOLINE) {
+        palSetLineMode(wb_board_get_config()->tx_line, uart_pal_mode());
     }
-    if (wb_board_config.rx_line != PAL_NOLINE) {
-        palSetLineMode(wb_board_config.rx_line, uart_pal_mode());
+    if (wb_board_get_config()->rx_line != PAL_NOLINE) {
+        palSetLineMode(wb_board_get_config()->rx_line, uart_pal_mode());
     }
     /* bind the board-supplied baud before starting the driver */
     s_uart_cfg.speed = uart_baud();

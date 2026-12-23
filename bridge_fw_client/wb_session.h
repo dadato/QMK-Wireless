@@ -13,6 +13,16 @@ void wb_task(void);
 /* TYPE_COMMAND载荷为[cmd,param_len,params]；拒绝有计数，bool接口可重试。 */
 void wb_cmd(uint8_t cmd, const uint8_t payload[], uint8_t len);
 bool wb_cmd_enqueue(uint8_t cmd, const uint8_t payload[], uint8_t len);
+/* 发送队列空闲（无待发/待确认帧且无在途模式切换），供深睡等时序判断。 */
+bool wb_tx_idle(void);
+/* 运行时设置空闲自动 OFFLINE 超时（毫秒）；0 禁用，默认 WB_IDLE_SLEEP_MS。 */
+void wb_set_idle_offline_ms(uint32_t ms);
+/* 退出内部空闲 OFFLINE 并刷新活动计时（应用层唤醒用）。 */
+void wb_resume(void);
+/* 是否已收到过至少一帧合法 STATUS。 */
+bool wb_has_status(void);
+/* 无 USB 时优先使用的无线模式（WB_WIRE_MODE_BLE / WB_WIRE_MODE_2G4），默认 BLE。 */
+void wb_set_hw_wireless_mode(uint8_t wire_mode);
 /* 返回FIFO接受的报告字节数；拒绝返回0并计数。 */
 uint16_t wb_tx_hid(uint8_t report_id, const uint8_t payload[], uint8_t len);
 uint16_t wb_tx_raw(const uint8_t payload[], uint8_t len);

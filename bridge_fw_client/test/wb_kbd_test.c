@@ -1,0 +1,357 @@
+/* wb_kbd 应用库主机侧自测：用桩 UART 模拟模组，验证事件/身份同步/功耗状态机/键码。 */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wb_kbd.h"
+#include "wb_board.h"
+#include "wb_keycodes.h"
+#include "wb_session.h"
+#include "wb_host.h"
+#include "wb_transport.h"
+#include "host.h"
+#include "quantum/keycode_config.h"
+
+#ifndef WB_TX_QUEUE_SIZE
+#    define WB_TX_QUEUE_SIZE 32u
+#endif
+
+keymap_config_t keymap_config;
+/* 主机为 PE 链接器，不提供弱数据默认；这里按旧键盘方式提供板级强符号占位，
+ * wb_kbd_init 会在运行时通过 wb_board_bind 覆盖。 */
+const wb_board_config_t wb_board_config = {0};
+const wb_board_ops_t wb_board_ops = {0};
+static host_driver_t *driver;
+host_driver_t *host_get_driver(void) { return driver; }
+void host_set_driver(host_driver_t *value) { driver = value; }
+
+static uint32_t now;
+static uint32_t last_rx;
+static bool usb;
+static bool charging;
+static uint32_t idle_ms;
+static uint8_t batt_pct = 80u;
+static uint16_t batt_mv = 3900u;
+static bool batt_enabled = true;
+
+static wb_frame_t sent[512];
+static unsigned sent_count;
+
+static wb_kbd_event_t events[256];
+static unsigned event_count;
+
+static wb_kbd_t kb;
+static unsigned mcu_sleep_calls, mcu_wake_calls;
+
+static bool batt_sample(uint16_t *mv, uint8_t *pct, bool *chg) {
+    if (!batt_enabled) {
+        return false;
+    }
+    *mv = batt_mv;
+    *pct = batt_pct;
+    *chg = charging;
+    return true;
+}
+
+static bool usb_hook(void) { return usb; }
+static uint32_t idle_hook(void) { return idle_ms; }
+static void mcu_sleep_hook(void) { mcu_sleep_calls++; }
+static void mcu_wake_hook(void) { mcu_wake_calls++; }
+
+static void on_event(void *ctx, const wb_kbd_t *kbd, const wb_kbd_event_t *evt) {
+    (void)ctx;
+    (void)kbd;
+    assert(event_count < sizeof(events) / sizeof(events[0]));
+    events[event_count++] = *evt;
+}
+
+static const wb_kbd_cfg_t cfg = {
+    .link = {.tx_line = 1u, .rx_line = 2u, .baud = 921600u},
+    .identity = {
+        .usb_vid = 0x3A27u,
+        .usb_pid = 0xFFC1u,
+        .usb_manufacturer = "NUTWANG",
+        .usb_product = "KB-TEST",
+        .ble_manufacturer = "NUTWANG",
+        .ble_product = "KB-TEST-BT1",
+        .ble_name = "KB-TEST",
+    },
+    .battery = {.sample = batt_sample, .low_pct = 20u, .crit_pct = 5u},
+    .hooks = {
+        .usb_present = usb_hook,
+        .idle_elapsed_ms = idle_hook,
+        .mcu_sleep = mcu_sleep_hook,
+        .mcu_wake = mcu_wake_hook,
+        .on_event = on_event,
+    },
+};
+
+uint32_t wb_now_ms(void) { return now; }
+void wb_uart_start(void) {}
+void wb_uart_restart(void) {}
+void wb_uart_cancel_pending(void) {}
+void wb_uart_note_rx(void) { last_rx = now; }
+uint32_t wb_uart_rx_age_ms(void) { return now - last_rx; }
+bool wb_uart_poll(wb_frame_t *out) {
+    (void)out;
+    return false;
+}
+void clear_keyboard(void) {}
+void raw_hid_receive(uint8_t *data, uint8_t len) {
+    (void)data;
+    (void)len;
+}
+uint16_t wb_uart_send(uint8_t type, uint8_t seq, const uint8_t *pl, uint8_t len) {
+    assert(sent_count < sizeof(sent) / sizeof(sent[0]));
+    sent[sent_count].type = type;
+    sent[sent_count].seq = seq;
+    sent[sent_count].len = len;
+    if (len) {
+        memcpy(sent[sent_count].payload, pl, len);
+    }
+    sent_count++;
+    return (uint16_t)(len + WB_FRAME_OVERHEAD);
+}
+
+static void acknowledge(const wb_frame_t *f) {
+    wb_frame_t ack;
+    memset(&ack, 0, sizeof(ack));
+    ack.type = WB_TYPE_ACK;
+    ack.seq = f->seq;
+    ack.len = 3u;
+    ack.payload[0] = f->type;
+    ack.payload[1] = f->seq;
+    ack.payload[2] = 0u;
+    wb_on_frame(&ack);
+}
+
+/* 运行一拍应用任务，自动确认发出的帧，直到队列空闲。 */
+static void run_task(uint32_t dt) {
+    now += dt;
+    for (unsigned guard = 0u; guard < 96u; ++guard) {
+        unsigned before = sent_count;
+        wb_kbd_task(&kb);
+        if (sent_count > before) {
+            for (unsigned i = before; i < sent_count; ++i) {
+                acknowledge(&sent[i]);
+            }
+            continue;
+        }
+        if (wb_tx_idle()) {
+            break;
+        }
+    }
+}
+
+static void inject_status(uint8_t wire, uint8_t channel, uint8_t link, uint8_t pct) {
+    wb_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.type = WB_TYPE_STATUS;
+    f.len = WB_STATUS_LEN;
+    f.payload[0] = wire;
+    f.payload[1] = channel;
+    f.payload[2] = link;
+    f.payload[3] = 0u;
+    f.payload[4] = pct;
+    f.payload[5] = 0u;
+    f.payload[6] = 0u;
+    f.payload[7] = 0x72u;
+    wb_on_frame(&f);
+}
+
+static bool had_event_from(unsigned from, wb_kbd_evt_t id) {
+    for (unsigned i = from; i < event_count; ++i) {
+        if (events[i].id == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 在 [from, sent_count) 中查找指定命令帧。 */
+static const wb_frame_t *find_cmd(unsigned from, uint8_t cmd) {
+    for (unsigned i = from; i < sent_count; ++i) {
+        if (sent[i].type == WB_TYPE_COMMAND && sent[i].len >= 2u && sent[i].payload[0] == cmd) {
+            return &sent[i];
+        }
+    }
+    return NULL;
+}
+
+static keyrecord_t make_press(bool pressed) {
+    keyrecord_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.event.pressed = pressed;
+    return rec;
+}
+
+int main(void) {
+    unsigned mark;
+
+    now = 100u;
+    assert(wb_kbd_init(&kb, &cfg));
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_ACTIVE);
+
+    /* 1. 启动：下发 SET_MODE BLE，收到 STATUS 后 READY。 */
+    run_task(0);
+    const wb_frame_t *f = find_cmd(0u, WB_CMD_SET_MODE);
+    assert(f != NULL && f->len == 3u && f->payload[2] == WB_WIRE_MODE_BLE);
+    assert(!had_event_from(0u, WB_KBD_EVT_READY));
+
+    mark = event_count;
+    inject_status(WB_WIRE_MODE_BLE, 0u, WB_LINK_CONNECTED, 80u);
+    run_task(0);
+    assert(had_event_from(mark, WB_KBD_EVT_READY));
+    assert(wb_kbd_linked(&kb));
+    assert(wb_kbd_mode_get(&kb) == WB_KBD_MODE_BLE);
+    assert(wb_kbd_link_state(&kb) == WB_KBD_WL_BLE_LINKED);
+    assert(wb_kbd_batt_pct(&kb) == 80u);
+
+    /* 2. 身份同步：按顺序逐条下发，等 ACK 再发下一条。 */
+    unsigned sync_mark = 0u;
+    for (unsigned i = 0u; i < sent_count; ++i) {
+        if (sent[i].type == WB_TYPE_COMMAND && sent[i].payload[0] == WB_CMD_SET_BLE_BATTERY_REPORT) {
+            sync_mark = i;
+            break;
+        }
+    }
+    const wb_frame_t *c0 = find_cmd(sync_mark, WB_CMD_SET_BLE_BATTERY_REPORT);
+    const wb_frame_t *c1 = find_cmd(sync_mark, WB_CMD_SET_USB_IDS);
+    const wb_frame_t *c2 = find_cmd(sync_mark, WB_CMD_SET_USB_MANUFACTURER);
+    const wb_frame_t *c3 = find_cmd(sync_mark, WB_CMD_SET_USB_NAME);
+    const wb_frame_t *c4 = find_cmd(sync_mark, WB_CMD_SET_BLE_MANUFACTURER);
+    const wb_frame_t *c5 = find_cmd(sync_mark, WB_CMD_SET_BLE_PRODUCT_NAME);
+    const wb_frame_t *c6 = find_cmd(sync_mark, WB_CMD_BLE_NAME);
+    assert(c0 && c0->len == 3u && c0->payload[2] == 1u);
+    assert(c1 && c1->payload[2] == 0x27u && c1->payload[3] == 0x3Au &&
+           c1->payload[4] == 0xC1u && c1->payload[5] == 0xFFu);
+    assert(c2 && c2->len == 2u + 7u && !memcmp(&c2->payload[2], "NUTWANG", 7u));
+    assert(c3 && c3->len == 2u + 7u && !memcmp(&c3->payload[2], "KB-TEST", 7u));
+    assert(c4 && c4->len == 2u + 7u && !memcmp(&c4->payload[2], "NUTWANG", 7u));
+    assert(c5 && c5->len == 2u + 11u && !memcmp(&c5->payload[2], "KB-TEST-BT1", 11u));
+    assert(c6 && c6->len == 2u + 7u && !memcmp(&c6->payload[2], "KB-TEST", 7u));
+
+    /* 3. 电量变化：低电事件与快照。 */
+    batt_pct = 15u;
+    mark = event_count;
+    run_task(1000u);
+    assert(wb_kbd_batt_pct(&kb) == 15u);
+    assert(wb_kbd_batt_low(&kb));
+    assert(had_event_from(mark, WB_KBD_EVT_BATTERY_CHANGED));
+    assert(had_event_from(mark, WB_KBD_EVT_BATTERY_LOW));
+
+    /* 4. 功耗：IDLE -> STANDBY(OFFLINE 1) -> SLEEP(DEEP_SLEEP 0x51)。 */
+    idle_ms = 60000u;
+    run_task(1u);
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_IDLE);
+
+    mark = sent_count;
+    idle_ms = 300000u;
+    run_task(1u);
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_STANDBY);
+    f = find_cmd(mark, WB_CMD_OFFLINE);
+    assert(f != NULL && f->len == 3u && f->payload[2] == 1u);
+    assert(wb_kbd_link_state(&kb) == WB_KBD_WL_SLEEP);
+
+    mark = sent_count;
+    unsigned ev_mark = event_count;
+    idle_ms = 1800000u;
+    run_task(1u);
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_SLEEP);
+    f = find_cmd(mark, WB_CMD_DEEP_SLEEP);
+    assert(f != NULL && f->len == 2u);
+    assert(had_event_from(ev_mark, WB_KBD_EVT_SLEEP_ENTER));
+    assert(mcu_sleep_calls == 1u);
+
+    /* 5. 深睡期间不产生任何 UART 帧（否则会立即唤醒模组）。 */
+    unsigned sleep_mark = sent_count;
+    for (unsigned i = 0u; i < 5u; ++i) {
+        now += 1000u;
+        wb_kbd_task(&kb);
+    }
+    assert(sent_count == sleep_mark);
+
+    /* 6. 按键唤醒：默认唤醒键被抑制，发出 OFFLINE(0)+GET_STATUS。 */
+    keyrecord_t rec = make_press(true);
+    ev_mark = event_count;
+    assert(!wb_kbd_process_record(&kb, 0x0004u, &rec));
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_ACTIVE);
+    assert(had_event_from(ev_mark, WB_KBD_EVT_SLEEP_EXIT));
+    assert(mcu_wake_calls == 1u);
+    idle_ms = 0u;
+    run_task(0u);
+    f = find_cmd(sleep_mark, WB_CMD_OFFLINE);
+    assert(f != NULL && f->len == 3u && f->payload[2] == 0u);
+    assert(find_cmd(sleep_mark, WB_CMD_GET_STATUS) != NULL);
+
+    /* 7. 唤醒防抖：guard 内不重新入睡。 */
+    idle_ms = 60000u;
+    run_task(100u);
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_ACTIVE);
+    run_task(2000u);
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_IDLE);
+    idle_ms = 0u;
+    wb_kbd_activity(&kb);
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_ACTIVE);
+
+    /* 8. 模式键码：切 2.4G。 */
+    rec = make_press(true);
+    mark = event_count;
+    assert(!wb_kbd_process_record(&kb, WB_KC_2G4, &rec));
+    run_task(0u);
+    inject_status(WB_WIRE_MODE_2G4, 0u, WB_LINK_CONNECTED, 80u);
+    run_task(0u);
+    assert(wb_kbd_mode_get(&kb) == WB_KBD_MODE_2G4);
+    assert(had_event_from(mark, WB_KBD_EVT_MODE_CHANGED));
+
+    /* 9. 槽位切换：PROFILE_2 -> SET_CHANNEL(1)。 */
+    mark = sent_count;
+    ev_mark = event_count;
+    assert(!wb_kbd_process_record(&kb, WB_PROFILE_2, &rec));
+    run_task(0u);
+    f = find_cmd(mark, WB_CMD_SET_CHANNEL);
+    assert(f != NULL && f->len == 3u && f->payload[2] == 1u);
+    inject_status(WB_WIRE_MODE_2G4, 1u, WB_LINK_CONNECTED, 80u);
+    run_task(0u);
+    wb_kbd_snapshot_t snap;
+    wb_kbd_snapshot(&kb, &snap);
+    assert(snap.profile == 2u);
+    assert(had_event_from(ev_mark, WB_KBD_EVT_PROFILE_CHANGED));
+
+    /* 10. USB 插入：切 USB 模式并产生事件。 */
+    mark = event_count;
+    usb = true;
+    run_task(0u);
+    assert(wb_kbd_mode_get(&kb) == WB_KBD_MODE_USB);
+    assert(had_event_from(mark, WB_KBD_EVT_USB_PLUGGED));
+    assert(had_event_from(mark, WB_KBD_EVT_MODE_CHANGED));
+
+    /* 11. USB 拔出：恢复上次无线模式（2.4G）。 */
+    mark = event_count;
+    usb = false;
+    run_task(0u);
+    inject_status(WB_WIRE_MODE_2G4, 1u, WB_LINK_CONNECTED, 80u);
+    run_task(0u);
+    assert(wb_kbd_mode_get(&kb) == WB_KBD_MODE_2G4);
+    assert(had_event_from(mark, WB_KBD_EVT_USB_UNPLUGGED));
+
+    /* 12. 主动休眠与 USB 插入唤醒。 */
+    mark = sent_count;
+    assert(!wb_kbd_sleep_now(&kb)); /* 先进入 STANDBY */
+    run_task(0u);
+    assert(find_cmd(mark, WB_CMD_OFFLINE) != NULL);
+    assert(wb_kbd_sleep_now(&kb) || wb_kbd_power_state(&kb) == WB_KBD_POWER_SLEEP);
+    run_task(0u);
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_SLEEP);
+    assert(find_cmd(mark, WB_CMD_DEEP_SLEEP) != NULL);
+
+    ev_mark = event_count;
+    usb = true;
+    run_task(0u);
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_ACTIVE);
+    assert(had_event_from(ev_mark, WB_KBD_EVT_SLEEP_EXIT));
+
+    puts("PASS: wb_kbd init/ready, identity sync, battery events, idle/standby/sleep, "
+         "wake key suppress, wake guard, mode/profile keycodes, USB priority/restore, sleep-now/wake");
+    return 0;
+}

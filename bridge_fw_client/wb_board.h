@@ -80,3 +80,9 @@ typedef struct wb_board_ops_s {
 /* Provided by the keyboard. */
 extern const wb_board_config_t wb_board_config;
 extern const wb_board_ops_t     wb_board_ops;
+
+/* 运行时绑定：应用层（wb_kbd）在初始化时注入自己的配置/回调，
+ * 未绑定时仍使用上面的板级 const 全局，旧键盘无需修改。 */
+void wb_board_bind(const wb_board_config_t *cfg, const wb_board_ops_t *ops);
+const wb_board_config_t *wb_board_get_config(void);
+const wb_board_ops_t *wb_board_get_ops(void);

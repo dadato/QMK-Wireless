@@ -6,6 +6,7 @@
 #include "ch.h"
 
 const wb_board_config_t wb_board_config = {0};
+const wb_board_ops_t wb_board_ops = {0};
 int SD1;
 static uint32_t now;
 static size_t limit, writes, stops;

@@ -400,7 +400,7 @@ int main(void) {
     assert(!wb_set_usb_manufacturer("1234567890123456789012",22));
     assert(!wb_set_usb_ids(0,1));
     assert(!wb_set_usb_ids(1,0));
-    assert(!wb_cmd_enqueue(0x51,raw,1));
+    assert(!wb_cmd_enqueue(0x3F,raw,1));
     assert(wb_command_dropped==usb_id_drops+10 && count==before_usb);
     puts("PASS: CRC32/resync, ACK stop-and-wait/BUSY, permanent-error probe recovery + blocked, deferred mode switch, link-loss detect, dual long-frame slots, HID/mouse/RAW backlog, STATUS/LED/OFFLINE, USB identity/auto-sync");
     return 0;

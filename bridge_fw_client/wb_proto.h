@@ -63,6 +63,8 @@
 #define WB_CMD_SET_BLE_PRODUCT_NAME 0x4Eu
 #define WB_CMD_SET_USB_MANUFACTURER 0x4Fu
 #define WB_CMD_SET_USB_AUTO_SYNC 0x50u
+#define WB_CMD_DEEP_SLEEP 0x51u /* 模组深睡，UART RX 唤醒 */
+#define WB_EVT_WAKEUP 0x06u     /* EVENT 参数：1 字节，0=UART RX 唤醒 */
 #define WB_USB_MANUFACTURER_MAX 21u
 #define WB_BLE_TEXT_MAX 24u
 #define WB_RF_TEST_MODE_CW 1u
