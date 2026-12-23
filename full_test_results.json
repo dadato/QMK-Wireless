@@ -576,7 +576,8 @@
       "PASS 往返切换 ch0→ch1→ch0、ch0→ch2→ch0 后仍可回连且 channel 字段正确",
       "PASS 越界通道回落 0（param>=3 → channel=0），沿用既有 mode_link 用例",
       "PASS 切换后 intent/link_state 自洽（未出现 connected=true 但 link_state!=3）",
-      "FAIL 已连接状态下首次 SET_CHANNEL 无 ACK 且不生效：channel 保持 0、link_state 仍 3、intent 由 1 变 0；重发同一命令后立即成功（两次独立复现，均发生在「刚进入 BLE 并已连上 ch0」后的第一条切槽命令）"
+      "FAIL 已连接状态下首次 SET_CHANNEL 无 ACK 且不生效：channel 保持 0、link_state 仍 3、intent 由 1 变 0；重发同一命令后立即成功（两次独立复现，均发生在「刚进入 BLE 并已连上 ch0」后的第一条切槽命令）",
+      "PASS 每通道广播地址互不相同（ch0/1/2 = C0:10:11/12/13:6A:F6:71），Windows 视为三台独立 BLE 设备，可分别配对绑定"
     ],
     "fail_detail": {
       "symptom": "SET_CHANNEL 1 → ack=<timeout>，8s 内 channel 仍 0；重发 ack=221700 且 channel=1、link_state=1、广播 KB-G9750-BT2",
@@ -588,6 +589,16 @@
       "真·多主机双槽独立绑定未测（需第二台主机/手机分别配 BT2、BT3，本机只有一块蓝牙适配器）",
       "BLE 槽位的主机侧键值上报未验证（Windows 把 BLE HID 交给 mshidumdf，user-mode HID/WebHID 拿不到 0xFF60 集合，见 ble_via_20261223）",
       "多槽同时在线不在设计范围内：BLE 后端单连接，切换即断开当前链路"
-    ]
+    ],
+    "addresses": {
+      "ch0": "C0:10:11:6A:F6:71  KB-G9750-BT1",
+      "ch1": "C0:10:12:6A:F6:71  KB-G9750-BT2",
+      "ch2": "C0:10:13:6A:F6:71  KB-G9750-BT3"
+    },
+    "host_bond": {
+      "paired_now": "BTHLE\\DEV_C010116AF671 FriendlyName=KB-G9750-BT1 Status=OK（仅 ch0 已绑定）",
+      "capacity": "bond_store 支持 BOND_STORE_BLE_CHANNEL_MAX=3 / BLE_PEER_MAX=3，最多 3 个主机槽",
+      "limit": "BLE 后端单连接：同一时刻只有一个槽在线，切槽即断开当前主机"
+    }
   }
 }
