@@ -1,10 +1,21 @@
 /**
- * Copyright (c) 2019, Freqchip
- *
- * All rights reserved.
- *
- *
- */
+  ******************************************************************************
+  * @file    dev_info_service.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   Device Information Service（DIS，0x180A）实现。
+  *          维护 PnP ID、制造商名称与型号名称等可运行期改写的特征值，
+  *          并按 DIS_FEATURES 条件编译出属性表后注册到 ATT 数据库。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组平台层。
+  * 仅限本项目内部使用。
+  * 原始版本版权信息：Copyright (c) 2019, Freqchip，All rights reserved.
+  *
+  ******************************************************************************
+  */
 
 /*
  * INCLUDES (包含头文件)
@@ -24,6 +35,7 @@
  * MACROS (宏定义)
  */
 /// Maximal length for Characteristic values - 128 bytes
+/* 各字符串特征值的最大长度（128 字节），同时是属性表里申请的缓冲区上限。 */
 #define DIS_VAL_MAX_LEN                         (128)
 
 /*
@@ -32,6 +44,7 @@
 
 
 // Device Information Service UUID: 0x180A
+/* 设备信息服务的主服务 UUID。 */
 static const uint8_t dis_svc_uuid[UUID_SIZE_2] = UUID16_ARR(DEVINFO_SERV_UUID);
 
 
@@ -58,6 +71,14 @@ static uint8_t dis_manufacturer_len = DIS_MANUFACTURER_NAME_LEN;
 static char dis_model_value[DIS_NAME_MAX_LEN] = DIS_MODEL_NB_STR;
 static uint8_t dis_model_len = DIS_MODEL_NB_STR_LEN;
 
+/**
+  * @fn      dis_set_pnp_id
+  * @brief   改写 DIS 的 PnP ID 特征值中的 VID/PID。
+  * @param   vid: USB 厂商 ID（小端写入字节 1..2）
+  * @param   pid: USB 产品 ID（小端写入字节 3..4）
+  * @retval  None
+  * @note    其余字节（版本号、厂商来源）保持默认值不变。
+  */
 void dis_set_pnp_id(uint16_t vid, uint16_t pid)
 {
     dis_pnp_id_value[1] = (uint8_t)(vid & 0xFFu);
@@ -66,6 +87,13 @@ void dis_set_pnp_id(uint16_t vid, uint16_t pid)
     dis_pnp_id_value[4] = (uint8_t)(pid >> 8);
 }
 
+/**
+  * @fn      dis_set_manufacturer_name
+  * @brief   改写 DIS 的制造商名称特征值。
+  * @param   name: 名称字符串（非 NULL）
+  * @param   length: 名称长度，超过 DIS_NAME_MAX_LEN 时被截断
+  * @retval  None
+  */
 void dis_set_manufacturer_name(const char *name, uint8_t length)
 {
     if (name == NULL) {
@@ -78,6 +106,13 @@ void dis_set_manufacturer_name(const char *name, uint8_t length)
     dis_manufacturer_len = length;
 }
 
+/**
+  * @fn      dis_set_model_name
+  * @brief   改写 DIS 的型号名称特征值。
+  * @param   name: 名称字符串（非 NULL）
+  * @param   length: 名称长度，超过 DIS_NAME_MAX_LEN 时被截断
+  * @retval  None
+  */
 void dis_set_model_name(const char *name, uint8_t length)
 {
     if (name == NULL) {
@@ -102,6 +137,9 @@ void dis_set_model_name(const char *name, uint8_t length)
  * 3. 特征值描述符(Characteristic description)
  * 如果有notification 或者indication 的功能，则会包含四个attribute的定义，除了前面定义的三个，还会有一个特征值客户端配置(client characteristic configuration)。
  *
+ * 本表为整表中文说明：每个特征是否参与编译由 DIS_FEATURES 的特性位决定，
+ * 因此 DIS_IDX_* 与 dis_att_table[] 必须严格保持同一顺序；
+ * 表内的值域与长度不再逐项注释。
  */
 
 static const gatt_attribute_t dis_att_table[] =
@@ -205,16 +243,12 @@ static const gatt_attribute_t dis_att_table[] =
 };
 
 
-/*********************************************************************
- * @fn      hid_gatt_op_cmp_handler
- *
- * @brief   Gatt operation complete handler.
- *
- *
- * @param   p_operation  - operation that has compeleted
- *
- * @return  none.
- */
+/**
+  * @fn      dis_gatt_op_cmp_handler
+  * @brief   DIS 的 GATT 操作完成处理；DIS 只有只读特征，故本实现为空。
+  * @param   p_operation: 已完成的操作描述
+  * @retval  None
+  */
 void dis_gatt_op_cmp_handler(gatt_op_cmp_t *p_operation)
 {
     if (p_operation->status == 0)
@@ -222,16 +256,14 @@ void dis_gatt_op_cmp_handler(gatt_op_cmp_t *p_operation)
 }
 
 
-/*********************************************************************
- * @fn      dis_gatt_msg_handler
- *
- * @brief   Device information gatt message handler.
- *
- *
- * @param   p_msg  - messages from GATT layer.
- *
- * @return  none.
- */
+/**
+  * @fn      dis_gatt_msg_handler
+  * @brief   设备信息服务的 GATT 消息处理：按属性下标返回对应特征值。
+  * @param   p_msg: GATT 层上报的消息
+  * @retval  读取时返回填入的字节数；写请求与未知事件返回 0
+  * @note    每个分支都受 DIS_FEATURES 条件编译保护，
+  *          与属性表的编译裁剪保持一致。
+  */
 static uint16_t dis_gatt_msg_handler(gatt_msg_t *p_msg)
 {
     switch(p_msg->msg_evt)
@@ -318,17 +350,14 @@ static uint16_t dis_gatt_msg_handler(gatt_msg_t *p_msg)
 }
 
 
-/*********************************************************************
- * @fn      dis_gatt_add_service
- *
- * @brief   Simple Profile add GATT service function.
- *          添加GATT service到ATT的数据库里面。
- *
- * @param   None.
- *
- *
- * @return  None.
- */
+/**
+  * @fn      dis_gatt_add_service
+  * @brief   把设备信息服务添加到 ATT 数据库。
+  * @param   None
+  * @retval  None
+  * @note    属性表指针、属性个数与消息回调必须一起填，
+  *          缺任何一项都会让该服务的读写失效。
+  */
 void dis_gatt_add_service(void)
 {
     gatt_service_t dis_profie_svc;

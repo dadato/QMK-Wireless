@@ -1,3 +1,21 @@
+/**
+  ******************************************************************************
+  * @file    module_log.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   调试日志输出实现。
+  *          把 printf 系列与 SDK 日志重定向到 UART2（PA4/PA5，921600），
+  *          并统一收敛协议栈各模块的日志等级。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组平台层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -9,8 +27,16 @@
 #include "gap_api.h"
 #include "gatt_api.h"
 
+/* 日志串口句柄：固定使用 UART2。 */
 static UART_HandleTypeDef log_uart;
 
+/**
+  * @fn      log_putc
+  * @brief   printf 的字符级输出实现，逐字节写入日志串口。
+  * @param   ch: 待输出字符
+  * @param   stream: 标准库流对象（未使用）
+  * @retval  原样返回 ch
+  */
 static int log_putc(int ch, FILE *stream)
 {
     uint8_t byte = (uint8_t)ch;
@@ -19,6 +45,14 @@ static int log_putc(int ch, FILE *stream)
     return ch;
 }
 
+/**
+  * @fn      log_write
+  * @brief   _write 的缓冲输出实现，整块写入日志串口。
+  * @param   fd: 文件描述符（未使用）
+  * @param   buffer: 待输出数据首地址
+  * @param   size: 待输出字节数
+  * @retval  实际请求输出的字节数
+  */
 static int log_write(int fd, char *buffer, int size)
 {
     (void)fd;
@@ -26,6 +60,14 @@ static int log_write(int fd, char *buffer, int size)
     return size;
 }
 
+/**
+  * @fn      log_init
+  * @brief   初始化日志串口并把标准库输出与 SDK 日志重定向过来。
+  * @param   None
+  * @retval  None
+  * @note    PA4/PA5 复用为 UART2（复用功能号 0x0B），波特率 921600；
+  *          最后把 timer/gap/sm/bond_m/gatt 各模块日志等级全部关闭。
+  */
 void log_init(void)
 {
     __SYSTEM_GPIO_CLK_ENABLE();
@@ -49,11 +91,27 @@ void log_init(void)
     gatt_local_log_level = LOG_LEVEL_NONE;
 }
 
+/**
+  * @fn      log_printf_level
+  * @brief   原样输出日志等级前缀字符串。
+  * @param   level: 等级字符串
+  * @retval  None
+  */
 void log_printf_level(const char *level)
 {
     co_printf("%s", level);
 }
 
+/**
+  * @fn      log_printf
+  * @brief   带标签的格式化日志输出，最终走 SDK 的 print()。
+  * @param   tag: 标签字符串，非 NULL 时以 [tag] 形式前置
+  * @param   file_name: 源文件名（未使用）
+  * @param   line: 源文件行号（未使用）
+  * @param   format: 格式化字符串
+  * @param   ...: 格式化参数列表
+  * @retval  None
+  */
 void log_printf(const char *tag, const char *file_name, uint32_t line,
                 const char *format, ...)
 {

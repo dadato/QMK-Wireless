@@ -1,6 +1,21 @@
-/* FR2012A 上电引导 + 角色入口
- *
- * 与 CH58x 的差异（见 port/fr2012a/bridge_chip.h 注释）：
+/**
+  ******************************************************************************
+  * @file    bridge_fr2012a_boot.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   FR2012A 上电引导与角色入口：初始化时钟、MAC、BLE 协议栈与各层服务，
+  *          并在 user_main() 主循环中驱动协议栈调度与端口轮询。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的 USB 接收器端口层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
+/* 与 CH58x 的差异（见 port/fr2012a/bridge_chip.h 注释）：
  *   1. 厂商 ROM 启动流程调用用户 `user_main()`，因此本文件**不定义 main()**；
  *   2. BLE 闭源库要求两个 jump_table 段：
  *        jump_table_1 = 镜像类型/大小（OTA 与 ROM 自检用）
@@ -32,10 +47,14 @@
 #include "bridge_app.h"
 #include "bridge_log.h"
 
+/* ------------------------------ 模块标识与厂商符号 ------------------------------ */
+
 #define BRIDGE_MOD_BOOT "boot"
 
 /* 厂商库里没有对外声明（只有库内符号），此处自行声明 */
 extern void patch_init(void);
+
+/* ------------------------------ ROM 栈与 jump_table 段 ------------------------------ */
 
 #define FR_STACK_SIZE 0x800u
 
@@ -43,12 +62,16 @@ extern void patch_init(void);
 static uint32_t s_stack[FR_STACK_SIZE / sizeof(uint32_t)]
     __attribute__((section("stack_section"), aligned(8)));
 
+/* jump_table_3：栈顶地址（ROM 据此设置 MSP）与版本字段。
+ * firmware_version 高 16 位为板型 ID（BRIDGE_IMAGE_BOARD_TAG，见 board/dongle/bridge_board.h），
+ * 低 16 位为本镜像版本号；jump_table 必须固定在镜像偏移 0。 */
 const struct jump_table_version_t _jump_table_version
     __attribute__((section("jump_table_3"))) = {
         .stack_top_address = &s_stack[FR_STACK_SIZE / sizeof(uint32_t)],
         .firmware_version  = BRIDGE_IMAGE_BOARD_TAG | 0x0001u,
 };
 
+/* jump_table_1：镜像类型与总大小，供 ROM 自检与 OTA 校验使用。 */
 const struct jump_table_image_t _jump_table_image
     __attribute__((section("jump_table_1"))) = {
         .image_size = 0x2C000u,
@@ -56,6 +79,16 @@ const struct jump_table_image_t _jump_table_image
 };
 
 
+/* ------------------------------ BLE 协议栈引导 ------------------------------ */
+
+/**
+  * @fn      fr_ble_stack_boot
+  * @brief   应用厂商补丁、写入公共 MAC 地址，并按 app_config.h 的参数完成协议栈
+  *          资源分配、初始化与绑定管理建立。
+  * @param   None
+  * @retval  None
+  * @note    绑定信息 / 对端服务表分别落在 0x7D000 / 0x7E000（避开本工程 NV 0x7A000）。
+  */
 static void fr_ble_stack_boot(void)
 {
     uint8_t     mac[6];
@@ -85,6 +118,16 @@ static void fr_ble_stack_boot(void)
                           BLE_REMOTE_SERVICE_SAVE_ADDR, 8, true);
 }
 
+/* ------------------------------ 芯片上电引导 ------------------------------ */
+
+/**
+  * @fn      bridge_chip_boot
+  * @brief   芯片上电引导总入口：依次完成系统/时钟初始化、调试串口、BLE 协议栈、
+  *          射频增强、1ms 时基、桥服务注册、core 初始化与接收器 USB 初始化。
+  * @param   None
+  * @retval  None
+  * @note    接收器 APP 在此启用 5 秒看门狗，之后由 bridge_chip_poll() 每轮喂狗。
+  */
 void bridge_chip_boot(void)
 {
     sdk_sys_init();             /* 时钟 / Flash / GPIO */
@@ -115,7 +158,17 @@ void bridge_chip_boot(void)
           BRIDGE_BOARD_IS_DONGLE ? "dongle" : "keyboard");
 }
 
+/* ------------------------------ 角色入口与主循环 ------------------------------ */
+
 /* 厂商 ROM 的 main() 会调用本函数（见 components/toolchain/gcc/boot_vectors.c） */
+/**
+  * @fn      user_main
+  * @brief   厂商 ROM 启动流程调用的用户入口：先执行 bridge_chip_boot()，
+  *          随后在主循环中调度 BLE 协议栈并轮询端口层。
+  * @param   None
+  * @retval  None
+  * @note    本函数不返回；协议栈调度条件由 ble_stack_schedule_allow() 决定。
+  */
 void user_main(void)
 {
     bridge_chip_boot();

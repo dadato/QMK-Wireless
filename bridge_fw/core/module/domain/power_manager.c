@@ -1,3 +1,20 @@
+/**
+  ******************************************************************************
+  * @file    power_manager.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   电源管理实现：管理电量采样来源（主控上报/模组 ADC 自采样）、
+  *          电池电压采样与百分比换算、充电/充满引脚监测及其持久化配置。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组领域层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
 #include "power_context.h"
 
 #include <string.h>
@@ -8,6 +25,12 @@
 
 #define POWER_CHARGE_SAMPLE_MS 50u
 
+/**
+  * @fn      sample_charge_pins
+  * @brief   读取充电检测与充满检测引脚电平，按有效电平折算为电池状态位。
+  * @param   ctx: 电源上下文
+  * @retval  PROTOCOL_V2_BATTERY_STATE_xxx 状态位掩码；监视未就绪或参数非法时返回 0
+  */
 static uint8_t sample_charge_pins(const power_context_t *ctx)
 {
     uint8_t bits = 0u;
@@ -28,6 +51,13 @@ static uint8_t sample_charge_pins(const power_context_t *ctx)
     return bits;
 }
 
+/**
+  * @fn      charge_monitor_init
+  * @brief   把充电检测与充满检测引脚配置为输入（分别下拉/上拉），成功后置就绪标志。
+  * @param   ctx: 电源上下文
+  * @retval  None
+  * @note    任一步失败即返回，charge_monitor_ready 保持 false，后续采样直接跳过。
+  */
 static void charge_monitor_init(power_context_t *ctx)
 {
     pin_setup_t setup;
@@ -54,6 +84,17 @@ static void charge_monitor_init(power_context_t *ctx)
     ctx->charge_monitor_ready = true;
 }
 
+/**
+  * @fn      power_context_init
+  * @brief   初始电源上下文：绑定 HAL/设备状态/事件回调，设置采样默认参数，
+  *          初始化充电监视并完成首次充电状态采样与同步。
+  * @param   ctx: 待初始化的电源上下文
+  * @param   hal: 硬件抽象层上下文
+  * @param   device: 设备状态对象指针
+  * @param   event_cb: 应用层事件回调
+  * @param   event_owner_ctx: 回调透传上下文
+  * @retval  None
+  */
 void power_context_init(power_context_t *ctx,
                         const hal_context_t *hal,
                         device_state_t *device,
@@ -82,6 +123,14 @@ void power_context_init(power_context_t *ctx,
     }
 }
 
+/**
+  * @fn      apply_source
+  * @brief   切换电量来源（0=主控上报，1=模组 ADC 自采样），并重置采样缓存及相关状态。
+  * @param   ctx: 电源上下文
+  * @param   source: 目标来源（0 或 1）
+  * @retval  true: 切换成功；false: 自采样模式下 ADC 初始化失败
+  * @note    切到自采样时启动 ADC，切回外部输入时停止 ADC。
+  */
 static bool apply_source(power_context_t *ctx, uint8_t source)
 {
     if (source == 1u) {
@@ -103,6 +152,13 @@ static bool apply_source(power_context_t *ctx, uint8_t source)
     return true;
 }
 
+/**
+  * @fn      power_manager_restore
+  * @brief   从 Flash 恢复电量采样配置（周期、分压比、来源）；若来源为自采样但
+  *          PD0 已被 GPIO 占用或 ADC 启动失败，则安全回落到外部输入来源。
+  * @param   ctx: 电源上下文
+  * @retval  None
+  */
 void power_manager_restore(power_context_t *ctx)
 {
     uint16_t period_ms;
@@ -129,6 +185,14 @@ void power_manager_restore(power_context_t *ctx)
     ctx->last_sample_ms = ctx->hal->system->get_tick_ms();
 }
 
+/**
+  * @fn      power_manager_config_sample
+  * @brief   校验并持久化电量采样周期与分压比；参数变化时作废当前采样并重置采样计时。
+  * @param   ctx: 电源上下文
+  * @param   period_ms: 采样周期（20..60000 ms）
+  * @param   divider_ratio: 分压比（10..640）
+  * @retval  true: 已受理（含参数未变化）；false: 参数越界或写入 Flash 失败
+  */
 bool power_manager_config_sample(power_context_t *ctx, uint16_t period_ms,
                                   uint16_t divider_ratio)
 {
@@ -149,6 +213,13 @@ bool power_manager_config_sample(power_context_t *ctx, uint16_t period_ms,
     return true;
 }
 
+/**
+  * @fn      power_manager_set_source
+  * @brief   校验并持久化电量来源，再实际切换到该来源；切换失败时回滚持久化的来源值。
+  * @param   ctx: 电源上下文
+  * @param   source: 目标来源（0=主控上报，1=ADC 自采样）
+  * @retval  true: 切换成功；false: 参数非法、持久化失败或切换失败
+  */
 bool power_manager_set_source(power_context_t *ctx, uint8_t source)
 {
     if (source > 1u) {
@@ -169,6 +240,14 @@ bool power_manager_set_source(power_context_t *ctx, uint8_t source)
     return true;
 }
 
+/**
+  * @fn      power_manager_voltage_payload
+  * @brief   按协议格式填充电压状态应答载荷：来源、有效标志、原始值、引脚电压、
+  *          电池电压、采样周期与分压比（小端序）。
+  * @param   ctx: 电源上下文
+  * @param   payload: 输出缓冲区，长度 12 字节
+  * @retval  None
+  */
 void power_manager_voltage_payload(const power_context_t *ctx, uint8_t payload[12])
 {
     uint16_t values[5];
@@ -187,6 +266,13 @@ void power_manager_voltage_payload(const power_context_t *ctx, uint8_t payload[1
     }
 }
 
+/**
+  * @fn      charge_monitor_tick
+  * @brief   以 POWER_CHARGE_SAMPLE_MS 为周期采样充电/充满引脚，状态变化时更新设备状态。
+  * @param   ctx: 电源上下文
+  * @param   now_ms: 当前系统毫秒计时
+  * @retval  true: 本次检测到充电状态变化（调用方应发出状态变化事件）；false: 无变化或未就绪
+  */
 static bool charge_monitor_tick(power_context_t *ctx, uint32_t now_ms)
 {
     uint8_t bits;
@@ -211,6 +297,15 @@ static bool charge_monitor_tick(power_context_t *ctx, uint32_t now_ms)
     return true;
 }
 
+/**
+  * @fn      power_manager_tick
+  * @brief   电源管理周期任务：处理充电状态变化事件；在自采样模式下按周期读取 ADC，
+  *          换算引脚电压、电池电压与电量百分比并更新设备状态与上报更新事件。
+  * @param   ctx: 电源上下文
+  * @param   now_ms: 当前系统毫秒计时
+  * @retval  None
+  * @note    主循环持续排空 FIFO，周期上报使用最近采样，不读取滞留旧值。
+  */
 void power_manager_tick(power_context_t *ctx, uint32_t now_ms)
 {
     uint16_t raw;
@@ -256,6 +351,15 @@ void power_manager_tick(power_context_t *ctx, uint32_t now_ms)
     }
 }
 
+/**
+  * @fn      power_manager_apply_host_status
+  * @brief   接收主控写回的电量百分比与电池状态（仅外部来源模式下有效），
+  *          校验后更新设备状态与 LED 指示。
+  * @param   ctx: 电源上下文
+  * @param   percent: 电量百分比（0..100）
+  * @param   battery_state: 电池状态位（充电/充满/低电）
+  * @retval  true: 已受理；false: 来源不是外部输入、参数越界或含未知状态位
+  */
 bool power_manager_apply_host_status(power_context_t *ctx,
                                      uint8_t percent,
                                      uint8_t battery_state)

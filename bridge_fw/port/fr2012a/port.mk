@@ -74,8 +74,7 @@ CHIP_SDK_INCS := $(FR_COMP)/driver/include \
                  $(FR_COMP)/ble/include/gatt \
                  $(FR_COMP)/ble/include/mesh \
                  $(FR_COMP)/ble/profiles/ble_hid \
-                 $(ROOT)/port/fr2012a/usb \
-                 $(ROOT)/port/fr2012a/hid
+                 $(ROOT)/port/fr2012a/usb
 
 # 独立 BOOT：不编译 APP 入口、业务 core 或 BLE HID 服务。
 # wrap 两个 SDK host/profile 初始化符号，避免 BOOT 拉入不需要的 BLE host 逻辑；

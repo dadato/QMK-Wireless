@@ -1,9 +1,22 @@
-/* FR2012A 私有桥 GATT 服务实现（服务端）
- *
- * 只做「收字节 / 发字节」，协议语义全部在 core/：
- *   0xFFF1 收到 → bridge_fr2012a_link_rx()
- *   0xFFF2 通知 ← bridge_gatt_notify()
- */
+/**
+  ******************************************************************************
+  * @file    bridge_gatt_fr2012a.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   FR2012A 私有桥 GATT 服务（服务端）实现，负责 0xFFF1 写入接收与
+  *          0xFFF2 通知发送，以及 CCC 订阅状态的维护。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的 USB 接收器端口层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  * 只做「收字节 / 发字节」，协议语义全部在 core/：
+  *   0xFFF1 收到 → bridge_fr2012a_link_rx()
+  *   0xFFF2 通知 ← bridge_gatt_notify()
+  */
 #include <string.h>
 
 #include "gap_api.h"
@@ -76,6 +89,14 @@ static const gatt_attribute_t s_att_table[BGS_IDX_NB] = {
     },
 };
 
+/* ---------------------------- GATT 读写回调 ---------------------------- */
+/**
+  * @fn      bgs_msg_handler
+  * @brief   私有桥服务的 GATT 消息回调，处理属性读、属性写与链路建立/断开。
+  * @param   msg: SDK 上报的 GATT 消息（含属性索引、连接索引与数据指针）
+  * @retval  读请求返回数据长度，其余消息返回 0
+  * @note    写 0xFFF1 直接转交 core，写 CCC 只更新本地订阅标志。
+  */
 static uint16_t bgs_msg_handler(gatt_msg_t *msg)
 {
     switch (msg->msg_evt) {
@@ -119,6 +140,13 @@ static uint16_t bgs_msg_handler(gatt_msg_t *msg)
     return 0;
 }
 
+/* ------------------------------ 对外接口 ------------------------------ */
+/**
+  * @fn      bridge_gatt_init
+  * @brief   清空服务缓冲并把私有桥服务（0xFFF0/0xFFF1/0xFFF2）注册到协议栈。
+  * @param   None
+  * @retval  None
+  */
 void bridge_gatt_init(void)
 {
     memset(s_rx_value, 0, sizeof(s_rx_value));
@@ -132,12 +160,28 @@ void bridge_gatt_init(void)
     LOG_I(BRIDGE_MOD_GATT, "bridge svc id=%u", (unsigned)s_svc_id);
 }
 
+/**
+  * @fn      bridge_gatt_set_link
+  * @brief   由 GAP 层同步桥服务的链路状态。
+  * @param   conidx: 连接索引
+  * @param   up: true 表示链路建立，false 表示断链
+  * @retval  None
+  * @note    任何状态变化都会清掉通知订阅标志，等待对端重新写 CCC。
+  */
 void bridge_gatt_set_link(uint8_t conidx, bool up)
 {
     s_conidx      = up ? conidx : 0xFFu;
     s_ntf_enabled = false;
 }
 
+/**
+  * @fn      bridge_gatt_notify
+  * @brief   通过 0xFFF2 向已订阅的对端发送一段桥数据。
+  * @param   data: 待发送数据首地址，非空
+  * @param   len: 数据长度，单位字节，不超过 BRIDGE_GATT_PAYLOAD_MAX
+  * @retval  BRIDGE_OK / BRIDGE_ERR_PARAM / BRIDGE_ERR_STATE
+  * @note    BRIDGE_OK 只表示已交给协议栈，不代表对端已收到。
+  */
 int bridge_gatt_notify(const uint8_t *data, uint8_t len)
 {
     gatt_ntf_t ntf;

@@ -1,11 +1,24 @@
-/* FR2012A 接收器 USB HID 适配层实现
- *
- * 报表映射（厂商描述符，见 usb/usb_hid_user.h）：
- *   8B 键盘(6KRO) → RID 8，展开成 core 16B NKRO 位图（EP2）
- *   2B 多媒体     → RID 2 + 2B（EP2）
- *   1B 系统控制   → RID 1 + 1B（EP2）
- *   4B 鼠标       → EP1，无 RID
- */
+/**
+  ******************************************************************************
+  * @file    bridge_usb_fr2012a.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   FR2012A 接收器 USB HID 适配层实现，负责 HID 报表编码与端点排队、
+  *          远程唤醒时序、USB 标识（VID/PID/名称）动态替换与重枚举。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的 USB 接收器端口层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  * 报表映射（厂商描述符，见 usb/usb_hid_user.h）：
+  *   8B 键盘(6KRO) → RID 8，展开成 core 16B NKRO 位图（EP2）
+  *   2B 多媒体     → RID 2 + 2B（EP2）
+  *   1B 系统控制   → RID 1 + 1B（EP2）
+  *   4B 鼠标       → EP1，无 RID
+  */
 #include <string.h>
 
 #include "plf.h"
@@ -83,6 +96,14 @@ static bool s_led_pending;
 static uint8_t s_led_pending_value;
 
 /* 主循环尽量提交 HID 队首；无参数/返回值。未配置、挂起或队首忙则保留队列。 */
+/* ------------------------------ 远程唤醒 ------------------------------ */
+/**
+  * @fn      usb_remote_wakeup_poll
+  * @brief   主循环轮询总线挂起状态，需要时发出 10ms 远程唤醒信号。
+  * @param   None
+  * @retval  None
+  * @note    仅在总线挂起且 HID 队列有待发报表时才申请唤醒，唤醒间隔限 200ms。
+  */
 static void usb_remote_wakeup_poll(void)
 {
     uint32_t now;
@@ -123,6 +144,14 @@ static void usb_remote_wakeup_poll(void)
     }
 }
 
+/* ---------------------------- HID 报表队列 ---------------------------- */
+/**
+  * @fn      usb_hid_drain
+  * @brief   按到达顺序把 HID 队首报表提交到对应端点，成功后出队。
+  * @param   None
+  * @retval  None
+  * @note    总线挂起或尚未枚举时不提交，队列内容保持不变。
+  */
 static void usb_hid_drain(void)
 {
     if (s_usb_suspended || usbdev_get_device_configuration_num() == 0u) {
@@ -139,6 +168,14 @@ static void usb_hid_drain(void)
 
 /* 主循环复制一个 HID 报告；endpoint 为 EP1/EP2，data 至少 len 字节，
  * len 由内部调用保证不超过 17B。返回 OK 表示已复制/提交，满队列返回 BUSY。 */
+/**
+  * @fn      usb_hid_enqueue
+  * @brief   把一个 HID 报表复制进 8 槽环形队列，并立即尝试提交队首。
+  * @param   endpoint: 目标端点（EP1 鼠标 / EP2 键盘类报表）
+  * @param   data: 报表数据首地址，至少 len 字节
+  * @param   len: 报表长度，单位字节，内部保证不超过 17
+  * @retval  BRIDGE_OK 表示已复制入队；BRIDGE_ERR_BUSY 表示队列已满
+  */
 static int usb_hid_enqueue(uint8_t endpoint, const uint8_t *data, uint8_t len)
 {
     uint8_t tail;
@@ -158,6 +195,7 @@ static int usb_hid_enqueue(uint8_t endpoint, const uint8_t *data, uint8_t len)
 
 /* VIA：ISR 单生产者、主循环单消费者，4 槽各 32B；单调 uint8 索引相减计数，
  * __DMB 保证先复制槽再发布索引。满队列丢新报表，不覆盖尚未发送的数据。 */
+/* -------------------------- VIA（EP3 OUT）通道 -------------------------- */
 static uint8_t s_via_rx[FR_USB_RAW_QUEUE][32];
 static volatile uint8_t s_via_write;
 static volatile uint8_t s_via_read;
@@ -165,6 +203,14 @@ static volatile uint8_t s_via_read;
 /* EP3 OUT ISR 入口：data 为当前 USB 包，len 单位 B（1..64），返回无。
  * V2（仅接收器）没有 PC → 桥的 AA55 命令通道，EP3 OUT 只承载 VIA 32B 报表；
  * 允许主机按 64B 报表补零发送。满队列丢新包，无线转发留给主循环。 */
+/**
+  * @fn      bridge_usb_fr2012a_receive
+  * @brief   EP3 OUT 中断入口，把主机下发的 32B VIA 报表复制进接收环。
+  * @param   data: 当前 USB 包数据首地址
+  * @param   len: 包长度，单位字节，仅接受 32 或 64（后 32 字节须全为零）
+  * @retval  None
+  * @note    ISR 内只入队，无线转发由主循环 usb_via_poll 完成。
+  */
 void bridge_usb_fr2012a_receive(const uint8_t *data, uint16_t len)
 {
     if (data == NULL || len == 0u || len > FR_USB_RAW_SIZE) {
@@ -188,6 +234,13 @@ void bridge_usb_fr2012a_receive(const uint8_t *data, uint16_t len)
 
 /* 主循环每次尝试无线转发一份 32B VIA；无参数/返回值。
  * BUSY/GAP 保留队首重试，其余结果（包括未连接）消费该槽；ISR 绝不发无线。 */
+/**
+  * @fn      usb_via_poll
+  * @brief   主循环把 VIA 接收环中的一份 32B 报表转发到无线链路。
+  * @param   None
+  * @retval  None
+  * @note    只有暂忙（BUSY/GAP）保留队首重试，其余结果均消费该槽。
+  */
 static void usb_via_poll(void)
 {
     int rc;
@@ -206,6 +259,13 @@ static void usb_via_poll(void)
 }
 
 /* 无参数；返回总线未挂起且已配置，不代表某端点 FIFO 空闲。 */
+/* ---------------------- 桥响应 / 透传发送队列 ---------------------- */
+/**
+  * @fn      usb_ready
+  * @brief   判断 USB 总线当前是否可用于发送报表。
+  * @param   None
+  * @retval  true 表示总线未挂起且已完成配置；不代表某端点 FIFO 空闲
+  */
 static bool usb_ready(void)
 {
     return !s_usb_suspended && usbdev_get_device_configuration_num() != 0u;
@@ -214,6 +274,14 @@ static bool usb_ready(void)
 /* 主循环向 endpoint（EP3/EP4）最多提交 queue 的一个槽；返回无。
  * EP3 是 32B VIA 报表，其余（EP4 桥帧）按 64B 缓冲发送。
  * 仅 FIFO 接受后出队，未就绪或端点忙不改动队列。 */
+/**
+  * @fn      usb_queue_drain
+  * @brief   向指定端点提交 4 槽环形队列中的一槽数据。
+  * @param   queue: 待发送队列指针
+  * @param   endpoint: 目标端点，EP3 发 32B，EP4 发 64B
+  * @retval  None
+  * @note    仅端点 FIFO 接收后出队，未就绪或端点忙时队列不变。
+  */
 static void usb_queue_drain(fr_usb_queue_t *queue, uint8_t endpoint)
 {
     uint8_t len = (endpoint == ENDPOINT_3) ? 32u : FR_USB_RAW_SIZE;
@@ -227,6 +295,15 @@ static void usb_queue_drain(fr_usb_queue_t *queue, uint8_t endpoint)
 
 /* 主循环将 data 的 len 字节复制到 queue 并补零到 64B，endpoint 指定发送端点。
  * 内部调用保证 len<=64；返回 OK=接受、STATE=总线不可用、BUSY=4 槽已满。 */
+/**
+  * @fn      usb_queue_push
+  * @brief   把 len 字节数据补零到 64B 后压入环形队列并尝试提交。
+  * @param   queue: 目标队列指针
+  * @param   endpoint: 发送端点（EP3 / EP4）
+  * @param   data: 待发送数据首地址
+  * @param   len: 有效数据长度，单位字节，内部保证不超过 64
+  * @retval  BRIDGE_OK 表示已接受；BRIDGE_ERR_STATE 总线不可用；BRIDGE_ERR_BUSY 队列已满
+  */
 static int usb_queue_push(fr_usb_queue_t *queue, uint8_t endpoint,
                           const uint8_t *data, uint8_t len)
 {
@@ -250,6 +327,14 @@ static int usb_queue_push(fr_usb_queue_t *queue, uint8_t endpoint,
 /* 主循环提交完整 bridge 编码帧到 EP4；data 含帧头/CRC，len 为总字节数 8..72。
  * 校验帧头与 LEN 一致性但不重算 CRC；返回 PARAM/STATE/BUSY 或 OK。
  * OK 只承诺整帧复制到持久队列，并非主机已收；调用后可复用 data。 */
+/**
+  * @fn      bridge_usb_fr2012a_write
+  * @brief   把一个完整的桥编码帧拆分后排入 EP4 发送队列。
+  * @param   data: 帧首地址，含 AA55 帧头、LEN 字段、载荷与 CRC
+  * @param   len: 整帧长度，单位字节，范围 8..72
+  * @retval  BRIDGE_OK / BRIDGE_ERR_PARAM / BRIDGE_ERR_STATE / BRIDGE_ERR_BUSY
+  * @note    整帧原子入队，中间包不补零，只有末包补零；不重算 CRC。
+  */
 int bridge_usb_fr2012a_write(const uint8_t *data, uint16_t len)
 {
     uint8_t slots;
@@ -284,6 +369,12 @@ int bridge_usb_fr2012a_write(const uint8_t *data, uint16_t len)
 }
 
 /* 主循环查询并顺便推进 EP4；无参数，未就绪/有排队/有在飞报告均返回 true。 */
+/**
+  * @fn      bridge_usb_fr2012a_tx_busy
+  * @brief   查询 EP4 桥响应通道是否仍有数据未交给主机。
+  * @param   None
+  * @retval  true 表示总线不可用、队列有排队或端点 FIFO 仍在飞
+  */
 bool bridge_usb_fr2012a_tx_busy(void)
 {
     if (!usb_ready()) {
@@ -295,6 +386,13 @@ bool bridge_usb_fr2012a_tx_busy(void)
 
 /* 无参数/返回值；主循环最多忙等 100ms 推进 EP4，需保持 USB 中断可运行。
  * 超时或总线不可用即退出，不清队列，也不保证主机已经接收。 */
+/**
+  * @fn      bridge_usb_fr2012a_tx_flush
+  * @brief   主循环忙等推进 EP4 队列，最多等待 100ms。
+  * @param   None
+  * @retval  None
+  * @note    调度期间必须保持 USB 中断可运行；退出不代表主机已接收，也不清队列。
+  */
 void bridge_usb_fr2012a_tx_flush(void)
 {
     uint32_t start = sdk_millis();
@@ -307,6 +405,14 @@ void bridge_usb_fr2012a_tx_flush(void)
 
 /* 主循环把无线 VIA/raw payload（len=1..32B）复制并补零为 EP3 IN 的 64B 报告。
  * 返回 PARAM/STATE/BUSY 或 OK；OK 仅表示队列接受，不是 USB 交付确认。 */
+/**
+  * @fn      bridge_usb_fr2012a_tunnel_send
+  * @brief   把无线侧的 raw/VIA 载荷补零成 EP3 IN 的 64B 报告。
+  * @param   payload: 无线载荷首地址
+  * @param   len: 载荷长度，单位字节，范围 1..32
+  * @retval  BRIDGE_OK / BRIDGE_ERR_PARAM / BRIDGE_ERR_STATE / BRIDGE_ERR_BUSY
+  * @note    BRIDGE_OK 只表示已复制进异步队列，不是 USB 交付确认。
+  */
 int bridge_usb_fr2012a_tunnel_send(const uint8_t *payload, uint8_t len)
 {
     if (payload == NULL || len == 0u || len > 32u) {
@@ -317,6 +423,15 @@ int bridge_usb_fr2012a_tunnel_send(const uint8_t *payload, uint8_t len)
 
 /* name 为至少 len 字节的单字节名称，len 单位 B，截断至 FR_USB_NAME_MAX；返回无。
  * 生成 UTF-16LE 字符串描述符（高字节置零），bLength=2+2*len，写入 desc 并注册。 */
+/* ------------------------- 描述符与 USB 标识 ------------------------- */
+/**
+  * @fn      usb_build_string_desc
+  * @brief   把单字节名称逐字节扩成 UTF-16LE 字符串描述符。
+  * @param   desc: 输出描述符缓冲区，至少 2+2*len 字节
+  * @param   name: 单字节名称首地址
+  * @param   len: 名称长度，单位字节，超长截断到 FR_USB_NAME_MAX
+  * @retval  None
+  */
 static void usb_build_string_desc(uint8_t *desc, const uint8_t *name, uint8_t len)
 {
     if (len > FR_USB_NAME_MAX) {
@@ -331,6 +446,14 @@ static void usb_build_string_desc(uint8_t *desc, const uint8_t *name, uint8_t le
 }
 
 /* 产品名描述符常驻缓冲并注册到 USB 栈；不落 NV，返回无。 */
+/**
+  * @fn      usb_set_product_name
+  * @brief   生成产品名字符串描述符并注册到 USB 栈。
+  * @param   name: 单字节产品名首地址
+  * @param   len: 名称长度，单位字节
+  * @retval  None
+  * @note    描述符缓冲区常驻，不写入 NV 存储。
+  */
 static void usb_set_product_name(const uint8_t *name, uint8_t len)
 {
     usb_build_string_desc(s_product_desc, name, len);
@@ -338,6 +461,14 @@ static void usb_set_product_name(const uint8_t *name, uint8_t len)
 }
 
 /* 厂商名描述符常驻缓冲并注册到 USB 栈；不落 NV，返回无。 */
+/**
+  * @fn      usb_set_manufacture_name
+  * @brief   生成厂商名字符串描述符并注册到 USB 栈。
+  * @param   name: 单字节厂商名首地址
+  * @param   len: 名称长度，单位字节
+  * @retval  None
+  * @note    描述符缓冲区常驻，不写入 NV 存储。
+  */
 static void usb_set_manufacture_name(const uint8_t *name, uint8_t len)
 {
     usb_build_string_desc(s_manufacture_desc, name, len);
@@ -345,6 +476,14 @@ static void usb_set_manufacture_name(const uint8_t *name, uint8_t len)
 }
 
 /* 将 16 位 VID/PID 按 USB 小端布局写常驻设备描述符并注册；不落 NV，返回无。 */
+/**
+  * @fn      usb_apply_ids
+  * @brief   按 USB 小端布局把 16 位 VID/PID 写入设备描述符副本并注册。
+  * @param   vid: 厂商 ID（idVendor 字段，偏移 8）
+  * @param   pid: 产品 ID（idProduct 字段，偏移 10）
+  * @retval  None
+  * @note    只改内存副本，不写入 NV 存储。
+  */
 static void usb_apply_ids(uint16_t vid, uint16_t pid)
 {
     s_dev_desc[FR_USB_OFF_VID]     = (uint8_t)(vid & 0xFFu);
@@ -359,6 +498,13 @@ static void usb_apply_ids(uint16_t vid, uint16_t pid)
  * 切回 GPIO 输出低电平形成真实 SE0 再恢复 USB 复用与 D+ 上拉。
  * 清配置/挂起标志以阻止未枚举发送，不清本层软件队列；此函数本身不保证枚举成功。
  * 后续总线复位由 usb_reset_handler 重新注册当前 VID/PID、产品名与厂商名描述符。 */
+/**
+  * @fn      usb_reenumerate
+  * @brief   强制断开总线约 200ms 后重新连接，请求主机重读描述符。
+  * @param   None
+  * @retval  None
+  * @note    PA4/PA5 须切回 GPIO 输出低电平形成真实 SE0，单切 PS0 主机看不到断开。
+  */
 static void usb_reenumerate(void)
 {
     extern uint8_t USB_Configuration;
@@ -378,6 +524,14 @@ static void usb_reenumerate(void)
 }
 
 /* USB 挂起回调仅置共享状态；无参数/返回值，不在回调内发送无线或清队列。 */
+/* ---------------------------- USB 中断回调 ---------------------------- */
+/**
+  * @fn      usb_suspend_handler
+  * @brief   总线挂起回调，置共享挂起标志并打开 SOF 中断。
+  * @param   None
+  * @retval  None
+  * @note    回调内不做无线操作，避免长时间占用中断。
+  */
 static void usb_suspend_handler(void)
 {
     s_usb_suspended = true;
@@ -390,6 +544,13 @@ static void usb_suspend_handler(void)
 }
 
 /* USB 恢复回调只清挂起标志；无参数/返回值，无线通知由 poll 重试。 */
+/**
+  * @fn      usb_resume_handler
+  * @brief   总线恢复回调，关闭 SOF 中断并清除挂起标志。
+  * @param   None
+  * @retval  None
+  * @note    无线侧的主机电源通知由主循环 poll 重试，不在此发送。
+  */
 static void usb_resume_handler(void)
 {
     USB->IntrUSBE &= (uint8_t)~USB_INT_STATUS_SOF;
@@ -400,6 +561,13 @@ static void usb_resume_handler(void)
 
 /* 远程唤醒后主机恢复总线会重新发 SOF；以此判定总线已恢复，避免仅等 RESUME 中断。
  * 仅首次 SOF 清挂起并关掉 SOF 中断，不在此提交 HID（提交留给主循环 poll）。 */
+/**
+  * @fn      usb_sof_handler
+  * @brief   SOF 中断回调，用首个 SOF 判定远程唤醒后总线已恢复。
+  * @param   None
+  * @retval  None
+  * @note    只在挂起态处理一次，处理完立即关闭 SOF 中断以避开中断风暴。
+  */
 static void usb_sof_handler(void)
 {
     USB->IntrUSBE &= (uint8_t)~USB_INT_STATUS_SOF;
@@ -410,6 +578,13 @@ static void usb_sof_handler(void)
     }
 }
 
+/**
+  * @fn      usb_reset_handler
+  * @brief   总线复位回调，重新注册描述符与中断回调并清除唤醒/挂起状态。
+  * @param   None
+  * @retval  None
+  * @note    复位只置 s_hid_flush_pending，HID 队列由主循环丢弃以避免 ISR 并发。
+  */
 static void usb_reset_handler(void)
 {
     usb_hid_init();
@@ -432,6 +607,14 @@ static void usb_reset_handler(void)
 
 /* 启动时初始化软件队列、专用 USB PHY、IRQ 优先级 1 与回调，
  * 从 bridge_cfg 应用 VID/PID/名称后打开 D+；无参数/返回值，不等待枚举完成。 */
+/* ------------------------------ 初始化 ------------------------------ */
+/**
+  * @fn      bridge_usb_fr2012a_init
+  * @brief   初始化 USB 软件队列、专用 PHY、IRQ 优先级与回调，并套用 NV 中的 USB 标识。
+  * @param   None
+  * @retval  None
+  * @note    末尾打开 D+ 上拉，不等待枚举完成；标识来自 bridge_cfg。
+  */
 void bridge_usb_fr2012a_init(void)
 {
     const bridge_cfg_t *cfg;
@@ -497,6 +680,14 @@ void bridge_usb_fr2012a_init(void)
 
 /* 主循环应用非零 16 位 VID/PID 并请求重枚举；返回 PARAM 或 OK。
  * 不负责 NV 持久化；OK 不表示主机重新枚举已经完成。 */
+/**
+  * @fn      bridge_usb_fr2012a_set_ids
+  * @brief   应用新的 16 位 VID/PID 并请求主机重新枚举。
+  * @param   vid: 厂商 ID，0 视为非法
+  * @param   pid: 产品 ID，0 视为非法
+  * @retval  BRIDGE_OK 或 BRIDGE_ERR_PARAM
+  * @note    不负责 NV 持久化；BRIDGE_OK 不表示主机已完成重枚举。
+  */
 int bridge_usb_fr2012a_set_ids(uint16_t vid, uint16_t pid)
 {
     if ((vid == 0u) || (pid == 0u)) {
@@ -511,6 +702,14 @@ int bridge_usb_fr2012a_set_ids(uint16_t vid, uint16_t pid)
 
 /* 主循环复制 name 的 len 字节（非零，超长截断）并请求重枚举；返回 PARAM 或 OK。
  * 不写 NV，不解码 UTF-8，OK 不表示主机已读取名称。 */
+/**
+  * @fn      bridge_usb_fr2012a_set_name
+  * @brief   替换产品名字符串描述符并请求主机重新枚举。
+  * @param   name: 单字节产品名首地址，非空
+  * @param   len: 名称长度，单位字节，超长截断
+  * @retval  BRIDGE_OK 或 BRIDGE_ERR_PARAM
+  * @note    不写 NV、不解码 UTF-8；BRIDGE_OK 不表示主机已读取名称。
+  */
 int bridge_usb_fr2012a_set_name(const uint8_t *name, uint8_t len)
 {
     if ((name == NULL) || (len == 0u)) {
@@ -524,6 +723,14 @@ int bridge_usb_fr2012a_set_name(const uint8_t *name, uint8_t len)
 
 /* 主循环复制 name 的 len 字节（非零，超长截断）并请求重枚举；返回 PARAM 或 OK。
  * 不写 NV，不解码 UTF-8，OK 不表示主机已读取名称。 */
+/**
+  * @fn      bridge_usb_fr2012a_set_manufacturer
+  * @brief   替换厂商名字符串描述符并请求主机重新枚举。
+  * @param   name: 单字节厂商名首地址，非空
+  * @param   len: 名称长度，单位字节，超长截断
+  * @retval  BRIDGE_OK 或 BRIDGE_ERR_PARAM
+  * @note    不写 NV、不解码 UTF-8；BRIDGE_OK 不表示主机已读取名称。
+  */
 int bridge_usb_fr2012a_set_manufacturer(const uint8_t *name, uint8_t len)
 {
     if ((name == NULL) || (len == 0u)) {
@@ -538,6 +745,15 @@ int bridge_usb_fr2012a_set_manufacturer(const uint8_t *name, uint8_t len)
 /* in 为 8B 6KRO（mod、保留、6 个 usage），out 至少 17B；返回无。
  * 输出 [0]=RID8，[1]=修饰键，[2..16]=usage 4..123 的 120 位位图；
  * 忽略保留字节与范围外 usage，不扩展为大于 core 定义的位图。 */
+/* ---------------------------- HID 报表编码 ---------------------------- */
+/**
+  * @fn      usb_pack_nkro
+  * @brief   把 8B 6KRO 键盘报表展开成 17B RID8 NKRO 位图报表。
+  * @param   in: 6KRO 报表首地址，[0] 修饰键，[2..7] 为 6 个 usage
+  * @param   out: 输出缓冲区，至少 17 字节
+  * @retval  None
+  * @note    只映射 usage 4..123，忽略保留字节与范围外 usage。
+  */
 static void usb_pack_nkro(const uint8_t *in, uint8_t out[17])
 {
     memset(out, 0, 17u);
@@ -557,6 +773,14 @@ static void usb_pack_nkro(const uint8_t *in, uint8_t out[17])
 
 /* 31B NKEY 报表 = 1B 修饰键 + 30B 位图（usage 0..239，bit n=usage n）。
  * 接收器 USB RID8 只暴露 usage 4..123 的 120 位（15B），按位右移 4 位截取。 */
+/**
+  * @fn      usb_pack_nkro31
+  * @brief   把 31B NKEY 报表截取成 17B RID8 报表（usage 右移 4 位）。
+  * @param   in: NKEY 报表首地址，[0] 修饰键，[1..30] 为 usage 0..239 位图
+  * @param   out: 输出缓冲区，至少 17 字节
+  * @retval  None
+  * @note    USB RID8 只暴露 usage 4..123 的 120 位（15B）。
+  */
 static void usb_pack_nkro31(const uint8_t *in, uint8_t out[17])
 {
     memset(out, 0, 17u);
@@ -570,6 +794,14 @@ static void usb_pack_nkro31(const uint8_t *in, uint8_t out[17])
 /* 主循环按 len（B）识别无 RID 的无线 HID：4B 鼠标→EP1；8B 6KRO、
  * 16B NKRO 或 31B NKEY→EP2 RID8；2B 消费者→RID2+usage_LE；1B 系统→RID1+位掩码。
  * payload 在返回前已复制；返回 PARAM/STATE/UNSUPPORTED/BUSY 或 OK（异步接受）。 */
+/**
+  * @fn      bridge_usb_fr2012a_send
+  * @brief   按报表长度识别无线 HID 类型，编码后分别提交到 EP1 / EP2。
+  * @param   payload: 无线侧报表首地址
+  * @param   len: 报表长度，单位字节（4 鼠标 / 8 6KRO / 16 NKRO / 31 NKEY / 2 消费者 / 1 系统）
+  * @retval  BRIDGE_OK / BRIDGE_ERR_PARAM / BRIDGE_ERR_STATE / BRIDGE_ERR_UNSUPPORTED / BRIDGE_ERR_BUSY
+  * @note    总线挂起时仍允许入队，由 poll 先发远程唤醒再提交。
+  */
 int bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len)
 {
     uint8_t s_report[17];
@@ -631,6 +863,14 @@ int bridge_usb_fr2012a_send(const uint8_t *payload, uint8_t len)
 
 /* 主循环周期入口，无参数/返回值：转发一份 VIA、推进 HID/EP4/EP3 队列，
  * 再把最新 LED/挂起状态发向 BLE；失败保留状态重试，不在 USB ISR 内做无线操作。 */
+/* ---------------------------- 主循环周期入口 ---------------------------- */
+/**
+  * @fn      bridge_usb_fr2012a_poll
+  * @brief   主循环周期入口：转发 VIA、推进各发送队列，并把 LED/挂起状态回传 BLE。
+  * @param   None
+  * @retval  None
+  * @note    发送失败保留状态下次重试；所有无线操作只在此处执行。
+  */
 void bridge_usb_fr2012a_poll(void)
 {
     static uint16_t s_dbg_status = DEVICE_STATUS_D1_REMOTE_WAKEUP;
@@ -671,6 +911,15 @@ void bridge_usb_fr2012a_poll(void)
  * =========================================================================== */
 
 /* rid 由新栈按 len 推导，旧调用点的 rid 参数仅保留签名兼容。 */
+/**
+  * @fn      bridge_usb_fr2012a_send_report
+  * @brief   按报表 ID 把一份 HID 报表转发到 EP1 / EP2。
+  * @param   rid: 报表 ID（0 鼠标，1 系统控制，2 消费者，8 NKRO 键盘）
+  * @param   payload: 去掉报表 ID 后的有效载荷首地址
+  * @param   len: 有效载荷长度，单位字节，超长按描述符截断
+  * @retval  BRIDGE_OK / BRIDGE_ERR_PARAM / BRIDGE_ERR_UNSUPPORTED / BRIDGE_ERR_STATE / BRIDGE_ERR_BUSY
+  * @note    与 bridge_usb_fr2012a_send 走同一队列，仅入队成功才返回 BRIDGE_OK。
+  */
 int bridge_usb_fr2012a_send_report(uint8_t rid, const uint8_t *payload, uint8_t len)
 {
     (void)rid;
@@ -678,12 +927,27 @@ int bridge_usb_fr2012a_send_report(uint8_t rid, const uint8_t *payload, uint8_t 
 }
 
 /* 无线 raw/VIA 回送主机：等价于 EP3 IN 透传。 */
+/**
+  * @fn      bridge_usb_fr2012a_raw_in
+  * @brief   把无线侧的 raw 帧补零成 64B 报告，从 EP3 IN 返回 VIA 工具。
+  * @param   payload: raw 帧首地址，长度须不小于帧头内的 LEN 字段
+  * @param   len: 整帧长度，单位字节，范围 1..64
+  * @retval  BRIDGE_OK / BRIDGE_ERR_PARAM / BRIDGE_ERR_STATE / BRIDGE_ERR_BUSY
+  * @note    BRIDGE_OK 只表示已复制进异步队列，不是 USB 交付确认。
+  */
 int bridge_usb_fr2012a_raw_in(const uint8_t *payload, uint8_t len)
 {
     return bridge_usb_fr2012a_tunnel_send(payload, len);
 }
 
 /* 无线断链：主机侧全键释放，避免悬挂按键。 */
+/**
+  * @fn      port_hid_release_all
+  * @brief   按描述符定义的“全零”报表，向键盘/鼠标/系统/消费者四类端点各发一次。
+  * @param   None
+  * @retval  None
+  * @note    用于通道切换等场景兜底释放按住的键；队列满时静默丢弃，不重试。
+  */
 void port_hid_release_all(void)
 {
     static const uint8_t zeros[BRIDGE_REPORT_NKRO_LEN] = {0};
@@ -695,6 +959,13 @@ void port_hid_release_all(void)
     (void)bridge_usb_fr2012a_send(zeros, BRIDGE_REPORT_SYSTEM_LEN);
 }
 
+/**
+  * @fn      bridge_usb_fr2012a_link_disconnected
+  * @brief   无线链路断开回调，把四类 HID 报表全部置零以释放主机侧按住的键。
+  * @param   None
+  * @retval  None
+  * @note    HID 侧只是补发“全零报表”，不在这里拆链路；队列满时静默丢弃。
+  */
 void bridge_usb_fr2012a_link_disconnected(void)
 {
     port_hid_release_all();

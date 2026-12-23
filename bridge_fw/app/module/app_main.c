@@ -1,3 +1,21 @@
+/**
+  ******************************************************************************
+  * @file    app_main.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   三模无线桥接固件键盘侧模组的应用层组装根。
+  *          持有唯一的静态 system_context_t，把 HAL、链路、电源与协议 UART
+  *          各层依赖接起来，并驱动永不返回的主循环。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
 #include "app_context.h"
 
 #include <string.h>
@@ -23,19 +41,22 @@
  * 然后跑主循环。没有任何其它模块会创建单例。
  */
 
+/* STATUS 状态帧的周期上报间隔，单位 ms。 */
 #define APP_STATUS_PUBLISH_INTERVAL_MS 200u
 
 extern void platform_hal_init(hal_context_t *hal);
 extern const link_ble_backend_t platform_ble_backend;
 extern const link_dongle_backend_t platform_dongle_backend;
 
+/* ------------------------------ 全局状态 ------------------------------ */
+
 /* 固件里唯一的全局上下文（只给 SDK 回调做桥接用）。 */
 static system_context_t s_system;
-static bool s_stack_sleep_disabled = true;
-static bool s_enter_boot_pending;
-static uint32_t s_enter_boot_at_ms;
-static bool s_deep_sleep_pending;
-static uint32_t s_deep_sleep_at_ms;
+static bool s_stack_sleep_disabled = true;      /* true = 暂不允许协议栈入睡 */
+static bool s_enter_boot_pending;               /* 已登记进入 BOOT，等 ACK 发完再复位 */
+static uint32_t s_enter_boot_at_ms;             /* 登记进入 BOOT 的时刻，单位 ms */
+static bool s_deep_sleep_pending;               /* 深睡已受理，等 ACK 发完再入睡 */
+static uint32_t s_deep_sleep_at_ms;             /* 深睡受理时刻，单位 ms */
 /* 深睡唤醒后 flash 命令通道失效，必须整机复位回干净状态（见 proj_main 说明）。 */
 static bool s_wake_reboot_pending;
 static uint32_t s_wake_reboot_at_ms;
@@ -43,6 +64,17 @@ static bool s_host_power_valid;
 static uint8_t s_host_power_state;
 static bool s_host_power_pending;
 
+/* ------------------------------ 主机电源状态 ------------------------------ */
+
+/**
+  * @fn      app_on_host_power
+  * @brief   接收接收器经桥链路上报的主机（PC）电源状态，并登记待上报事件
+  * @param   state: 0 = awake（主机唤醒），非 0 = suspend（主机挂起），内部归一化为 0/1
+  * @retval  None
+  * @note    本函数只置位待发标志，真正的 PROTOCOL_V2_EVT_HOST_POWER_CHANGED
+  *          由主循环里的 app_emit_state_events() 统一发出（发送失败下一拍重试）；
+  *          与上次状态相同则不重复上报。
+  */
 void app_on_host_power(uint8_t state)
 {
     state = (uint8_t)(state != 0u ? 1u : 0u);
@@ -53,6 +85,12 @@ void app_on_host_power(uint8_t state)
     }
 }
 
+/**
+  * @fn      app_get_context
+  * @brief   取得固件中唯一的全局系统上下文
+  * @param   None
+  * @retval  指向静态 system_context_t 的指针，永不返回 NULL
+  */
 system_context_t *app_get_context(void)
 {
     return &s_system;
@@ -64,6 +102,13 @@ extern void dis_set_pnp_id(uint16_t vid, uint16_t pid);
 extern void dis_set_manufacturer_name(const char *name, uint8_t length);
 extern void dis_set_model_name(const char *name, uint8_t length);
 
+/**
+  * @fn      text_is_visible
+  * @brief   校验一段文本是否全部由可打印 ASCII 组成且至少含一个非空格字符
+  * @param   text: 待校验的字节序列
+  * @param   length: 字节数
+  * @retval  true = 可显示且非全空格；false = 含不可打印字符或整段只有空格
+  */
 static bool text_is_visible(const uint8_t *text, uint8_t length)
 {
     uint8_t i;
@@ -80,7 +125,17 @@ static bool text_is_visible(const uint8_t *text, uint8_t length)
     return visible;
 }
 
-/* 运行期修改 DIS 制造商名称 / 型号（产品）名称；写 Flash 后再立即应用。 */
+/* ------------------------------ BLE 身份类命令 ------------------------------ */
+
+/**
+  * @fn      handle_ble_identity_command
+  * @brief   运行期修改 DIS 制造商名称 / 型号（产品）名称；写 Flash 后再立即应用到 GATT
+  * @param   frame: 收到的 V2 命令帧，payload[0] 为 SET_BLE_MANUFACTURER 或
+  *                 SET_BLE_PRODUCT_NAME，payload[1] 为参数长度，payload[2] 起为文本
+  * @retval  true = 已落盘并应用；false = 帧非法、文本不可显示或落盘失败
+  * @note    参数长度为 0 表示恢复该字段的编译期默认值；
+  *          制造商与产品名总是作为同一条记录整块写入。
+  */
 static bool handle_ble_identity_command(const protocol_v2_frame_t *frame)
 {
     char manufacturer[BOND_STORE_BLE_MANUFACTURER_MAX + 1u];
@@ -138,6 +193,13 @@ static bool handle_ble_identity_command(const protocol_v2_frame_t *frame)
 /* APP 编译日期时间，来自编译器内置 __DATE__("Mmm dd yyyy") 与 __TIME__("HH:MM:SS")。 */
 static const char s_build_date_time[] = __DATE__ " " __TIME__;
 
+/**
+  * @fn      build_time_payload
+  * @brief   把编译期日期时间解析成 8 字节的 GET_BUILD_TIME 应答载荷
+  * @param   payload: 输出缓冲，长度 8；依次为年（小端 2 字节）、月、日、时、分、秒、保留 0
+  * @retval  None
+  * @note    只做字符串拆解，不做日历合法性校验；月名匹配失败时回落到 1 月。
+  */
 static void build_time_payload(uint8_t payload[8])
 {
     static const char month_names[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
@@ -169,7 +231,13 @@ static void build_time_payload(uint8_t payload[8])
     payload[7] = 0u;
 }
 
-/* 运行期修改模组 BLE HID 的 DIS PnP VID/PID；先落盘校验，再立即应用到 GATT。 */
+/**
+  * @fn      handle_ble_ids_command
+  * @brief   运行期修改模组 BLE HID 的 DIS PnP VID/PID；先落盘校验，再立即应用到 GATT
+  * @param   ctx: 系统上下文（本函数不使用，保留以统一命令处理函数签名）
+  * @param   frame: SET_BLE_IDS 命令帧，payload[2..3] 为 VID、payload[4..5] 为 PID（小端）
+  * @retval  true = 已落盘并应用；false = 帧格式不符、VID/PID 为 0 或落盘失败
+  */
 static bool handle_ble_ids_command(system_context_t *ctx,
                                    const protocol_v2_frame_t *frame)
 {
@@ -194,7 +262,15 @@ static bool handle_ble_ids_command(system_context_t *ctx,
     return true;
 }
 
-/* 外部输入模式应用主控电量；自主采样模式禁止覆盖。 */
+/* ------------------------------ 电量与板级配置命令 ------------------------------ */
+
+/**
+  * @fn      handle_battery_status_command
+  * @brief   外部输入模式下应用主控上报的电量；自采样模式禁止被覆盖
+  * @param   ctx: 系统上下文，提供电源管理与链路控制器
+  * @param   frame: SET_BATTERY_STATUS 命令帧，payload[2] 为电量百分比，payload[3] 为状态位
+  * @retval  true = 已应用并刷新 STATUS；false = 帧格式不符或电源模块拒绝
+  */
 static bool handle_battery_status_command(system_context_t *ctx,
                                           const protocol_v2_frame_t *frame)
 {
@@ -222,14 +298,17 @@ static bool handle_battery_status_command(system_context_t *ctx,
     return true;
 }
 
-/*
- * 板级配置命令。它们走同一条链路，但和无线状态机毫无关系，
- * 所以放在这里处理而不是丢给 link_controller：
- * 配置属于产品，不属于链路。
- *
- * 成功 ACK 确认业务受理；配置的持久化和无线送达仍需单独确认。
- * 主控通过 STATUS.profile_tag 或 GET_PIN_STATE 确认实际配置。
- */
+/**
+  * @fn      handle_pin_config_command
+  * @brief   处理板级引脚表配置命令：SET / COMMIT / RESET / GET_PIN_STATE
+  * @param   ctx: 系统上下文，提供电源来源信息与协议 UART 发送通道
+  * @param   frame: 已通过格式校验的 V2 命令帧，payload[0] 为命令号
+  * @retval  true = 命令被受理（GET_PIN_STATE 以状态帧发出）；false = 拒绝
+  * @note    这些命令走同一条协议链路，但和无线状态机毫无关系，所以放在应用层处理
+  *          而不是丢给 link_controller：配置属于产品，不属于链路。
+  *          成功 ACK 只确认业务受理；配置的持久化和无线送达仍需单独确认，
+  *          主控通过 STATUS.profile_tag 或 GET_PIN_STATE 确认实际配置。
+  */
 static bool handle_pin_config_command(system_context_t *ctx,
                                       const protocol_v2_frame_t *frame)
 {
@@ -308,6 +387,18 @@ static bool handle_pin_config_command(system_context_t *ctx,
 
 static bool process_event_accepted(system_context_t *ctx, const app_event_t *event);
 
+/* ------------------------------ 事件派发 ------------------------------ */
+
+/**
+  * @fn      uart_event_cb
+  * @brief   协议 UART 层的事件回调：把事件交给应用层处理并把结果映射成 ACK 错误码
+  * @param   owner_ctx: 事件拥有者上下文，此处即 system_context_t
+  * @param   event: 待处理的应用事件
+  * @param   user_data: 输出参数，指向 protocol_v2_error_t 接收处理结果，可为 NULL
+  * @retval  None
+  * @note    报告拥塞可用原序号重试，故映射为 BUSY；命令业务失败用
+  *          LINK_UNAVAILABLE 明确拒绝。
+  */
 static void uart_event_cb(void *owner_ctx, const app_event_t *event, void *user_data)
 {
     bool accepted = process_event_accepted((system_context_t *)owner_ctx, event);
@@ -322,16 +413,38 @@ static void uart_event_cb(void *owner_ctx, const app_event_t *event, void *user_
     }
 }
 
+/**
+  * @fn      app_publish_event
+  * @brief   对外的事件投递入口，按异步方式处理一条应用事件
+  * @param   ctx: 系统上下文
+  * @param   event: 待处理的应用事件
+  * @retval  None
+  */
 void app_publish_event(system_context_t *ctx, const app_event_t *event)
 {
     app_process_event(ctx, event);
 }
 
+/**
+  * @fn      app_process_event
+  * @brief   处理一条应用事件，丢弃处理结果（结果只用于 ACK 应答）
+  * @param   ctx: 系统上下文
+  * @param   event: 待处理的应用事件
+  * @retval  None
+  */
 void app_process_event(system_context_t *ctx, const app_event_t *event)
 {
     (void)process_event_accepted(ctx, event);
 }
 
+/**
+  * @fn      process_event_accepted
+  * @brief   事件派发核心：按事件 ID 与命令号分流到各业务处理路径
+  * @param   ctx: 系统上下文
+  * @param   event: 待处理的应用事件，payload 指向解码后的 V2 帧
+  * @retval  true = 事件已被受理（ACK 成功）；false = 拒绝（ACK 带错误码）
+  * @note    命令按命令号细分处理，专用处理失败不会落入默认分支被当成成功。
+  */
 static bool process_event_accepted(system_context_t *ctx, const app_event_t *event)
 {
     const protocol_v2_frame_t *frame;
@@ -349,6 +462,7 @@ static bool process_event_accepted(system_context_t *ctx, const app_event_t *eve
         /* 按命令号分流，专用处理失败不能落入默认分支被当成成功。 */
         switch ((protocol_v2_command_id_t)frame->payload[0]) {
         case PROTOCOL_V2_CMD_ENTER_BOOT:
+            /* 先向 BOOT 登记请求，成功后才挂起软复位动作。 */
             if (fr_boot_request() != BRIDGE_OK) {
                 return false;
             }
@@ -356,6 +470,14 @@ static bool process_event_accepted(system_context_t *ctx, const app_event_t *eve
             s_enter_boot_at_ms = ctx->hal.system->get_tick_ms();
             return true;
         case PROTOCOL_V2_CMD_DEEP_SLEEP:
+            /*
+             * 深睡受理条件：
+             *   - USB 直连模式下无线收发本来就不是通路，不进入模组深睡；
+             *   - 射频测试进行中或已排队复位时不能睡，否则测试状态会丢；
+             *   - 链路控制器必须先完成入睡准备（停广播／断连）。
+             * 通过后只置起延迟标志，真正入睡在主循环里等 ACK 发完再做，
+             * 因为主控需要先收到这条命令的成功应答。
+             */
             if (ctx->device.mode == DEVICE_MODE_USB ||
                 ctx->link.rf_test_active || ctx->link.rf_test_reset_pending ||
                 !link_controller_enter_deep_sleep(&ctx->link)) {
@@ -470,6 +592,8 @@ static bool process_event_accepted(system_context_t *ctx, const app_event_t *eve
     }
 }
 
+/* ------------------------------ 状态与事件上报 ------------------------------ */
+
 /*
  * STATUS 每 200ms 上报一次；每帧都全量打印会把控制台刷爆。
  * 所以 INFO 那一行只在主控真正关心的字段发生变化时才打，
@@ -478,6 +602,7 @@ static bool process_event_accepted(system_context_t *ctx, const app_event_t *eve
 static uint8_t s_status_snapshot[8];
 static bool s_status_snapshot_valid;
 
+/* 事件上报用的已上报快照：用来判断哪一类事件相对上次确实发生了变化。 */
 typedef struct {
     bool valid;
     uint8_t mode;
@@ -490,7 +615,13 @@ typedef struct {
 
 static state_event_snapshot_t s_state_events;
 
-/* 链路/充电/低电状态变化主动上报；发送失败时下一拍重试。 */
+/**
+  * @fn      app_emit_state_events
+  * @brief   链路／充电／低电／主机电源状态变化时主动上报事件
+  * @param   ctx: 系统上下文
+  * @retval  None
+  * @note    每条事件只有在发送成功后才更新已上报快照，发送失败时下一拍自动重试。
+  */
 static void app_emit_state_events(system_context_t *ctx)
 {
     protocol_v2_event_t event;
@@ -570,6 +701,13 @@ static void app_emit_state_events(system_context_t *ctx)
     }
 }
 
+/**
+  * @fn      publish_status
+  * @brief   组装并下发一帧 STATUS 状态帧，必要时打印一行 INFO 日志
+  * @param   ctx: 系统上下文
+  * @retval  None
+  * @note    与上一帧前 8 字节不一致时才打印，避免 5 次/秒的控制台刷屏。
+  */
 static void publish_status(system_context_t *ctx)
 {
     protocol_v2_status_t status;
@@ -599,6 +737,16 @@ static void publish_status(system_context_t *ctx)
     (void)uart_link_send_status(&ctx->uart_link, &status);
 }
 
+/* ------------------------------ 初始化与主循环 ------------------------------ */
+
+/**
+  * @fn      app_init
+  * @brief   按固定顺序初始化各层并完成依赖接线，使系统可以进入主循环
+  * @param   ctx: 待初始化的系统上下文，由调用方提供存储
+  * @retval  None
+  * @note    初始化顺序存在强依赖：HAL → flash/bond_store → 引脚表 → 设备状态 →
+  *          平台适配 → 链路/电源/UART → GATT 服务注册，详见各段注释。
+  */
 void app_init(system_context_t *ctx)
 {
     if (ctx == NULL) {
@@ -683,10 +831,15 @@ void app_init(system_context_t *ctx)
     /* USB 由主控直连，RF 不启动模组 USB 事件桥。 */
 }
 
-/*
- * BLE 协议栈调度和睡眠原来写在主循环里。
- * 留在组装根里，SDK 依赖才能只出现在顶层。
- */
+/**
+  * @fn      run_stack_and_sleep
+  * @brief   驱动一次 BLE 协议栈调度，并在允许时让协议栈进入低功耗睡眠
+  * @param   None
+  * @retval  None
+  * @note    BLE 协议栈调度和睡眠原来写在主循环里；留在组装根里，
+  *          SDK 依赖才能只出现在顶层。睡眠检查期间需要关全局中断，
+  *          避免检查与入睡之间被中断打断。
+  */
 static void run_stack_and_sleep(void)
 {
     if (ble_stack_schedule_allow()) {
@@ -702,6 +855,14 @@ static void run_stack_and_sleep(void)
     }
 }
 
+/**
+  * @fn      app_run
+  * @brief   应用主循环：协议 UART 收发、链路/电源节拍、状态上报与延迟动作，永不返回
+  * @param   ctx: 已初始化的系统上下文
+  * @retval  None
+  * @note    三个延迟动作（唤醒后复位、进入 BOOT、深睡）各自的等待期间只喂狗和跑协议栈，
+  *          其余业务全部跳过，保证复位／入睡时不会插入无关动作。
+  */
 void app_run(system_context_t *ctx)
 {
     uint32_t now_ms;
@@ -712,9 +873,11 @@ void app_run(system_context_t *ctx)
     for (;;) {
         now_ms = ctx->hal.system->get_tick_ms();
 
+        /* ------------------------------ 协议 UART 收发 ------------------------------ */
         hal_uart_poll_tx_complete();
         uart_link_tick(&ctx->uart_link, now_ms);
         uart_link_poll(&ctx->uart_link); /* 解码与派发，接收走中断。 */
+        /* ------------------------------ 唤醒后整机复位 ------------------------------ */
         if (s_wake_reboot_pending) {
             uint32_t waited = (uint32_t)(now_ms - s_wake_reboot_at_ms);
 
@@ -724,6 +887,7 @@ void app_run(system_context_t *ctx)
                 fr_boot_reset();
             }
         }
+        /* ------------------------------ 进入 BOOT ------------------------------ */
         if (s_enter_boot_pending) {
             /* 等 ACK 发完再软复位，BOOT 依据持久化 REQUEST 驻留收包模式。 */
             if ((uint32_t)(now_ms - s_enter_boot_at_ms) >= 20u &&
@@ -736,6 +900,16 @@ void app_run(system_context_t *ctx)
             run_stack_and_sleep();
             continue;
         }
+        /* ------------------------------ 深睡 ------------------------------ */
+        /*
+         * 深睡流程：
+         *   1) 命令处理阶段已由 link_controller_enter_deep_sleep() 完成链路侧准备，
+         *      这里等成功 ACK 真正发完（≥20ms 且 UART 空闲）才真正入睡；
+         *   2) 调用 platform_deep_sleep_enter()，主控通过协议 UART RX 唤醒模组；
+         *   3) 醒来后（无论这次是否真睡下去）都回一帧 PROTOCOL_V2_EVT_WAKEUP，
+         *      再补一帧 STATUS，让主控立即得知模块已在线；
+         *   4) 真睡过的话再排队一次整机复位，复位前保留 20ms 让上面两帧发完。
+         */
         if (s_deep_sleep_pending) {
             /* 等 ACK 发完再进真正深睡；主控通过协议 UART RX 唤醒。 */
             if ((uint32_t)(now_ms - s_deep_sleep_at_ms) >= 20u &&
@@ -780,6 +954,7 @@ void app_run(system_context_t *ctx)
             continue;
         }
 
+        /* ------------------------------ 周期业务 ------------------------------ */
         link_controller_tick(&ctx->link, now_ms);
         power_manager_tick(&ctx->power, now_ms);
         platform_compat_poll(ctx);

@@ -416,7 +416,8 @@
         case 'get': {
           switch (vid) {
             case VIA_RGBM.BRIGHTNESS:
-              vd[3] = Math.round(this.rgb.enabled ? ((this.rgb.val * 0xFF) / LD7.rgbMaxBrightness) : 0);
+              /* 与固件一致：整数截断映射（rgb_matrix_get_val()*255/MAX） */
+              vd[3] = this.rgb.enabled ? Math.floor((this.rgb.val * 0xFF) / LD7.rgbMaxBrightness) : 0;
               break;
             case VIA_RGBM.EFFECT:
               vd[3] = this.rgb.enabled ? this.rgb.mode : 0;
@@ -437,7 +438,8 @@
         case 'set': {
           switch (vid) {
             case VIA_RGBM.BRIGHTNESS: {
-              var b = Math.round((vd[3] * LD7.rgbMaxBrightness) / 0xFF);
+              /* 与固件一致：整数截断映射（value*MAX/255） */
+              var b = Math.floor((vd[3] * LD7.rgbMaxBrightness) / 0xFF);
               this.rgb.val = clamp(b, 0, LD7.rgbMaxBrightness);
               this.rgb.enabled = this.rgb.enabled || (b > 0);
               break;

@@ -1,6 +1,21 @@
-/* 芯片适配层（port/fr2012a）对上层暴露的**唯一**入口。
- *
- * 芯片适配层对上层暴露的**唯一**入口；app/、core/、web/ 均不感知芯片差异：
+/**
+  ******************************************************************************
+  * @file    bridge_chip.h
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   FR2012A 芯片适配层对上层暴露的唯一入口：上电引导与主循环轮询，
+  *          app/、core/、web/ 均通过本头文件隔离芯片差异。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的 USB 接收器端口层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
+/* 芯片适配层（port/fr2012a）对上层暴露的**唯一**入口；app/、core/、web/ 均不感知芯片差异：
  *
  *   app/main.c（或本端口自带的 user_main）──bridge_chip.h──► port/fr2012a ──► core/
  *
@@ -13,10 +28,20 @@
 #ifndef BRIDGE_CHIP_H
 #define BRIDGE_CHIP_H
 
-/* 上电引导：系统时钟 → MAC/BLE 协议栈 → 桥服务注册 → core 初始化。 */
+/**
+  * @brief  上电引导：系统时钟 → MAC/BLE 协议栈 → 桥服务注册 → core 初始化。
+  * @param  None
+  * @retval None
+  * @note   接收器侧另在此完成 USB HID 复合设备初始化与看门狗启动。
+  */
 void bridge_chip_boot(void);
 
-/* 每轮主循环：串口 TX 排空 → BLE 连接维护 → USB(Dongle) → core 主循环。 */
+/**
+  * @brief  每轮主循环：串口 TX 排空 → BLE 连接维护 → USB(Dongle) → core 主循环。
+  * @param  None
+  * @retval None
+  * @note   接收器 APP 由本函数每轮喂 5 秒看门狗。
+  */
 void bridge_chip_poll(void);
 
 #endif /* BRIDGE_CHIP_H */

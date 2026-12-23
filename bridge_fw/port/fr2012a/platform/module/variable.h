@@ -1,3 +1,21 @@
+/**
+  ******************************************************************************
+  * @file    variable.h
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   键盘侧全局变量与位标志定义。
+  *          声明系统状态结构体、基础整型别名、位操作联合体，
+  *          以及跨模块共享的全局变量与 UDATA0 位标志宏。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组平台层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
 #ifndef __VARIALBE_H__
 #define __VARIALBE_H__
 
@@ -6,33 +24,48 @@
 #include <stdbool.h>
 #include "config.h"
 
-/* RF ����ָʾ */
+/* RF 动作指示 */
+/**
+  * @brief  RF 动作请求类型。
+  * @note   RF_ACTION_RECONNECT 表示需要回连（huilian），
+  *         RF_ACTION_PAIRING 表示需要配对（pairing）。
+  */
 typedef enum {
-    RF_ACTION_NONE,        // �޶���
-    RF_ACTION_RECONNECT,   // ��Ҫ������huilian��
-    RF_ACTION_PAIRING      // ��Ҫ��ԣ�pairing��
+    RF_ACTION_NONE,        // 无动作
+    RF_ACTION_RECONNECT,   // 需要回连（huilian）
+    RF_ACTION_PAIRING      // 需要配对（pairing）
 } RF_Action_t;
 
+/**
+  * @brief  系统运行状态汇总。
+  * @note   汇总工作模式、当前 BLE/Dongle 通道、连接与 LED 状态、
+  *         电池信息、各通道绑定索引，以及 Flash 保存／复位请求标志。
+  */
 typedef struct {
     uint8_t work_mode;            // BLE_MODE / DONGLE_MODE / USB_MODE
-    uint8_t ble_channel;          // ��ǰBLEͨ������ (0~2)
-    uint8_t dongle_channel;       // ��ǰDongleͨ�� (����)
+    uint8_t ble_channel;          // 当前BLE通道索引 (0~2)
+    uint8_t dongle_channel;       // 当前Dongle通道 (保留)
     uint8_t connect_status;       // STA_Disconnect / STA_Huilian / STA_Pairing / STA_Connect
-    uint8_t led_status;           // ����LED״̬��λ���룩
-    uint16_t battery_mv;          // ��ص�ѹ (mV)
-    uint8_t battery_percent;      // �����ٷֱ� 0~100
+    uint8_t led_status;           // 键盘LED状态（位掩码）
+    uint16_t battery_mv;          // 电池电压 (mV)
+    uint8_t battery_percent;      // 电量百分比 0~100
     bool is_charging;
     bool is_full;
-    bool is_offline;              // ����Dongleģʽ���ж��豸�Ƿ�����
+    bool is_offline;              // 用于Dongle模式下判断设备是否在线
 
-    uint8_t idx_tab[6];           // �洢��ͨ���İ�����
-    bool need_save_idx;           // ��Ҫ����������Flash
-    bool need_reset;              // ��Ҫ��λMCU
+    uint8_t idx_tab[6];           // 存储各通道的绑定索引
+    bool need_save_idx;           // 需要保存索引到Flash
+    bool need_reset;              // 需要复位MCU
 	
-	RF_Action_t rf_action;      // ������RF ����ָʾ
+	RF_Action_t rf_action;      // 新增：RF 动作指示
 } SystemState_t;
 
+/* 全局系统状态实例，各模块共享读写。 */
 extern SystemState_t g_sys;
+/**
+  * @brief  整型宽度别名宏组。
+  * @note   仅为兼容旧代码保留，新代码建议直接使用 <stdint.h> 的定宽类型。
+  */
 /******************************************************************************/
 #define  S8     signed char
 #define  S16    signed short int 
@@ -45,6 +78,10 @@ extern SystemState_t g_sys;
 #define  U64    unsigned       __INT64
 
 /******************************************************************************/
+/**
+  * @brief  32 位数据与按字／字节／位访问的联合体。
+  * @note   用于以不同粒度访问同一份存储，位域成员 bit0~bit31 供 UDATA0 位标志使用。
+  */
 typedef union {		
 	U32	dword;
     //
@@ -102,7 +139,9 @@ typedef union {
 
 
 /******************************************************************************/
+/* UDATA0：位标志的物理载体，配合文件末尾的 f_xxx 宏使用。 */
 extern T_UNION   UDATA0;
+/* ------------------------------ 跨模块共享的全局变量 ------------------------------ */
 /******************************************************************************/
 extern volatile U8 UART_RX_FLAG;
 extern volatile U8 UART_TX_FLAG;

@@ -1,3 +1,20 @@
+/**
+  ******************************************************************************
+  * @file    pin_config.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   板级引脚配置实现：持有配置表，把线上条目翻译为硬件调用、校验主控下发的
+  *          一切配置，并回答固件其余部分对「角色」的查询。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组领域层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
 #include "pin_config.h"
 
 #include <string.h>
@@ -42,6 +59,12 @@ static uint8_t table_tag(const pin_entry_t *table, uint8_t count);
 
 /* ------------------------------- 内部辅助 ------------------------------ */
 
+/**
+  * @fn      resolve_owner
+  * @brief   解析条目的引脚归属：AUTO 归属归一化为 CPU。
+  * @param   entry: 引脚条目指针
+  * @retval  实际归属值（PIN_FLAG_OWNER_xxx）
+  */
 static uint8_t resolve_owner(const pin_entry_t *entry)
 {
     uint8_t owner = (uint8_t)(entry->flags & PIN_FLAG_OWNER_MASK);
@@ -52,6 +75,13 @@ static uint8_t resolve_owner(const pin_entry_t *entry)
     return owner;
 }
 
+/**
+  * @fn      fill_setup
+  * @brief   把一条线上格式的引脚条目展开为硬件层可用的 pin_setup_t 结构。
+  * @param   entry: 引脚条目指针
+  * @param   setup: 输出的硬件配置结构
+  * @retval  None
+  */
 static void fill_setup(const pin_entry_t *entry, pin_setup_t *setup)
 {
     setup->pin_id    = entry->pin_id;
@@ -62,6 +92,12 @@ static void fill_setup(const pin_entry_t *entry, pin_setup_t *setup)
     setup->level     = (uint8_t)((entry->flags & PIN_FLAG_LEVEL_HIGH) ? 1u : 0u);
 }
 
+/**
+  * @fn      is_valid_role
+  * @brief   判断角色值是否为当前产品允许配置的角色（仅允许 PIN_ROLE_NONE）。
+  * @param   role: 待校验的角色值
+  * @retval  true: 角色合法；false: 不支持
+  */
 static bool is_valid_role(uint8_t role)
 {
     /* 电池和充电状态仅来自主控，不允许引脚承担外设角色。 */
@@ -73,6 +109,16 @@ static bool is_valid_role(uint8_t role)
  * 每一项检查都会把出错下标留在 s_last_error 里，
  * 主控的控制台因此能指出该改哪一条。
  */
+/**
+  * @fn      validate_table
+  * @brief   对候选表做全量校验：条目数、引脚范围、锁定/保留引脚、角色、PMU 输出、
+  *          功能与选项字节、引脚重复及角色重复。
+  * @param   table: 候选条目表
+  * @param   count: 条目个数
+  * @retval  true: 整张表合法；false: 存在非法条目
+  * @note    每一项检查都会把出错下标留在 s_last_error 里，
+  *          主控的控制台因此能指出该改哪一条。
+  */
 static bool validate_table(const pin_entry_t *table, uint8_t count)
 {
     uint8_t i;
@@ -133,6 +179,14 @@ static bool validate_table(const pin_entry_t *table, uint8_t count)
     return true;
 }
 
+/**
+  * @fn      apply_table
+  * @brief   逐条把表应用到硬件，全部成功后更新调试计数并缓存整表指纹。
+  * @param   table: 要应用的条目表
+  * @param   count: 条目个数
+  * @retval  true: 全部条目均被硬件接受；false: 某条目被拒或 GPIO 后端不可用
+  * @note    应用到一半失败时调用方负责回滚，本函数不自行恢复。
+  */
 static bool apply_table(const pin_entry_t *table, uint8_t count)
 {
     uint8_t i;
@@ -167,6 +221,14 @@ static bool apply_table(const pin_entry_t *table, uint8_t count)
  * 这样主控可以直接和自己想要的表的指纹比对，
  * 两边都不必维护一张哈希表。
  */
+/**
+  * @fn      table_tag
+  * @brief   按线上布局对表打包并计算 CRC-8 指纹。
+  * @param   table: 条目表
+  * @param   count: 条目个数（超限时截断到 PIN_MAP_MAX_ENTRIES）
+  * @retval  表的线上格式指纹
+  * @note    这样主控可以直接和自己想要的表的指纹比对，两边都不必维护一张哈希表。
+  */
 static uint8_t table_tag(const pin_entry_t *table, uint8_t count)
 {
     uint8_t raw[PIN_MAP_MAX_ENTRIES * PROTOCOL_V2_PIN_ENTRY_BYTES];
@@ -187,6 +249,13 @@ static uint8_t table_tag(const pin_entry_t *table, uint8_t count)
 
 /* ------------------------------- 对外接口 ------------------------------ */
 
+/**
+  * @fn      pin_config_init
+  * @brief   初始化板级配置：优先从 Flash 载入并校验已存表，失败则回退到编译期默认表，
+  *          最后把选定的表作用到硬件。
+  * @param   gpio: 注入的 GPIO 硬件操作接口
+  * @retval  None
+  */
 void pin_config_init(const hal_gpio_ops_t *gpio)
 {
     uint8_t count = 0u;
@@ -208,6 +277,15 @@ void pin_config_init(const hal_gpio_ops_t *gpio)
     (void)apply_table(s_table, s_count);
 }
 
+/**
+  * @fn      pin_config_set_table
+  * @brief   解析线上格式条目为新候选表，校验通过后应用到硬件并替换 RAM 副本。
+  * @param   entries: 线上格式的条目字节流
+  * @param   count: 条目个数
+  * @retval  true: 已应用（尚未落盘）；false: 参数非法、校验失败或硬件拒绝
+  * @note    先校验再应用：一张只应用了一半的表比一张坏表更糟。
+  *          应用到一半失败时会把旧表重新写回硬件，保持硬件与 RAM 一致。
+  */
 bool pin_config_set_table(const uint8_t *entries, uint8_t count)
 {
     pin_entry_t candidate[PIN_MAP_MAX_ENTRIES];
@@ -248,6 +326,14 @@ bool pin_config_set_table(const uint8_t *entries, uint8_t count)
     return true;
 }
 
+/**
+  * @fn      pin_config_commit
+  * @brief   把当前 RAM 中的表持久化到 Flash。
+  * @param   None
+  * @retval  true: 已持久化或无需写入；false: 写入失败
+  * @note    默认表（0 条）时：若 Flash 留有旧表则擦除，否则幂等成功，
+  *          让主控在 RESET_PIN_CONFIG 之后再次 COMMIT 不会收到失败。
+  */
 bool pin_config_commit(void)
 {
     if (s_count == 0u) {
@@ -276,6 +362,12 @@ bool pin_config_commit(void)
     return true;
 }
 
+/**
+  * @fn      pin_config_reset_defaults
+  * @brief   恢复编译期默认表：写回 RAM、应用到硬件并持久化。
+  * @param   None
+  * @retval  true: 恢复成功；false: 应用硬件或写入 Flash 失败
+  */
 bool pin_config_reset_defaults(void)
 {
     memcpy(s_table, s_default_table, sizeof(s_default_table));
@@ -290,21 +382,45 @@ bool pin_config_reset_defaults(void)
     return true;
 }
 
+/**
+  * @fn      pin_config_count
+  * @brief   返回当前生效表的条目个数。
+  * @param   None
+  * @retval  条目个数
+  */
 uint8_t pin_config_count(void)
 {
     return s_count;
 }
 
+/**
+  * @fn      pin_config_profile_tag
+  * @brief   返回当前作用在硬件上的那张表的指纹。
+  * @param   None
+  * @retval  表的线上格式指纹
+  */
 uint8_t pin_config_profile_tag(void)
 {
     return s_profile_tag;
 }
 
+/**
+  * @fn      pin_config_entry
+  * @brief   按索引读取当前生效表中的条目。
+  * @param   index: 条目下标
+  * @retval  条目指针；下标越界时返回 NULL
+  */
 const pin_entry_t *pin_config_entry(uint8_t index)
 {
     return (index < s_count) ? &s_table[index] : NULL;
 }
 
+/**
+  * @fn      pin_config_role_pin
+  * @brief   在当前生效表中查找绑定到指定角色的引脚号。
+  * @param   role: 引脚角色
+  * @retval  引脚号；角色缺失或为 PIN_ROLE_NONE 时返回 PIN_MAP_ID_NONE
+  */
 uint8_t pin_config_role_pin(pin_role_t role)
 {
     uint8_t i;
@@ -320,6 +436,12 @@ uint8_t pin_config_role_pin(pin_role_t role)
     return PIN_MAP_ID_NONE;
 }
 
+/**
+  * @fn      pin_config_role_opt
+  * @brief   在当前生效表中查找指定角色的角色选项字节。
+  * @param   role: 引脚角色
+  * @retval  角色选项字节；角色缺失时返回 0
+  */
 uint8_t pin_config_role_opt(pin_role_t role)
 {
     uint8_t i;
@@ -332,11 +454,24 @@ uint8_t pin_config_role_opt(pin_role_t role)
     return 0u;
 }
 
+/**
+  * @fn      pin_config_role_present
+  * @brief   判断当前生效表中是否存在指定角色。
+  * @param   role: 引脚角色
+  * @retval  true: 角色存在；false: 角色缺失
+  */
 bool pin_config_role_present(pin_role_t role)
 {
     return pin_config_role_pin(role) != PIN_MAP_ID_NONE;
 }
 
+/**
+  * @fn      pin_config_snapshot
+  * @brief   遍历已配置引脚并读取电平，生成电平位图与有效位图，同时更新调试镜像变量。
+  * @param   levels: 输出电平位图（可传 NULL）
+  * @param   valid: 输出有效位图（可传 NULL）
+  * @retval  None
+  */
 void pin_config_snapshot(uint32_t *levels, uint32_t *valid)
 {
     uint32_t level_bits = 0uL;
@@ -367,6 +502,12 @@ void pin_config_snapshot(uint32_t *levels, uint32_t *valid)
     }
 }
 
+/**
+  * @fn      pin_config_last_error
+  * @brief   返回上一次 set_table() 失败时出错的条目下标。
+  * @param   None
+  * @retval  出错条目下标；未出错时为 PIN_MAP_ID_NONE（0xFF）
+  */
 uint8_t pin_config_last_error(void)
 {
     return s_last_error;

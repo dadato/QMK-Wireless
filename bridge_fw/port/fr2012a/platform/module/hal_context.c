@@ -1,3 +1,21 @@
+/**
+  ******************************************************************************
+  * @file    hal_context.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   键盘侧模组平台层的 HAL 实现。
+  *          把 driver_* 驱动封装成 hal_xxx_ops_t 函数表，向上层提供串口、ADC、
+  *          GPIO、Flash、看门狗、射频测试、系统与电源的统一访问入口。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组平台层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
 #include "hal_context.h"
 
 #include <string.h>
@@ -13,11 +31,15 @@
 #include "driver_pmu.h"
 #include "plf.h"
 
+/* ------------------------------ 文件职责说明 ------------------------------ */
+
 /*
  * HAL 实现 —— 唯一允许调用 driver_* 的编译单元。
  * 应用层和领域层的每一次硬件访问，
  * 都经过本文件末尾那张函数表。
  */
+
+/* --------------------------- Flash 驱动返回值约定 --------------------------- */
 
 /*
  * FR800x flash 驱动的返回值约定
@@ -34,6 +56,8 @@
  * 于是每次开机都重新加载 0xFF 的默认值 ——
  * 切过的 BLE 通道或工作模式，在紧接着的那次复位里就静默丢了。
  */
+
+/* ----------------------------- 串口中断优先级 ----------------------------- */
 
 /*
  * UART 接收中断的优先级低于 BLE 协议栈的射频／定时器中断，
@@ -74,6 +98,16 @@ static void                 *s_uart_rx_ctx = NULL;
 static hal_uart_tx_done_cb_t s_uart_tx_cb = NULL;
 static void                 *s_uart_tx_ctx = NULL;
 
+/**
+  * @fn      hal_uart_init
+  * @brief   初始化协议串口，并把接收、发送通路分别挂到中断与 TX DMA 上。
+  * @param   baudrate: 目标波特率（本工程使用 921600）
+  * @retval  true 表示初始化成功；false 表示 uart_init_ex() 配置失败
+  * @note    串口引脚由 pin_map.h 中的 FR_UART_USE_PA01 选择：
+  *          FR_UART_USE_PA01 为 1 时使用 UART0（PA0/PA1，复用功能号 4），
+  *          为 0 时使用 UART1（PD6=RX、PD7=TX，复用功能号 5）。
+  *          时钟使能、DMA 请求号、中断向量三条分支必须同步切换。
+  */
 static bool hal_uart_init(uint32_t baudrate)
 {
     GPIO_InitTypeDef gpio_cfg;
@@ -162,6 +196,14 @@ static bool hal_uart_init(uint32_t baudrate)
  * 「达到阈值」和「字符超时」这两个中断号在这里含义相同：有字节在等。
  * 在循环里排空，可以把一整串字节压缩成一次中断，而不是每字节一次。
  */
+/**
+  * @fn      uart0_isr
+  * @brief   协议串口接收中断服务程序（FR_UART_USE_PA01 为 1 时使用 UART0 向量）。
+  *          把硬件 FIFO 一次排空，并逐字节交给上层注册的回调。
+  * @param   None
+  * @retval  None
+  * @note    该向量实际名字为 uart1_isr 的分支见下方 #else。
+  */
 #if FR_UART_USE_PA01
 void uart0_isr(void)
 #else
@@ -180,6 +222,12 @@ void uart1_isr(void)
     }
 }
 
+/**
+  * @fn      hal_uart_start_receive
+  * @brief   使能协议串口的接收中断（重复调用是幂等的）。
+  * @param   None
+  * @retval  恒为 true
+  */
 static bool hal_uart_start_receive(void)
 {
         /*
@@ -190,6 +238,14 @@ static bool hal_uart_start_receive(void)
     return true;
 }
 
+/**
+  * @fn      hal_uart_send
+  * @brief   启动一次 UART TX DMA 传输，把整帧数据从内存搬到串口数据寄存器。
+  * @param   data: 待发送数据首地址
+  * @param   length: 待发送字节数
+  * @retval  实际受理的字节数；0 表示长度为 0 或上一帧仍在途
+  * @note    完成事件由 hal_uart_poll_tx_complete() 在主循环里回收。
+  */
 static uint16_t hal_uart_send(const uint8_t *data, uint16_t length)
 {
     if (length == 0u || s_uart_tx_in_flight) {
@@ -207,18 +263,38 @@ static uint16_t hal_uart_send(const uint8_t *data, uint16_t length)
     return length;
 }
 
+/**
+  * @fn      hal_uart_is_send_busy
+  * @brief   查询串口发送是否仍在进行。
+  * @param   None
+  * @retval  true 表示 DMA 在途或发送保持寄存器／移位寄存器尚未空
+  */
 static bool hal_uart_is_send_busy(void)
 {
     return s_uart_tx_in_flight ||
            ((__UART_GET_STATUS(s_hal_uart.UARTx) & STATUS_TEMT) == 0u);
 }
 
+/**
+  * @fn      hal_uart_register_rx_cb
+  * @brief   注册串口接收回调，中断里每收到一个字节就调用一次。
+  * @param   cb: 接收回调函数指针
+  * @param   ctx: 回调透传的上下文指针
+  * @retval  None
+  */
 static void hal_uart_register_rx_cb(hal_uart_rx_cb_t cb, void *ctx)
 {
     s_uart_rx_cb = cb;
     s_uart_rx_ctx = ctx;
 }
 
+/**
+  * @fn      hal_uart_register_tx_done_cb
+  * @brief   注册发送完成回调，一次 TX DMA 传输结束后由轮询函数触发。
+  * @param   cb: 发送完成回调函数指针
+  * @param   ctx: 回调透传的上下文指针
+  * @retval  None
+  */
 static void hal_uart_register_tx_done_cb(hal_uart_tx_done_cb_t cb, void *ctx)
 {
     s_uart_tx_cb = cb;
@@ -226,6 +302,13 @@ static void hal_uart_register_tx_done_cb(hal_uart_tx_done_cb_t cb, void *ctx)
 }
 
 /* 由应用主循环调用；把一次 TX DMA 完成翻译成回调。 */
+/**
+  * @fn      hal_uart_poll_tx_complete
+  * @brief   轮询 TX DMA 的完成标志，把一次传输完成翻译成发送完成回调。
+  * @param   None
+  * @retval  None
+  * @note    必须由应用主循环周期性调用，DMA 完成不会自己触发回调。
+  */
 void hal_uart_poll_tx_complete(void)
 {
     if (!s_uart_tx_in_flight || !dma_get_tfr_Status(DMA_Channel0)) {
@@ -240,6 +323,14 @@ void hal_uart_poll_tx_complete(void)
 
 /* --------------------------------- ADC 采样 --------------------------------- */
 
+/**
+  * @fn      hal_adc_init
+  * @brief   初始化电池电压采样用的 ADC 通道。
+  * @param   None
+  * @retval  恒为 true
+  * @note    采样脚为 GPIO_D 的 bit1（复用功能 8，归 CPU 域），
+  *          采样通道 ADC_CHANNEL_7，参考电压 1.2V，FIFO 使能。
+  */
 static bool hal_adc_init(void)
 {
     adc_InitParameter_t cfg;
@@ -265,6 +356,12 @@ static bool hal_adc_init(void)
     return true;
 }
 
+/**
+  * @fn      hal_adc_read_raw
+  * @brief   读出 ADC FIFO 里已有的采样码并取平均值。
+  * @param   out_raw: 输出参数，返回平均后的原始采样码
+  * @retval  true 表示至少取到一个采样；false 表示 FIFO 为空
+  */
 static bool hal_adc_read_raw(uint16_t *out_raw)
 {
     uint32_t sum = 0u;
@@ -282,6 +379,12 @@ static bool hal_adc_read_raw(uint16_t *out_raw)
     return true;
 }
 
+/**
+  * @fn      hal_adc_stop
+  * @brief   停止 ADC 转换并关闭 ADC 电源，把采样脚恢复成普通输入。
+  * @param   None
+  * @retval  None
+  */
 static void hal_adc_stop(void)
 {
     GPIO_InitTypeDef gpio_cfg;
@@ -304,6 +407,12 @@ static void hal_adc_stop(void)
  */
 static uint32_t s_pmu_pins;
 
+/**
+  * @fn      hal_gpio_init
+  * @brief   初始化 GPIO 控制器时钟，供后续引脚配置使用。
+  * @param   None
+  * @retval  恒为 true
+  */
 static bool hal_gpio_init(void)
 {
     __SYSTEM_GPIO_CLK_ENABLE();
@@ -315,6 +424,12 @@ static bool hal_gpio_init(void)
  * CPU 是 NOPULL/PULLUP/PULLDOWN，PMU 是 PULL_UP/PULL_DOWN/PULL_NONE。
  * 所以这里做显式映射而不是直接强转 —— 这就是它存在的原因。
  */
+/**
+  * @fn      map_cpu_pull
+  * @brief   把平台无关的上下拉标志翻译成 CPU 域的 GPIO 上下拉取值。
+  * @param   pull: PIN_FLAG_PULL_UP / PIN_FLAG_PULL_DOWN / 其它
+  * @retval  GPIO_PULLUP、GPIO_PULLDOWN 或 GPIO_NOPULL
+  */
 static uint32_t map_cpu_pull(uint8_t pull)
 {
     switch (pull) {
@@ -327,6 +442,12 @@ static uint32_t map_cpu_pull(uint8_t pull)
     }
 }
 
+/**
+  * @fn      map_pmu_pull
+  * @brief   把平台无关的上下拉标志翻译成 PMU 域的上下拉枚举。
+  * @param   pull: PIN_FLAG_PULL_UP / PIN_FLAG_PULL_DOWN / 其它
+  * @retval  GPIO_PULL_UP、GPIO_PULL_DOWN 或 GPIO_PULL_NONE
+  */
 static enum system_port_pull_t map_pmu_pull(uint8_t pull)
 {
     switch (pull) {
@@ -339,6 +460,14 @@ static enum system_port_pull_t map_pmu_pull(uint8_t pull)
     }
 }
 
+/**
+  * @fn      hal_gpio_apply
+  * @brief   按 pin_setup_t 描述，把单个引脚配置成 GPIO 或外设复用功能。
+  * @param   setup: 引脚配置描述（pin_id、归属域、复用功能、方向、上下拉、电平）
+  * @retval  true 表示配置成功；false 表示描述为空或 pin_id 越界
+  * @note    owner 为 PIN_FLAG_OWNER_PMU 时引脚交给 PMU 域并做 PMU 侧复用、
+  *          上下拉与方向配置；否则交回 CPU 域使用 gpio_init() 配置。
+  */
 static bool hal_gpio_apply(const pin_setup_t *setup)
 {
     uint8_t port;
@@ -413,6 +542,12 @@ static bool hal_gpio_apply(const pin_setup_t *setup)
 }
 
 /* 基于 pin_id 的读，两个域都能用。 */
+/**
+  * @fn      hal_gpio_read
+  * @brief   按 pin_id 读取引脚电平，自动区分 PMU 域与 CPU 域。
+  * @param   pin_id: 由 PIN_MAP_ID() 生成的引脚编号
+  * @retval  true 表示高电平；false 表示低电平或引脚号越界
+  */
 static bool hal_gpio_read(uint8_t pin_id)
 {
     uint8_t port;
@@ -433,6 +568,13 @@ static bool hal_gpio_read(uint8_t pin_id)
     return (uint8_t)(gpio_read_group((enum_GPIOx_t)port) & (1u << bit)) != 0u;
 }
 
+/**
+  * @fn      hal_gpio_write
+  * @brief   按 pin_id 输出引脚电平，自动区分 PMU 域与 CPU 域。
+  * @param   pin_id: 由 PIN_MAP_ID() 生成的引脚编号
+  * @param   level: 0 输出低电平，非 0 输出高电平
+  * @retval  true 表示已写入；false 表示引脚号越界
+  */
 static bool hal_gpio_write(uint8_t pin_id, uint8_t level)
 {
     uint8_t port;
@@ -457,6 +599,14 @@ static bool hal_gpio_write(uint8_t pin_id, uint8_t level)
 
 /* -------------------------------- Flash 访问 ------------------------------- */
 
+/**
+  * @fn      hal_flash_read
+  * @brief   从内部 Flash 读取数据到缓冲区。
+  * @param   address: Flash 起始地址
+  * @param   buffer: 目的缓冲区
+  * @param   length: 读取字节数
+  * @retval  恒为 true（驱动不返回读取状态，由上层回读比对校验）
+  */
 static bool hal_flash_read(uint32_t address, uint8_t *buffer, uint16_t length)
 {
         /*
@@ -468,11 +618,26 @@ static bool hal_flash_read(uint32_t address, uint8_t *buffer, uint16_t length)
     return true;
 }
 
+/**
+  * @fn      hal_flash_write
+  * @brief   向内部 Flash 写入一段数据（写入前须已擦除）。
+  * @param   address: 目标 Flash 地址
+  * @param   buffer: 源数据缓冲区
+  * @param   length: 写入字节数
+  * @retval  true 表示驱动执行了写操作；false 表示地址或长度越界被拒
+  */
 static bool hal_flash_write(uint32_t address, const uint8_t *buffer, uint16_t length)
 {
     return flash_write(address, length, (uint8_t *)buffer) != 0u;
 }
 
+/**
+  * @fn      hal_flash_erase
+  * @brief   擦除内部 Flash 的一段区域（按扇区对齐）。
+  * @param   address: 擦除起始地址
+  * @param   length: 擦除长度
+  * @retval  true 表示驱动执行了擦除；false 表示地址或长度越界被拒
+  */
 static bool hal_flash_erase(uint32_t address, uint32_t length)
 {
     return flash_erase(address, length) != 0u;
@@ -510,6 +675,14 @@ static bool hal_flash_erase(uint32_t address, uint32_t length)
 
 static bool s_hal_wdt_configured;
 
+/**
+  * @fn      hal_wdt_start
+  * @brief   用固定参数真正配置并启动 PMU 看门狗。
+  * @param   None
+  * @retval  None
+  * @note    32 kHz × 5 秒、到期直接复位而不用中断，
+  *          并且会清掉 PMU_WTD_RST_DIS，让复位输出真正有效。
+  */
 static void hal_wdt_start(void)
 {
     wdt_Init_t cfg;
@@ -521,12 +694,24 @@ static void hal_wdt_start(void)
     s_hal_wdt_configured = true;
 }
 
+/**
+  * @fn      hal_wdt_init
+  * @brief   看门狗初始化入口，直接转调 hal_wdt_start()。
+  * @param   None
+  * @retval  恒为 true
+  */
 static bool hal_wdt_init(void)
 {
     hal_wdt_start();
     return true;
 }
 
+/**
+  * @fn      hal_wdt_feed
+  * @brief   喂狗：把看门狗计数器重新装载。
+  * @param   None
+  * @retval  None
+  */
 static void hal_wdt_feed(void)
 {
     /* 只能用 wdt_Refresh()：它读 WTD_CTRL 后置 CLR 写回、延时、再清 CLR，
@@ -535,6 +720,12 @@ static void hal_wdt_feed(void)
     wdt_Refresh();
 }
 
+/**
+  * @fn      hal_wdt_enable
+  * @brief   使能看门狗；若尚未配置过，则先按默认参数完成配置。
+  * @param   None
+  * @retval  None
+  */
 static void hal_wdt_enable(void)
 {
         /*
@@ -548,15 +739,33 @@ static void hal_wdt_enable(void)
     }
 }
 
+/**
+  * @fn      hal_wdt_disable
+  * @brief   关闭看门狗，深睡前调用以免睡眠期间被复位。
+  * @param   None
+  * @retval  None
+  */
 static void hal_wdt_disable(void) { wdt_Disable(); }
 
 /* -------------------------------- 系统 --------------------------------- */
 
+/**
+  * @fn      hal_system_get_unique_id
+  * @brief   读取芯片唯一 ID（6 字节），用作 BLE 公共地址的素材。
+  * @param   out: 输出缓冲区，长度为 6 字节
+  * @retval  None
+  */
 static void hal_system_get_unique_id(uint8_t out[6])
 {
     system_get_unique_ID(out);
 }
 
+/**
+  * @fn      hal_system_reset
+  * @brief   请求整机软复位。
+  * @param   reason: 复位原因码，供复位后诊断使用
+  * @retval  None
+  */
 static void hal_system_reset(uint32_t reason)
 {
     platform_reset(reason);
@@ -564,6 +773,12 @@ static void hal_system_reset(uint32_t reason)
 
 /* g_tick_ms 由应用层的 Timer0 中断服务程序累加。 */
 extern volatile uint32_t g_tick_ms;
+/**
+  * @fn      hal_system_get_tick_ms
+  * @brief   返回自开机以来的毫秒计数。
+  * @param   None
+  * @retval  当前 ms tick（由 Timer0 中断累加）
+  */
 static uint32_t hal_system_get_tick_ms(void)
 {
     return g_tick_ms;
@@ -571,8 +786,26 @@ static uint32_t hal_system_get_tick_ms(void)
 
 /* -------------------------------- 电源 --------------------------------- */
 
+/**
+  * @fn      hal_power_disable_sleep
+  * @brief   禁止系统进入睡眠。
+  * @param   None
+  * @retval  None
+  */
 static void hal_power_disable_sleep(void) { system_sleep_disable(); }
+/**
+  * @fn      hal_power_enable_sleep
+  * @brief   允许系统进入睡眠。
+  * @param   None
+  * @retval  None
+  */
 static void hal_power_enable_sleep(void)  { system_sleep_enable(); }
+/**
+  * @fn      hal_power_sleep_if_idle
+  * @brief   空闲时尝试睡眠的钩子，本平台实现为空操作。
+  * @param   None
+  * @retval  None
+  */
 static void hal_power_sleep_if_idle(void)
 {
         /*
@@ -610,10 +843,18 @@ extern void rf_tx_test_without_payload_continuous(uint8_t channel,
                                                   uint8_t mode);
 extern void rf_tx_test_stop(void);
 
+/* 支持的发射功率档位（dBm），下标与 SDK 的 rf_tx_power_t 枚举值一一对应。 */
 static const int8_t s_rf_tx_power_dbms[] = {
     -10, -4, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
 };
 
+/**
+  * @fn      hal_rf_test_start_cw
+  * @brief   启动指定通道、指定功率的连续波（CW）射频测试。
+  * @param   channel: BLE 信道号，合法范围 0..39
+  * @param   power_dbm: 期望发射功率（dBm），须在上表档位之内
+  * @retval  true 表示已启动；false 表示信道或功率档位不被支持
+  */
 static bool hal_rf_test_start_cw(uint8_t channel, int8_t power_dbm)
 {
     uint8_t i;
@@ -635,6 +876,12 @@ static bool hal_rf_test_start_cw(uint8_t channel, int8_t power_dbm)
     return false;
 }
 
+/**
+  * @fn      hal_rf_test_stop
+  * @brief   停止连续波射频测试。
+  * @param   None
+  * @retval  None
+  */
 static void hal_rf_test_stop(void)
 {
     rf_tx_test_stop();
@@ -679,6 +926,13 @@ static const hal_system_ops_t s_hal_system_ops = {
     hal_system_get_tick_ms,
 };
 
+/**
+  * @fn      platform_hal_init
+  * @brief   把各子系统操作表装配进 hal_context_t，向上层提供 HAL 入口。
+  * @param   hal: 待填充的 HAL 上下文
+  * @retval  None
+  * @note    hal 为 NULL 时直接返回，不做任何装配。
+  */
 void platform_hal_init(hal_context_t *hal)
 {
     if (hal == NULL) {

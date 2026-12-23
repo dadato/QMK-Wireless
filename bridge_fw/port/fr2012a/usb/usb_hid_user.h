@@ -1,17 +1,23 @@
-/*
+/**
   ******************************************************************************
-  * @file    usb_hid.h
-  * @author  FreqChip Firmware Team
+  * @file    usb_hid_user.h
+  * @author  QMK-Wireless（原始版本 FreqChip Firmware Team）
   * @version V1.0.0
-  * @date    2021
-  * @brief   Header file for usb_hid.c file
+  * @date    2026-12-23
+  * @brief   USB HID 用户层头文件：报表长度与报表 ID 定义、兼容暂存区声明，
+  *          以及 EP0 控制请求与数据端点收发接口声明。
   ******************************************************************************
   * @attention
   *
-  * Copyright (c) 2021 FreqChip.
-  * All rights reserved.
+  * 本文件属于 FR2012A 三模无线桥接固件的 USB 接收器端口层。
+  * Copyright (c) 2021 FreqChip. All rights reserved.
+  * 仅限本项目内部使用。
+  *
   ******************************************************************************
-*/
+  * 报表映射：
+  *   EP1 鼠标 4B 无 RID；EP2 键盘 RID8 / 系统 RID1 / 消费者 RID2；
+  *   EP3 raw/VIA 双向 64B 无 RID；EP4 桥响应 64B 无 RID。
+  */
 #ifndef __USB_HID_USER_H__
 #define __USB_HID_USER_H__
 
@@ -44,44 +50,134 @@
 /* Exported inline functions --------------------------------------------------------*/
 
 
-/* 修改旧鼠标暂存区：Index为字节下标0..3，Value为原始字节；返回无，不发送。 */
+/* ---------------------------- 兼容暂存区操作接口 ---------------------------- */
+/**
+  * @fn      usb_hid_set_mouse_report
+  * @brief   修改旧鼠标暂存区的一个字节，不发送。
+  * @param   fu8_Index: 字节下标 0..3，由调用方保证
+  * @param   fu8_Value: 该字节的原始值
+  * @retval  None
+  */
 void usb_hid_set_mouse_report(uint8_t fu8_Index, uint8_t fu8_Value);
 
-/* 加入旧8B 6KRO暂存区：Key为KEY_*修饰常量或单字节usage；满槽忽略，无返回。 */
+/**
+  * @fn      usb_hid_set_keyboard_report
+  * @brief   向旧 8B 6KRO 暂存区加入按键，6 个键槽满则忽略。
+  * @param   fu16_Key: KEY_* 修饰键常量或单字节 usage
+  * @retval  None
+  * @note    不发送，也不自动转换成当前 RID8 NKRO 格式。
+  */
 void usb_hid_set_keyboard_report(uint16_t fu16_Key);
 
-/* 释放旧6KRO暂存区的Key并整理普通键槽；Key同上，无返回，不提交USB。 */
+/**
+  * @fn      usb_hid_clear_keyboard_report
+  * @brief   释放旧 6KRO 暂存区的按键并整理普通键槽。
+  * @param   fu16_Key: KEY_* 修饰键常量或单字节 usage
+  * @retval  None
+  * @note    不提交 USB，键不存在时状态不变。
+  */
 void usb_hid_clear_keyboard_report(uint16_t fu16_Key);
 
-/* 旧接口将4B暂存区尝试写EP1；无参数/返回，忙则跳过，不排队/保护端点选择。 */
+/* ---------------------------- 兼容发送接口 ---------------------------- */
+/**
+  * @fn      usb_hid_send_mouse_report
+  * @brief   把 4B 鼠标暂存区尝试写入 EP1。
+  * @param   None
+  * @retval  None
+  * @note    端点忙则跳过，不排队、不保护端点选择。
+  */
 void usb_hid_send_mouse_report(void);
 
-/* 旧接口直接提交8B 6KRO，不匹配当前RID8 NKRO；无参数/返回，忙则跳过。 */
+/**
+  * @fn      usb_hid_send_keyboard_report
+  * @brief   把 8B 6KRO 暂存区原样提交到 EP2。
+  * @param   None
+  * @retval  None
+  * @note    与当前 RID8 NKRO 报表不匹配，端点忙则跳过。
+  */
 void usb_hid_send_keyboard_report(void);
-/* report至少64B，尝试写EP3；无返回，忙则跳过，不保护端点选择/保证交付。 */
+/**
+  * @fn      usb_hid_send_custom_report1
+  * @brief   把 64B 报表尝试写入 EP3。
+  * @param   report: 报表首地址，至少 64 字节
+  * @retval  None
+  * @note    端点忙则跳过，不保护端点选择、不保证交付。
+  */
 void usb_hid_send_custom_report1(uint8_t *report);
 
 
-/* 初始/总线复位入口：重注册默认描述符/回调/FIFO，清配置；无参数/返回。
- * 不启用D+，复位注册会覆盖外层替换的描述符指针。 */
+/* ------------------------------ 初始化与 LED ------------------------------ */
+/**
+  * @fn      usb_hid_init
+  * @brief   初始/总线复位入口：重新注册默认描述符、回调与 FIFO 布局，并清除配置。
+  * @param   None
+  * @retval  None
+  * @note    不启用 D+；复位时的重新注册会覆盖外层替换的描述符指针。
+  */
 void usb_hid_init(void);
 
-/* 无参数；返回SET_REPORT数据首字节LED掩码（bit0..4为五种锁定指示），不清标志。 */
+/**
+  * @fn      usb_hid_led_state
+  * @brief   读取最近一次 SET_REPORT 的 LED 掩码。
+  * @param   None
+  * @retval  LED 数据首字节（bit0..4 为五种锁定指示）
+  * @note    不清变更标志。
+  */
 uint8_t usb_hid_led_state(void);
-/* 无参数；读取并清变更标志，返回0/1；并非关中断原子交换。 */
+/**
+  * @fn      usb_hid_take_led_change
+  * @brief   读取并清零 LED 变更标志。
+  * @param   None
+  * @retval  0 表示无变化，1 表示期间发生过变化
+  * @note    读取与清零并非关中断原子交换。
+  */
 uint8_t usb_hid_take_led_change(void);
 
-/* endpoint为端点号EP1..EP4（非方向地址），data至少len字节，len=1..64B。
- * 临界区内保存/恢复端点选择和PRIMASK；true仅表示复制入FIFO，false为忙/参数错。
- * 不判断枚举/挂起、不排队，不等价于主机收到；data返回后可复用。 */
+/* ---------------------------- 端点原子收发 ---------------------------- */
+/**
+  * @fn      usb_hid_try_send
+  * @brief   临界区内检查端点忙状态并把报表复制进 FIFO。
+  * @param   endpoint: 端点号 EP1..EP4（非方向地址）
+  * @param   data: 报表首地址，至少 len 字节
+  * @param   len: 报表长度，单位字节，范围 1..64
+  * @retval  true 表示已复制进 FIFO；false 表示端点忙或参数非法
+  * @note    保存/恢复端点选择与 PRIMASK；不判断枚举/挂起、不排队，
+  *          不等价于主机收到；data 返回后可复用。
+  */
 bool usb_hid_try_send(uint8_t endpoint, const uint8_t *data, uint8_t len);
-/* endpoint由调用者保证有效；返回硬件TxPktRdy，保护端点选择，不判断USB状态。 */
+/**
+  * @fn      usb_hid_tx_busy
+  * @brief   读取指定端点的硬件 TxPktRdy 状态。
+  * @param   endpoint: 端点号，由调用方保证有效
+  * @retval  true 表示端点发送 FIFO 仍占用
+  * @note    保护端点选择，但不判断 USB 枚举/挂起状态。
+  */
 bool usb_hid_tx_busy(uint8_t endpoint);
-/* report至少4B，旧接口尝试写EP1；无返回，忙则跳过，不保护端点选择。 */
+/**
+  * @fn      usb_hid_send_mouse_report1
+  * @brief   旧接口：把给定 4B 鼠标报表尝试写入 EP1。
+  * @param   report: 报表首地址，至少 4 字节
+  * @retval  None
+  * @note    端点忙则跳过，不保护端点选择。
+  */
 void usb_hid_send_mouse_report1(uint8_t *report);
-/* report至少len字节，len单位B；旧接口尝试原样写EP2，不转换RID，忙则跳过。 */
+/**
+  * @fn      usb_hid_send_keyboard_report1
+  * @brief   旧接口：把给定报表原样写入 EP2，不做 RID 转换。
+  * @param   report: 报表首地址，至少 len 字节
+  * @param   len: 报表长度，单位字节
+  * @retval  None
+  * @note    端点忙则跳过。
+  */
 void usb_hid_send_keyboard_report1(uint8_t *report, uint8_t len);
-/* report至少len字节，len=1..64B，尝试写EP4；无返回，忽略try_send失败。 */
+/**
+  * @fn      usb_hid_send_QuDongData_report
+  * @brief   旧接口：把给定报表尝试写入 EP4。
+  * @param   report: 报表首地址，至少 len 字节
+  * @param   len: 报表长度，单位字节，范围 1..64
+  * @retval  None
+  * @note    忽略 usb_hid_try_send 的失败结果。
+  */
 void usb_hid_send_QuDongData_report(uint8_t *report, uint8_t len);
 
 /* 兼容暂存区/旧接口长度，单位B；REPORT1的8B不是当前EP2 RID8的17B报表。

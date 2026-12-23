@@ -1,8 +1,24 @@
-/* 厂商旧式USB OTA例程，保留其OS任务/命令结构，非桥AA55 BOOT升级入口。
- * 当前usb_hid_user的EP3接收回调不投递此任务；本文件不提供自动接入能力。
- * 若由其他调用者使用，必须在任务上下文提供完整、已验证长度的OTA命令；
- * 本实现无接收长度参数、无完整边界校验，不能当作任意USB字节流解析器。
- * 响应走EP3旧发送接口，忙时可能跳过，不具有桥EP4持久队列交付语义。 */
+/**
+  ******************************************************************************
+  * @file    usb_hid_ota.c
+  * @author  QMK-Wireless（原始版本 FreqChip Firmware Team）
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   厂商旧式 USB OTA 例程实现：OS 任务入口、暂存区地址推导与
+  *          查询/擦除/写入/重启四类 OTA 命令的同步处理。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的 USB 接收器端口层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  * 厂商旧式USB OTA例程，保留其OS任务/命令结构，非桥AA55 BOOT升级入口。
+  * 当前usb_hid_user的EP3接收回调不投递此任务；本文件不提供自动接入能力。
+  * 若由其他调用者使用，必须在任务上下文提供完整、已验证长度的OTA命令；
+  * 本实现无接收长度参数、无完整边界校验，不能当作任意USB字节流解析器。
+  * 响应走EP3旧发送接口，忙时可能跳过，不具有桥EP4持久队列交付语义。
+  */
 #include "usb_hid_ota.h"
 #include "ota.h"
 #include "os_mem.h"
@@ -32,6 +48,14 @@ uint16_t usb_hid_ota_task_id;
 
 /* OS事件入口：event->param为OTA命令指针，接收事件调用同步处理函数；
  * 测试事件只输出字符。返回EVT_CONSUMED，未识别事件也消费；不释放param。 */
+/* ------------------------------ OS 任务 ------------------------------ */
+/**
+  * @fn      usb_hid_ota_task_func
+  * @brief   OTA 任务入口：接收事件调用同步处理函数，测试事件仅输出字符。
+  * @param   event: OS 事件指针，param 为 OTA 命令指针
+  * @retval  固定返回 EVT_CONSUMED，未识别事件同样消费
+  * @note    不释放 param；命令处理为同步执行，期间占用本任务上下文。
+  */
 static int usb_hid_ota_task_func(os_event_t *event)
 {
     switch(event->event_id)
@@ -48,12 +72,26 @@ static int usb_hid_ota_task_func(os_event_t *event)
     return EVT_CONSUMED;
 }
 /* 无参数/返回值；创建厂商OS任务并保存句柄，不配置USB或启动桥BOOT。 */
+/**
+  * @fn      usb_hid_ota_task_init
+  * @brief   创建厂商 OTA OS 任务并保存任务句柄。
+  * @param   None
+  * @retval  None
+  * @note    不配置 USB，也不启动桥 BOOT；事件源需外部投递。
+  */
 void usb_hid_ota_task_init(void )
 {
     usb_hid_ota_task_id = os_task_create(usb_hid_ota_task_func);
 }
 /* 无参数；从A区信息中的image_size推导暂存区起点，返回Flash字节偏移，
  * 不是QSPI映射绝对地址；此处不验证A区信息或暂存空间容量。 */
+/**
+  * @fn      app_otas_get_storage_address
+  * @brief   由 A 区镜像信息中的 image_size 推导暂存区起始偏移。
+  * @param   None
+  * @retval  暂存区起点，单位为 Flash 字节偏移（非 QSPI 映射绝对地址）
+  * @note    不校验 A 区信息有效性，也不检查暂存空间容量。
+  */
 static uint32_t app_otas_get_storage_address(void)
 {
     struct image_info_t *image_info = (struct image_info_t *)(QSPI0_DAC_ADDRESS+A_ZONE_INFO_OFFSET);
@@ -67,6 +105,15 @@ static uint32_t app_otas_get_storage_address(void)
  * OTA_CRC_CHECK才启用超时、地址连续性检查及主机提供的整包CRC32比较。
  * 基础响应为原操作码/长度/结果加命令相关结构，分配尾部64B供EP3固定报表发送；
  * “发送”仅尝试写FIFO，不等待主机确认，也不能保证擦写失败均转为错误结果。 */
+/* ---------------------------- 命令处理主流程 ---------------------------- */
+/**
+  * @fn      usb_hid_otas_recv_data
+  * @brief   同步处理一条厂商 OTA 命令：查询暂存基址 / 按页擦除 / 按地址写入 / 重启生效。
+  * @param   p_data: 完整 OTA 命令结构首地址（含尾随数据），由调用方保证有效
+  * @retval  None
+  * @note    只释放自己分配的响应缓冲，不释放 p_data；可能擦写 Flash 或直接复位；
+  *          响应仅尝试写 EP3 FIFO，不等待主机确认。
+  */
 void usb_hid_otas_recv_data(uint8_t *p_data)
 {
     struct app_ota_cmd_hdr_t *cmd_hdr = (struct app_ota_cmd_hdr_t *)p_data;

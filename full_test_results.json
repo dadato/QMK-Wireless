@@ -301,7 +301,7 @@
     "确认COM7模组供电、启动条件及PA5日志，部署最新诊断版本并定位启动失败",
     "接通模组业务UART PD6 RX/PD7 TX至可控适配器（或一致配置PA0/PA1），使用460800",
     "2.4G VIA 端到端已用 via_kb_sim 模拟器在 VIA 桌面实测通过（改键往返 + 回归）；仍需接真实键盘固件复测，并确认目标 BLE 设备身份后跑 BLE 侧 VIA 与压力",
-    "恢复浏览器自动化后完成设备授权、标签交互及真实网页升级"
+    "WebHID 原生授权弹窗下的真实网页 OTA 升级已完成（见 webhid_ota_20261223）；BLE 侧 VIA 受 Windows mshidumdf 限制，如需验证请换 Linux/Android 主机或改用厂商自定义 GATT 通道"
   ],
   "usb_identity_20261222": {
     "overall": "BUILD_AND_SOFTWARE_TESTS_PASS; HARDWARE USB_HDL_NOT_RETESTED",
@@ -489,5 +489,78 @@
       "fix": "install_def.py 的 normalize() 只输出 schema 允许的字段（name/vendorProductId/firmwareVersion/menus/keycodes/matrix/layouts/customKeycodes），localStorage 写 KLE 原始形式、IndexedDB keyval-store 写归一化形式（layouts.keys 必需，缺它会抛 Cannot read properties of undefined (reading 'concat') 白屏）"
     },
     "not_verified": "未接真实键盘固件（网页扮演键盘侧）；未验证 BLE 侧 VIA；未验证灯光菜单（menus 为空）"
+  },
+  "via_functional_20261223": {
+    "overall": "PASS",
+    "tool": "Python HID 客户端（via_hid.py）直连接收器 IF2；键盘侧由 bridge_fw/web/debug 网页 via_sim.js 扮演 LD7（WebSerial 921600 接 COM11），VIA 桌面已关闭以免抢读 IF2 IN 端点",
+    "path": "HID(0xFF60/0x61, 32B) → 接收器 IF2 → 2.4G → 模组 → UART TYPE_RAW(0x27) → 网页 via_sim 应答（先 TYPE_ACK 再 TYPE_RAW） → 原路返回",
+    "result": "PASS 20 / FAIL 0",
+    "cases": [
+      "GET_PROTOCOL_VERSION=0x000D | 01 00 0D 00",
+      "GET_LAYER_COUNT=4",
+      "KEYMAP_GET_BUFFER 56B 与逐键读取一致（4 层 × 1 行 × 7 列 × 2B）",
+      "MACRO_GET_COUNT=16",
+      "MACRO_GET_BUFFER_SIZE=1024",
+      "MACRO_SET/GET_BUFFER 往返一致",
+      "CUSTOM RGB 亮度 set/get（整数截断映射，误差 ±1）",
+      "CUSTOM RGB 灯效 set/get",
+      "CUSTOM RGB 速度 set/get",
+      "CUSTOM RGB 颜色 set/get",
+      "CUSTOM_SAVE(channel=3) 应答 09 03 00",
+      "KEYMAP_SET_BUFFER 整层写入 L2（0x100..0x106）回读一致",
+      "自定义键码 0x5221 写入回读一致",
+      "越界 layer/col 写入被忽略且不破坏键表",
+      "未知命令回 0xFF(UNHANDLED)",
+      "GET_BUFFER 越界尾部截断且不越界读",
+      "连改 200 轮 loss=0 mismatch=0",
+      "超长宏 1024B 全量写入回读 diff=0/1024",
+      "EEPROM_RESET 恢复默认键位与 RGB 亮度 255",
+      "收尾还原 L0C0=Q(0x001D) / L1C0=P1(0x0059)"
+    ],
+    "fix": "via_sim.js RGB 亮度映射由 Math.round 改为与固件一致的整数截断（value*MAX/255 与 val*255/MAX），消除 100→101 的量化偏差"
+  },
+  "via_stress_20261223": {
+    "overall": "PASS",
+    "result": "PASS 7 / FAIL 0",
+    "cases": [
+      "上电残留帧清零：连接后 drain 无 stale 应答",
+      "重复帧幂等：同一 SET_KEYCODE 连发 3 次，键表只变一次且应答一致",
+      "掉电恢复：hub.cycle_port 断电 5.1s 后枚举恢复、键值保持",
+      "800 轮往返：ok=800 late=0 lost=0 mismatch=0",
+      "VIA 桌面占用 IF2 时出现的丢帧/错序（loss=12 mismatch=6）已定位为宿主共享端点抢读，关闭 VIA 后归零",
+      "收尾复位：键表与层数回到默认",
+      "长跑期间接收器未出现重枚举或 HID 断流"
+    ],
+    "single_request_latency_ms": "中位 45.0 / p95 46.4 / max 53.8（网页 via_sim 参与应答的整链时延；纯接收器直通为 13.8~22）"
+  },
+  "ble_via_20261223": {
+    "overall": "BLOCKED",
+    "reason": "Windows 主机侧平台限制：BLE HID 设备由 mshidumdf（用户态 HID-over-UDF）接管，不暴露 vendor 集合，WebHID/hidapi 无法访问 0xFF60 集合",
+    "evidence": [
+      "hid.enumerate() 全量枚举无 usage_page=0xFF60 且路径含 00001812 的集合",
+      "PnP 节点为 BTHLEDEVICE\\{00001812-...} 下 HIDClass，Service=mshidumdf",
+      "WinRT get_gatt_services_for_uuid_async(0x1812) 返回空列表",
+      "DIS manufacturer=NUTWANG model=LD7_OLED，PnP ID 01 27 3a c0 ff 10 24，GAP 名 KB-G9750-BT1",
+      "固件默认广播名 BOND_STORE_BLE_NAME_DEFAULT=\"KB-G9750\"，-BT1 后缀是既有行为（full_test_results.json:261 早已记录），非本轮缺陷"
+    ],
+    "verified": "模组可切 BLE 并建立连接（link_state=3）；身份/PnP/GAP 名读取正常；断开后回到 DONGLE 模式可恢复 2.4G VIA"
+  },
+  "webhid_ota_20261223": {
+    "overall": "PASS",
+    "firmware": "bridge_fw/build/keil/fr2012a/dongle/bridge_dongle.bin 140380B crc32 0x2E042722（与当前运行 APP 同一镜像，≤ 上限 180224）",
+    "device_before": "USB 0x3A27:0xFFC0 Wireless Receiver（ROM 烧录 rx_boot_force.bin 后 BOOT 驻留，IF3 usage_page=0xFF01 usage=1 64B）",
+    "tool": "Edge + CDP：DOM.setFileInputFiles 注入固件、Runtime.evaluate(userGesture) 点击，原生授权框与\"连接\"按钮由 computer-use 点击",
+    "steps": [
+      "GET_STATUS 预检：05 01 00 03 00 30 00 01（appValid=0，chunk=48）",
+      "点击\"选择设备\"→ 浏览器原生 WebHID 授权弹窗列出 \"Wireless Receiver\" → 选中后\"连接\"可用 → 连接成功（页面按钮变为\"断开设备\"，开始升级解除禁用）",
+      "点击\"开始升级\"：3s 达 15.9%（21.8/137.1 KB，6.1 KB/s），约 23s 到 100%（6.4 KB/s），分片 48B",
+      "页面设备信息显示 BOOT/OTA 模式 Dongle BOOT v0.3.0 / 分片 48B / USB 0x3A27:0xFFC0"
+    ],
+    "after": {
+      "reenum": "USB\\VID_3A27&PID_FFC1 全部 4 个接口 OK（MI_00 鼠标、MI_01 键盘、MI_02 VIA、MI_03 vendor 0xFF01）",
+      "via_regression": "test_via_func.py 20/20 PASS（升级后重连 debug 网页 via_sim 后测得）",
+      "module": "模组 set_mode 1（DONGLE）后 status mode=1 channel=0 linkState=3 battery=255"
+    },
+    "pages": "http://127.0.0.1:8765/ota/（升级）+ http://127.0.0.1:8765/debug/（回归）"
   }
 }

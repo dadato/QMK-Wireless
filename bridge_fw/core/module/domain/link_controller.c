@@ -1,3 +1,21 @@
+/**
+  ******************************************************************************
+  * @file    link_controller.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   无线链路控制器实现：统一管理 BLE 与 Dongle 两种模式下的广播、回连、
+  *          连接状态机、HID 报告排队收发、电量上报、USB 配置同步及射频测试。
+  *          所有硬件/协议栈调用均经由注入的后端接口，不直接触碰 SDK。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组领域层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
 #include "link_controller.h"
 
 #include <string.h>
@@ -59,13 +77,31 @@ volatile uint8_t g_link_dbg_disc_reason;
 volatile uint8_t g_link_dbg_disc_enc;
 volatile uint8_t g_link_dbg_disc_tag;
 
+/* ------------------------------ 调试与持久化辅助 ------------------------------ */
 /* 记录「谁可能去断链」，DISC 之后可回查最后一次的 tag。 */
+
+/**
+  * @fn      diag_tag
+  * @brief   记录最后一次主动发起断链的操作来源标签，供 DISC 事件后从 RAM 回查定位。
+  * @param   ctx: 链路上下文（本函数未使用）
+  * @param   tag: 操作来源标签，1=进 USB，2=进深睡，3=SLEEP 命令，4=SET_OFFLINE，
+  *              5=射频测试，6=SET_CHANNEL，7=RECONNECT，8=PAIR，
+  *              9=出厂复位，10=离线时拒绝连接
+  * @retval  None
+  */
 static void diag_tag(link_context_t *ctx, uint8_t tag)
 {
     (void)ctx;
     g_link_dbg_disc_tag = tag;
 }
 
+/**
+  * @fn      save_config
+  * @brief   把当前工作模式、通道、连接意图及各通道地址代数写入 bond_store 持久化。
+  * @param   ctx: 链路上下文，need_save_config 为 false 时直接返回
+  * @retval  None
+  * @note    保存失败时做有界重试（LINK_SAVE_MAX_RETRIES 次），避免无休止擦写 Flash。
+  */
 static void save_config(link_context_t *ctx)
 {
     bond_config_t config;
@@ -94,6 +130,13 @@ static void save_config(link_context_t *ctx)
     }
 }
 
+/**
+  * @fn      link_controller_get_addr_gen
+  * @brief   读取指定通道当前的 BLE 地址代数。
+  * @param   ctx: 链路上下文
+  * @param   channel: 通道号（0..LINK_CHANNEL_COUNT-1）
+  * @retval  地址代数（0..BOND_STORE_ADDR_GEN_MAX），参数非法或越界时返回 0
+  */
 uint8_t link_controller_get_addr_gen(const link_context_t *ctx, uint8_t channel)
 {
     if (ctx == NULL || channel >= LINK_CHANNEL_COUNT) {
@@ -105,6 +148,14 @@ uint8_t link_controller_get_addr_gen(const link_context_t *ctx, uint8_t channel)
     return ctx->addr_gen[channel];
 }
 
+/**
+  * @fn      link_controller_set_addr_gen
+  * @brief   设置指定通道的 BLE 地址代数，并标记配置需要落盘。
+  * @param   ctx: 链路上下文
+  * @param   channel: 通道号（0..LINK_CHANNEL_COUNT-1）
+  * @param   generation: 新的地址代数，超出合法范围时钳位为 0
+  * @retval  None
+  */
 void link_controller_set_addr_gen(link_context_t *ctx, uint8_t channel, uint8_t generation)
 {
     if (ctx == NULL || channel >= LINK_CHANNEL_COUNT) {
@@ -114,6 +165,14 @@ void link_controller_set_addr_gen(link_context_t *ctx, uint8_t channel, uint8_t 
     ctx->need_save_config = true;
 }
 
+/* ------------------------------ USB 配置与上下文初始化 ------------------------------ */
+
+/**
+  * @fn      usb_cfg_set_defaults
+  * @brief   把 USB 配置（VID/PID、设备名、厂商名、自动同步开关）恢复为编译期默认值。
+  * @param   ctx: 链路上下文，配置字段被直接写入
+  * @retval  None
+  */
 static void usb_cfg_set_defaults(link_context_t *ctx)
 {
     const char *name = BOND_STORE_USB_NAME_DEFAULT;
@@ -138,6 +197,12 @@ static void usb_cfg_set_defaults(link_context_t *ctx)
     ctx->usb_auto_sync = true;      /* 默认打开配对后自动同步 */
 }
 
+/**
+  * @fn      usb_cfg_load
+  * @brief   从 bond_store 载入缓存的 USB 配置，无记录时保留默认值。
+  * @param   ctx: 链路上下文，配置字段被更新
+  * @retval  None
+  */
 static void usb_cfg_load(link_context_t *ctx)
 {
     uint16_t vid;
@@ -163,6 +228,12 @@ static void usb_cfg_load(link_context_t *ctx)
     }
 }
 
+/**
+  * @fn      usb_cfg_persist
+  * @brief   把当前的 USB 配置写入 bond_store，供接收器重新配对后自动同步。
+  * @param   ctx: 链路上下文
+  * @retval  true: 写入成功；false: 写入失败
+  */
 static bool usb_cfg_persist(link_context_t *ctx)
 {
     return bond_store_save_usb_config(ctx->usb_cfg_vid, ctx->usb_cfg_pid,
@@ -172,6 +243,16 @@ static bool usb_cfg_persist(link_context_t *ctx)
                                       ctx->usb_auto_sync);
 }
 
+/**
+  * @fn      link_context_init
+  * @brief   清零并初始化链路上下文，绑定设备状态与 HAL/后端指针，并载入 USB 配置。
+  * @param   ctx: 待初始化的链路上下文
+  * @param   device: 设备状态对象指针
+  * @param   hal: 硬件抽象层上下文
+  * @param   ble: BLE 后端接口
+  * @param   dongle: Dongle 后端接口
+  * @retval  None
+  */
 void link_context_init(link_context_t *ctx,
                        device_state_t *device,
                        const hal_context_t *hal,
@@ -198,6 +279,16 @@ void link_context_init(link_context_t *ctx,
  * 以前放到后面加载，结果设备按持久化的模式在广播，
  * 注册的却只有默认模式那一套服务。
  */
+/* ------------------------------ 启动与配置恢复 ------------------------------ */
+
+/**
+  * @fn      link_controller_load_config
+  * @brief   启动第 1 步：从 Flash 恢复工作模式、通道、连接意图与地址代数，
+  *          并通知 Dongle 后端加载其 bond 快照。
+  * @param   ctx: 链路上下文
+  * @retval  true: 配置从 Flash 成功载入；false: 使用默认配置或参数非法
+  * @note    必须在注册 GATT 服务之前调用，因为注册哪些服务取决于恢复出的模式。
+  */
 bool link_controller_load_config(link_context_t *ctx)
 {
     bond_config_t config;
@@ -246,6 +337,12 @@ bool link_controller_load_config(link_context_t *ctx)
 }
 
 /* 启动第 2 步：打开第一个广播窗口。 */
+/**
+  * @fn      link_controller_start
+  * @brief   启动第 2 步：在上下文已初始化后打开第一个广播窗口。
+  * @param   ctx: 链路上下文
+  * @retval  true: 广播已成功启动；false: 上下文无效或后端拒绝
+  */
 bool link_controller_start(link_context_t *ctx)
 {
     if (ctx == NULL || !ctx->is_initialized) {
@@ -259,6 +356,17 @@ bool link_controller_start(link_context_t *ctx)
  * byte3 标识通道、byte4 标识代数，
  * 所以两个通道永不冲突，而换一代就是一个主控从未见过的 MAC。
  */
+/* ------------------------------ BLE 地址构造 ------------------------------ */
+
+/**
+  * @fn      build_ble_address
+  * @brief   依据芯片唯一 ID、通道号和地址代数构造 6 字节 BLE 对外地址。
+  * @param   ctx: 链路上下文（用于读取系统唯一 ID）
+  * @param   channel: 通道号，写入地址 byte3 以区分通道
+  * @param   generation: 地址代数，写入地址 byte4 以区分配对代次
+  * @param   out_address: 输出缓冲区，长度 6 字节
+  * @retval  None
+  */
 static void build_ble_address(const link_context_t *ctx, uint8_t channel,
                               uint8_t generation, uint8_t out_address[6])
 {
@@ -273,6 +381,13 @@ static void build_ble_address(const link_context_t *ctx, uint8_t channel,
     out_address[5] = LINK_BLE_ADDRESS_BYTE5_BASE;
 }
 
+/**
+  * @fn      link_controller_derive_ble_address
+  * @brief   为当前通道和连接意图推导对外 BLE 地址（配对时用代数 +1，回连时用当前代数）。
+  * @param   ctx: 链路上下文
+  * @param   out_address: 输出缓冲区，长度 6 字节
+  * @retval  None
+  */
 void link_controller_derive_ble_address(link_context_t *ctx, uint8_t out_address[6])
 {
     uint8_t channel;
@@ -302,6 +417,15 @@ void link_controller_derive_ble_address(link_context_t *ctx, uint8_t out_address
     build_ble_address(ctx, channel, generation, out_address);
 }
 
+/* ------------------------------ 广播与连接控制 ------------------------------ */
+
+/**
+  * @fn      link_controller_start_advertising
+  * @brief   按当前模式与连接意图启动广播（BLE 或 Dongle），成功后置为 ADVERTISING 状态。
+  * @param   ctx: 链路上下文
+  * @retval  true: 后端已接受广播请求；false: 状态不允许或后端拒绝
+  * @note    仅在后端真正接受请求后才更新 link_state，避免虚假的广播状态。
+  */
 bool link_controller_start_advertising(link_context_t *ctx)
 {
     bool is_pairing;
@@ -375,6 +499,12 @@ bool link_controller_start_advertising(link_context_t *ctx)
     return false;
 }
 
+/**
+  * @fn      link_controller_stop_advertising
+  * @brief   停止当前模式的广播并清理广播加固状态（延迟、定向窗口及重试标记）。
+  * @param   ctx: 链路上下文
+  * @retval  true: 后端已停止广播；false: 未处于可停广播的模式或后端失败
+  */
 bool link_controller_stop_advertising(link_context_t *ctx)
 {
     if (ctx == NULL) {
@@ -399,6 +529,12 @@ bool link_controller_stop_advertising(link_context_t *ctx)
     return false;
 }
 
+/**
+  * @fn      link_controller_disconnect
+  * @brief   断开当前已连接的活动链路（按 BLE/Dongle 模式分派到对应后端）。
+  * @param   ctx: 链路上下文
+  * @retval  true: 断链请求已发出；false: 当前未连接或后端不可用
+  */
 bool link_controller_disconnect(link_context_t *ctx)
 {
     if (ctx == NULL || ctx->device->link_state != LINK_STATE_CONNECTED) {
@@ -415,6 +551,12 @@ bool link_controller_disconnect(link_context_t *ctx)
     return false;
 }
 
+/**
+  * @fn      link_controller_enter_usb_mode
+  * @brief   切换到 USB 模式：释放全部按键、断开并停止广播，将链路置为 OFFLINE。
+  * @param   ctx: 链路上下文
+  * @retval  true: 切换完成；false: ctx 为空
+  */
 bool link_controller_enter_usb_mode(link_context_t *ctx)
 {
     if (ctx == NULL) {
@@ -431,6 +573,13 @@ bool link_controller_enter_usb_mode(link_context_t *ctx)
 }
 
 /* 进入深度睡眠前停掉射频活动，避免协议栈在休眠期间仍有待处理事件。 */
+/**
+  * @fn      link_controller_enter_deep_sleep
+  * @brief   进入深度睡眠前停止全部射频活动：置离线标志、释放按键、断链并停广播。
+  * @param   ctx: 链路上下文
+  * @retval  true: 已进入离线；false: 参数非法或当前为 USB 模式
+  * @note    必须先置 is_offline 再断链，防止异步 GAP 回调重启广播导致深睡失败。
+  */
 bool link_controller_enter_deep_sleep(link_context_t *ctx)
 {
     if (ctx == NULL || ctx->device == NULL || ctx->device->mode == DEVICE_MODE_USB) {
@@ -452,6 +601,13 @@ bool link_controller_enter_deep_sleep(link_context_t *ctx)
 }
 
 /* 主控唤醒后恢复离线前状态：重新广播/回连已绑定主机。 */
+/**
+  * @fn      link_controller_wake_from_deep_sleep
+  * @brief   主控唤醒后恢复离线前状态：清除离线标志，延迟一小段时间后重新广播/回连。
+  * @param   ctx: 链路上下文
+  * @retval  true: 已恢复；false: 参数非法或当前为 USB 模式
+  * @note    不在此刻立刻开广播，而是交给广播监督器在 LINK_ADV_SETTLE_MS 后启动。
+  */
 bool link_controller_wake_from_deep_sleep(link_context_t *ctx)
 {
     if (ctx == NULL || ctx->device == NULL || ctx->device->mode == DEVICE_MODE_USB) {
@@ -480,6 +636,17 @@ bool link_controller_wake_from_deep_sleep(link_context_t *ctx)
     return true;
 }
 
+/* ------------------------------ GAP 事件处理 ------------------------------ */
+
+/**
+  * @fn      link_controller_on_gap_event
+  * @brief   处理协议栈上报的 GAP 事件（广播结束、连接、加密、MTU、断链、参数更新），
+  *          驱动连接状态机并触发报告/电量上报刷新。
+  * @param   ctx: 链路上下文
+  * @param   event: GAP 事件描述结构
+  * @retval  None
+  * @note    射频测试期间直接忽略所有 GAP 事件，避免干扰测试流程。
+  */
 void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *event)
 {
     if (ctx != NULL && (ctx->rf_test_active || ctx->rf_test_reset_pending)) {
@@ -654,6 +821,15 @@ void link_controller_on_gap_event(link_context_t *ctx, const link_gap_event_t *e
  * 控制字符会把每个扫描端的字符串处理搞乱，
  * 而一个全是空格的名字根本不算名字。
  */
+/* ------------------------------ BLE 设备名称 ------------------------------ */
+
+/**
+  * @fn      ble_name_is_printable
+  * @brief   检查名称字节是否全为可打印 ASCII 且至少包含一个非空格可见字符。
+  * @param   text: 名称字节流
+  * @param   length: 字节数
+  * @retval  true: 名称合法可显示；false: 含控制字符或全为空格
+  */
 static bool ble_name_is_printable(const uint8_t *text, uint8_t length)
 {
     uint8_t i;
@@ -675,6 +851,14 @@ static bool ble_name_is_printable(const uint8_t *text, uint8_t length)
  * 请求格式不对、或后端拒绝了它，都返回 false；
  * 这种情况下原来的名称继续生效，不存在半应用状态。
  */
+/**
+  * @fn      link_controller_apply_ble_name
+  * @brief   校验并应用 SET_BLE_NAME 命令携带的新设备名，param_len 为 0 时恢复默认名。
+  * @param   ctx: 链路上下文
+  * @param   frame: 收到的 V2 命令帧
+  * @param   param_len: 命令参数个数（名称长度）
+  * @retval  true: 名称已生效；false: 请求非法或后端拒绝（原名称保持不变）
+  */
 static bool link_controller_apply_ble_name(link_context_t *ctx,
                                            const protocol_v2_frame_t *frame,
                                            uint8_t param_len)
@@ -718,6 +902,15 @@ static const int8_t s_rf_power_levels[] = {
     -10, -4, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
 };
 
+/* ------------------------------ 射频测试 ------------------------------ */
+
+/**
+  * @fn      select_rf_power
+  * @brief   从支持的功率档位表里选取最接近请求值的可用档位。
+  * @param   requested: 主控请求的功率（dBm）
+  * @param   actual: 输出实际选中的档位（dBm）
+  * @retval  true: 选取成功（始终成功）
+  */
 static bool select_rf_power(int8_t requested, int8_t *actual)
 {
     uint8_t i;
@@ -738,6 +931,12 @@ static bool select_rf_power(int8_t requested, int8_t *actual)
     return true;
 }
 
+/**
+  * @fn      rf_frequency_mhz
+  * @brief   把射频测试通道号换算为对应的中心频率（MHz）。
+  * @param   channel: 通道号，37/38/39 为 BLE 广播信道，其余为 0..39 的数据信道
+  * @retval  对应中心频率（MHz）
+  */
 static uint16_t rf_frequency_mhz(uint8_t channel)
 {
     if (channel == 37u) {
@@ -755,6 +954,13 @@ static uint16_t rf_frequency_mhz(uint8_t channel)
     return (uint16_t)(2406u + 2u * channel);
 }
 
+/**
+  * @fn      rf_test_finish
+  * @brief   结束射频测试：停止测试发射，置延迟复位挂起并清理链路状态。
+  * @param   ctx: 链路上下文
+  * @param   now_ms: 当前系统毫秒计时
+  * @retval  None
+  */
 static void rf_test_finish(link_context_t *ctx, uint32_t now_ms)
 {
     if (!ctx->rf_test_active) {
@@ -771,6 +977,16 @@ static void rf_test_finish(link_context_t *ctx, uint32_t now_ms)
     ctx->is_link_encrypted = false;
 }
 
+/**
+  * @fn      rf_test_start
+  * @brief   启动指定模式/通道/功率与持续时间的射频测试，测试期间独占射频。
+  * @param   ctx: 链路上下文
+  * @param   mode: 测试模式，目前仅支持 RF_TEST_MODE_CW
+  * @param   channel: 测试通道号（0..39）
+  * @param   requested_power: 请求功率（-10..10 dBm）
+  * @param   duration_ms: 测试持续时间（100..60000 ms）
+  * @retval  true: 射频测试已启动；false: 参数非法、正在测试或启动失败
+  */
 static bool rf_test_start(link_context_t *ctx, uint8_t mode, uint8_t channel,
                           int8_t requested_power, uint16_t duration_ms)
 {
@@ -812,6 +1028,13 @@ static bool rf_test_start(link_context_t *ctx, uint8_t mode, uint8_t channel,
     return true;
 }
 
+/**
+  * @fn      rf_test_status
+  * @brief   按协议格式填充射频测试状态载荷（活动标志、模式、通道、频率、功率、剩余时间）。
+  * @param   ctx: 链路上下文
+  * @param   payload: 输出缓冲区，长度 9 字节
+  * @retval  true: 测试进行中；false: 当前无活动测试（载荷清零）
+  */
 static bool rf_test_status(link_context_t *ctx, uint8_t payload[9])
 {
     uint32_t now_ms = ctx->hal->system->get_tick_ms();
@@ -837,6 +1060,17 @@ static bool rf_test_status(link_context_t *ctx, uint8_t payload[9])
     return true;
 }
 
+/* ------------------------------ V2 命令处理 ------------------------------ */
+
+/**
+  * @fn      link_controller_handle_command
+  * @brief   分派并执行主控下发的 V2 命令（模式、通道、重连、配对、清绑定、睡眠、
+  *          离线、复位、电量上报开关、出厂复位、改名、射频测试等）。
+  * @param   ctx: 链路上下文
+  * @param   frame: 收到的 V2 命令帧
+  * @retval  true: 命令已受理；false: 帧非法、本控制器不支持或执行失败
+  * @note    射频测试期间只允许停止测试、查询测试状态、查询状态与复位命令。
+  */
 bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame_t *frame)
 {
     uint8_t command_id;
@@ -1074,6 +1308,17 @@ bool link_controller_handle_command(link_context_t *ctx, const protocol_v2_frame
  * 底层发送：把一份报告推给当前后端并消耗一个信用。
  * 只有后端失败才返回 false，好让调用方决定是否排队。
  */
+/* ------------------------------ HID 报告发送与排队 ------------------------------ */
+
+/**
+  * @fn      send_report_now
+  * @brief   立即把一份报告交给当前后端发送，并在成功后消耗一个发送信用。
+  * @param   ctx: 链路上下文
+  * @param   report_id: 传输层报告标识（BLE 为 report-info 索引，Dongle 为逻辑 ID）
+  * @param   data: 报告数据
+  * @param   length: 数据长度
+  * @retval  true: 后端发送成功；false: 后端不可用或发送失败
+  */
 static bool send_report_now(link_context_t *ctx, uint8_t report_id,
                             const uint8_t *data, uint16_t length)
 {
@@ -1104,6 +1349,15 @@ static bool send_report_now(link_context_t *ctx, uint8_t report_id,
  * 链路还接不了的时候先把报告排进队列。有界队列：
  * 满时拒绝新报告并计数，不覆盖已接收的 RAW 或释放报告。
  */
+/**
+  * @fn      pending_enqueue
+  * @brief   把一份报告追加到有界待发队列尾部。
+  * @param   ctx: 链路上下文
+  * @param   report_id: 传输层报告标识
+  * @param   data: 报告数据
+  * @param   length: 数据长度
+  * @retval  true: 入队成功；false: 超长或队列已满（溢出计数加一）
+  */
 static bool pending_enqueue(link_context_t *ctx, uint8_t report_id,
                             const uint8_t *data, uint16_t length)
 {
@@ -1132,6 +1386,12 @@ static bool pending_enqueue(link_context_t *ctx, uint8_t report_id,
 /* 报告链路可用性判据。入队(send_prepared_report)与出队(pending_flush)必须
    使用同一套条件，否则未加密的 BLE 链路会在 TX-complete 触发 flush 时
    把本应挂起的报告提前发出。 */
+/**
+  * @fn      is_report_link_ready
+  * @brief   判断报告链路当前是否可用：已连接，且 BLE 模式下必须已完成加密。
+  * @param   ctx: 链路上下文
+  * @retval  true: 链路可用；false: 不可发送报告
+  */
 static bool is_report_link_ready(const link_context_t *ctx)
 {
     if (ctx->device->link_state != LINK_STATE_CONNECTED) {
@@ -1144,6 +1404,12 @@ static bool is_report_link_ready(const link_context_t *ctx)
 }
 
 /* 链路已连接且还有信用时，把排队的报告冲出去。 */
+/**
+  * @fn      pending_flush
+  * @brief   在链路可用且有发送信用时，按 FIFO 顺序把排队报告尽可能送出。
+  * @param   ctx: 链路上下文
+  * @retval  None
+  */
 static void pending_flush(link_context_t *ctx)
 {
     while (ctx->pending_count > 0u && ctx->tx_credit > 0u &&
@@ -1164,6 +1430,15 @@ static void pending_flush(link_context_t *ctx)
  * RF 从不产生周期性电量通知；
  * 它只转发主控通过 SET_BATTERY_STATUS 写回来的那个百分比。
  */
+/* ------------------------------ 电量上报 ------------------------------ */
+
+/**
+  * @fn      notify_battery_now
+  * @brief   立即向当前后端发送一次电量百分比通知，Dongle 模式下会消耗一个发送信用。
+  * @param   ctx: 链路上下文
+  * @param   percent: 电量百分比（0..100）
+  * @retval  true: 通知已发出；false: 后端不可用、无信用或发送失败
+  */
 static bool notify_battery_now(link_context_t *ctx, uint8_t percent)
 {
     if (ctx->device->mode == DEVICE_MODE_BLE) {
@@ -1185,6 +1460,12 @@ static bool notify_battery_now(link_context_t *ctx, uint8_t percent)
     return false; /* USB 模式没有无线电量通道 */
 }
 
+/**
+  * @fn      battery_report_flush
+  * @brief   条件满足时把挂起的电量上报发出去（BLE 需已加密且开关打开，Dongle 需已连接）。
+  * @param   ctx: 链路上下文
+  * @retval  None
+  */
 static void battery_report_flush(link_context_t *ctx)
 {
     if (!ctx->battery_report_pending ||
@@ -1213,6 +1494,13 @@ static void battery_report_flush(link_context_t *ctx)
     }
 }
 
+/**
+  * @fn      link_controller_report_battery
+  * @brief   记录主控写回的电量百分比并尝试立即上报，条件不满足时挂起待后续触发。
+  * @param   ctx: 链路上下文
+  * @param   percent: 电量百分比（0..100）
+  * @retval  true: 已受理；false: 参数非法
+  */
 bool link_controller_report_battery(link_context_t *ctx, uint8_t percent)
 {
     if (ctx == NULL || percent > 100u) {
@@ -1224,6 +1512,12 @@ bool link_controller_report_battery(link_context_t *ctx, uint8_t percent)
     return true;
 }
 
+/**
+  * @fn      link_controller_flush_battery_report
+  * @brief   外部入口：尝试冲刷一次挂起的电量上报。
+  * @param   ctx: 链路上下文
+  * @retval  None
+  */
 void link_controller_flush_battery_report(link_context_t *ctx)
 {
     if (ctx != NULL) {
@@ -1232,6 +1526,12 @@ void link_controller_flush_battery_report(link_context_t *ctx)
 }
 
 /* V2 逻辑报告 ID → 原 profile 使用的 BLE report-info 索引。 */
+/**
+  * @fn      ble_report_info_id
+  * @brief   把 V2 逻辑报告 ID 映射为 BLE profile 使用的 report-info 索引。
+  * @param   report_id: V2 逻辑报告 ID（1..6）
+  * @retval  对应的 report-info 索引，未知 ID 返回 0xFF
+  */
 static uint8_t ble_report_info_id(uint8_t report_id)
 {
     switch (report_id) {
@@ -1245,6 +1545,19 @@ static uint8_t ble_report_info_id(uint8_t report_id)
     }
 }
 
+/**
+  * @fn      prepare_outgoing_report
+  * @brief   把一份逻辑 HID 报告编码为当前传输模式的线上格式：
+  *          BLE 保持原始载荷，Dongle 封装为 V2 HID_INPUT/RAW 帧。
+  * @param   ctx: 链路上下文
+  * @param   logical_report_id: V2 逻辑报告 ID（1..6）
+  * @param   data: 原始报告数据
+  * @param   length: 报告长度，必须与该逻辑 ID 的固定长度一致
+  * @param   transport_id: 输出传输层报告标识
+  * @param   out: 输出编码缓冲区
+  * @param   out_length: 输出编码后长度
+  * @retval  true: 编码成功；false: 参数非法、模式不支持或编码失败
+  */
 static bool prepare_outgoing_report(link_context_t *ctx,
                                     uint8_t logical_report_id,
                                     const uint8_t *data,
@@ -1300,6 +1613,16 @@ static bool prepare_outgoing_report(link_context_t *ctx,
     return false;
 }
 
+/**
+  * @fn      send_prepared_report
+  * @brief   发送已编码的报告：链路不可用或信用不足时按需排队，否则直接发送。
+  * @param   ctx: 链路上下文
+  * @param   transport_id: 传输层报告标识
+  * @param   data: 已编码的报告数据
+  * @param   length: 数据长度
+  * @param   ignore_credit: true: 绕过信用与排队（用于按键释放报告）
+  * @retval  true: 已发送或已入队；false: 模式不支持、参数非法或被丢弃
+  */
 static bool send_prepared_report(link_context_t *ctx, uint8_t transport_id,
                                  const uint8_t *data, uint16_t length,
                                  bool ignore_credit)
@@ -1332,6 +1655,16 @@ static bool send_prepared_report(link_context_t *ctx, uint8_t transport_id,
     return true;
 }
 
+/**
+  * @fn      send_hid_report_internal
+  * @brief   编码并发送一份逻辑 HID 报告的内部统一入口。
+  * @param   ctx: 链路上下文
+  * @param   report_id: V2 逻辑报告 ID（1..6）
+  * @param   data: 原始报告数据
+  * @param   length: 报告长度
+  * @param   ignore_credit: true: 绕过信用与排队
+  * @retval  true: 已发送或已入队；false: 失败
+  */
 static bool send_hid_report_internal(link_context_t *ctx, uint8_t report_id,
                                      const uint8_t *data, uint16_t length,
                                      bool ignore_credit)
@@ -1350,12 +1683,27 @@ static bool send_hid_report_internal(link_context_t *ctx, uint8_t report_id,
     return send_prepared_report(ctx, transport_id, outgoing, outgoing_len, ignore_credit);
 }
 
+/**
+  * @fn      link_controller_send_hid_report
+  * @brief   对外接口：发送一份逻辑 HID 输入报告（参与信用与排队管理）。
+  * @param   ctx: 链路上下文
+  * @param   report_id: V2 逻辑报告 ID（1..6）
+  * @param   data: 原始报告数据
+  * @param   length: 报告长度
+  * @retval  true: 已发送或已入队；false: 失败
+  */
 bool link_controller_send_hid_report(link_context_t *ctx, uint8_t report_id,
                                      const uint8_t *data, uint16_t length)
 {
     return send_hid_report_internal(ctx, report_id, data, length, false);
 }
 
+/**
+  * @fn      link_controller_release_all_reports
+  * @brief   向所有报告通道发送全零的「释放全部按键」报告，绕过信用保证不被拥塞卡住。
+  * @param   ctx: 链路上下文
+  * @retval  true: 全部释放报告均已发出或已入队；false: 至少一路失败
+  */
 bool link_controller_release_all_reports(link_context_t *ctx)
 {
     static const uint8_t release_6kro[8] = {0};
@@ -1374,6 +1722,12 @@ bool link_controller_release_all_reports(link_context_t *ctx)
     return ok;
 }
 
+/**
+  * @fn      link_controller_on_tx_complete
+  * @brief   发送完成回调：归还一个发送信用，并尝试冲刷待发报告与电量上报。
+  * @param   ctx: 链路上下文
+  * @retval  None
+  */
 void link_controller_on_tx_complete(link_context_t *ctx)
 {
     if (ctx == NULL) {
@@ -1386,6 +1740,14 @@ void link_controller_on_tx_complete(link_context_t *ctx)
     battery_report_flush(ctx);
 }
 
+/* ------------------------------ USB 配置同步 ------------------------------ */
+
+/**
+  * @fn      usb_sync_arm
+  * @brief   在 Dongle 模式已连接且允许自动同步时，预约从第 0 步开始同步 USB 配置。
+  * @param   ctx: 链路上下文
+  * @retval  None
+  */
 static void usb_sync_arm(link_context_t *ctx)
 {
     if (ctx == NULL || !ctx->usb_auto_sync) {
@@ -1403,6 +1765,12 @@ static void usb_sync_arm(link_context_t *ctx)
     ctx->usb_sync_armed = true;
 }
 
+/**
+  * @fn      usb_sync_cancel
+  * @brief   取消进行中的 USB 配置同步，并清除内部同步事务的状态。
+  * @param   ctx: 链路上下文
+  * @retval  None
+  */
 static void usb_sync_cancel(link_context_t *ctx)
 {
     if (ctx == NULL) {
@@ -1418,6 +1786,13 @@ static void usb_sync_cancel(link_context_t *ctx)
     }
 }
 
+/**
+  * @fn      usb_sync_build_frame
+  * @brief   按当前同步步骤（0=VID/PID，1=设备名，2=厂商名）构造要发给接收器的 V2 命令帧。
+  * @param   ctx: 链路上下文
+  * @param   frame: 输出命令帧
+  * @retval  true: 构造成功；false: 长度非法或步骤越界
+  */
 static bool usb_sync_build_frame(link_context_t *ctx, protocol_v2_frame_t *frame)
 {
     uint8_t cmd;
@@ -1463,6 +1838,15 @@ static bool usb_sync_build_frame(link_context_t *ctx, protocol_v2_frame_t *frame
     return true;
 }
 
+/**
+  * @fn      link_controller_forward_usb_config
+  * @brief   校验主控发来的 USB 配置命令（VID/PID、设备名、厂商名），先缓存到模组 Flash
+  *          并启动向接收器的转发事务。
+  * @param   ctx: 链路上下文
+  * @param   frame: 收到的 V2 命令帧
+  * @retval  true: 受理并持久化成功；false: 校验失败、状态不允许或落盘失败
+  * @note    落盘失败时回滚内存中的旧配置，保证不出现半应用状态。
+  */
 bool link_controller_forward_usb_config(link_context_t *ctx,
                                         const protocol_v2_frame_t *frame)
 {
@@ -1564,6 +1948,13 @@ bool link_controller_forward_usb_config(link_context_t *ctx,
     return true;
 }
 
+/**
+  * @fn      link_controller_set_usb_auto_sync
+  * @brief   打开或关闭配对后的 USB 配置自动同步开关，并持久化到 Flash。
+  * @param   ctx: 链路上下文
+  * @param   enabled: true: 开启自动同步；false: 关闭
+  * @retval  true: 设置成功；false: 参数非法或持久化失败
+  */
 bool link_controller_set_usb_auto_sync(link_context_t *ctx, bool enabled)
 {
     bool old;
@@ -1598,6 +1989,13 @@ bool link_controller_set_usb_auto_sync(link_context_t *ctx, bool enabled)
     return true;
 }
 
+/**
+  * @fn      link_controller_usb_config_ack
+  * @brief   接收接收器返回的 USB 配置命令应答，匹配事务序号后记录结果。
+  * @param   ctx: 链路上下文
+  * @param   frame: 收到的应答帧
+  * @retval  None
+  */
 void link_controller_usb_config_ack(link_context_t *ctx,
                                    const protocol_v2_frame_t *frame)
 {
@@ -1610,6 +2008,14 @@ void link_controller_usb_config_ack(link_context_t *ctx,
     }
 }
 
+/**
+  * @fn      usb_config_tick
+  * @brief   驱动 USB 配置同步/转发事务：构造下一步命令、按 1500ms 周期重发、
+  *          处理超时与重试上限，完成后推进内部同步步骤或上报结果事件。
+  * @param   ctx: 链路上下文
+  * @param   now_ms: 当前系统毫秒计时
+  * @retval  None
+  */
 static void usb_config_tick(link_context_t *ctx, uint32_t now_ms)
 {
     uint8_t raw[PROTOCOL_V2_MAX_FRAME_SIZE];
@@ -1717,6 +2123,15 @@ static void usb_config_tick(link_context_t *ctx, uint32_t now_ms)
  *   3) 广播请求被拒绝时每 500ms 重试一次。
  * DONGLE 侧有自己的扫描/定向重试节拍，不受这里影响。
  */
+/**
+  * @fn      adv_supervisor
+  * @brief   BLE 广播监督器：负责唤醒后的延迟开播、定向广播超时转普通广播、
+  *          以及广播意外停止后的周期性重试。
+  * @param   ctx: 链路上下文
+  * @param   now_ms: 当前系统毫秒计时
+  * @retval  None
+  * @note    仅作用于 BLE 模式；Dongle 侧有自己的重试节拍。
+  */
 static void adv_supervisor(link_context_t *ctx, uint32_t now_ms)
 {
     if (ctx->device->mode != DEVICE_MODE_BLE || ctx->device->is_offline ||
@@ -1758,6 +2173,16 @@ static void adv_supervisor(link_context_t *ctx, uint32_t now_ms)
     }
 }
 
+/* ------------------------------ 主循环节拍 ------------------------------ */
+
+/**
+  * @fn      link_controller_tick
+  * @brief   链路控制器周期任务：处理出厂复位、射频测试超时与延迟复位、
+  *          USB 配置同步、配置落盘、报告/电量冲刷、广播监督、连接参数更新与系统复位。
+  * @param   ctx: 链路上下文
+  * @param   now_ms: 当前系统毫秒计时
+  * @retval  None
+  */
 void link_controller_tick(link_context_t *ctx, uint32_t now_ms)
 {
     if (ctx == NULL || !ctx->is_initialized) {

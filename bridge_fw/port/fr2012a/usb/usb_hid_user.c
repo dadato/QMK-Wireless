@@ -1,20 +1,21 @@
-/*
+/**
   ******************************************************************************
-  * @file    usb_hid.c
-  * @author  FreqChip Firmware Team
+  * @file    usb_hid_user.c
+  * @author  QMK-Wireless（原始版本 FreqChip Firmware Team）
   * @version V1.0.0
-  * @date    2021
-  * @brief   This file provides the high layer firmware functions to manage the 
-  *          USB HID Device.(Human Interface Device)
+  * @date    2026-12-23
+  * @brief   USB HID 设备层实现：复合 HID 描述符表、EP0 类请求处理、
+  *          数据端点 ISR 分发与端点 FIFO 布局配置。
   ******************************************************************************
   * @attention
   *
-  * Copyright (c) 2021 FreqChip.
-  * All rights reserved.
-  * 
+  * 本文件属于 FR2012A 三模无线桥接固件的 USB 接收器端口层。
+  * Copyright (c) 2021 FreqChip. All rights reserved.
+  * 仅限本项目内部使用。
+  *
   ******************************************************************************
-  * How to use, for example:
-  * 
+  * 使用示例：
+  *
   *    int main(void)
   *    {
   *        NVIC_ClearPendingIRQ(USBMCU_IRQn);
@@ -23,9 +24,9 @@
   *
   *        usb_device_init();
   *        usb_hid_init();
-  *        
+  *
   *        // Wait for other initialization of the MCU
-  * 
+  *
   *        usb_DP_Pullup_Enable();
   *
   *        while(1)
@@ -34,7 +35,7 @@
   *        }
   *    }
   ******************************************************************************
-*/
+  */
 #include "plf.h"
 #include "usb_hid_user.h"
 #include "usb_hid_ota.h"
@@ -55,12 +56,27 @@ static volatile uint8_t s_led_state;
 static volatile uint8_t s_led_changed;
 
 /* 无参数；返回最近一次 SET_REPORT 数据首字节（LED 位掩码），不清变更标志。 */
+/* ---------------------------- LED 状态读取接口 ---------------------------- */
+/**
+  * @fn      usb_hid_led_state
+  * @brief   读取最近一次 SET_REPORT 收到的 LED 位掩码。
+  * @param   None
+  * @retval  最近一次 LED 数据首字节（bit0 Num / bit1 Caps / bit2 Scroll ...）
+  * @note    不清变更标志，主循环应配合 usb_hid_take_led_change 使用。
+  */
 uint8_t usb_hid_led_state(void)
 {
     return s_led_state;
 }
 
 /* 无参数；读取并清零变更标志，返回 0/1；读取与清零并非关中断原子交换。 */
+/**
+  * @fn      usb_hid_take_led_change
+  * @brief   读取并清零 LED 变更标志。
+  * @param   None
+  * @retval  1 表示自上次调用以来 LED 状态发生过变化，0 表示无变化
+  * @note    读取与清零并非关中断原子交换，极端并发下可能漏报一次变化。
+  */
 uint8_t usb_hid_take_led_change(void)
 {
     uint8_t changed = s_led_changed;
@@ -193,6 +209,7 @@ uint8_t USB_HID_custom_ReportDesc[] =
     0x91, 0x02,
 
     0xC0,
+};
 #else
 /* 接口2/EP3：VIA 标准 Raw HID 通道，Usage Page 0xFF60 / Usage 0x61，
  * 无 RID，IN/OUT 各 32 个 8bit 字节（QMK RAW_EPSIZE）。VIA 桌面/网页
@@ -570,11 +587,12 @@ const uint8_t USB_HID_Desc_3[] =
 {
     HID_DESCRIPTOR_3,
 };
+/* ---------------------------- 兼容暂存区操作接口 ---------------------------- */
 /*********************************************************************
  * @fn      usb_hid_set_mouse_report
  * @brief   修改旧鼠标暂存区一个字节，不发送。
  * @param   fu8_Index：字节下标0..3（调用方保证）；fu8_Value：该字节原始值。
- * @return  无。
+ * @retval  无。
  */
 void usb_hid_set_mouse_report(uint8_t fu8_Index, uint8_t fu8_Value)
 {
@@ -593,7 +611,7 @@ void usb_hid_set_mouse_report(uint8_t fu8_Index, uint8_t fu8_Value)
  * @fn      usb_hid_set_keyboard_report
  * @brief   向旧8B 6KRO暂存区加入按键；重复键不再加入，6槽满则忽略。
  * @param   fu16_Key：KEY_*修饰键常量或单字节HID usage；不接受任意16位usage。
- * @return  无，不发送，也不自动转换为当前RID8 NKRO格式。
+ * @retval  无，不发送，也不自动转换为当前RID8 NKRO格式。
  */
 void usb_hid_set_keyboard_report(uint16_t fu16_Key)
 {
@@ -634,7 +652,7 @@ void usb_hid_set_keyboard_report(uint16_t fu16_Key)
  * @fn      usb_hid_clear_keyboard_report
  * @brief   清除旧6KRO暂存区修饰位或普通键，并前移后续普通键。
  * @param   fu16_Key：KEY_*修饰键常量或待释放的单字节usage。
- * @return  无；键不存在不改状态，不发送报告。
+ * @retval  无；键不存在不改状态，不发送报告。
  */
 void usb_hid_clear_keyboard_report(uint16_t fu16_Key)
 {
@@ -679,11 +697,12 @@ void usb_hid_clear_keyboard_report(uint16_t fu16_Key)
     }
 }
 
+/* ---------------------------- 兼容发送接口 ---------------------------- */
 /*********************************************************************
  * @fn      usb_hid_send_mouse_report
  * @brief   将鼠标暂存区4B尝试写EP1 FIFO；忙时静默跳过，不排队。
  * @param   无；旧接口不保护端点选择，也不检查枚举/挂起状态。
- * @return  无，不代表主机已收到；桥应用应走try_send及持久队列。
+ * @retval  无，不代表主机已收到；桥应用应走try_send及持久队列。
  */
 void usb_hid_send_mouse_report(void)
 {
@@ -699,8 +718,13 @@ void usb_hid_send_mouse_report(void)
     //memset(HID_Mouse_Report,0,REPORT0_LENGTH);
 }
 
-/* RAM旧接口：report至少4B，尝试写EP1；忙则跳过，无返回值。
- * 不排队、不保护端点选择、不检查USB状态，调用者自行保证上下文。 */
+/**
+  * @fn      usb_hid_send_mouse_report1
+  * @brief   RAM 段旧接口：直接把给定 4B 鼠标报表写 EP1，忙则跳过。
+  * @param   report: 报表首地址，至少 4 字节
+  * @retval  None
+  * @note    不排队、不保护端点选择、不检查 USB 状态，调用者自行保证上下文。
+  */
 __attribute__((section("ram_code")))void usb_hid_send_mouse_report1(uint8_t *report)
 {
     usb_selecet_endpoint(ENDPOINT_1);
@@ -718,7 +742,7 @@ __attribute__((section("ram_code")))void usb_hid_send_mouse_report1(uint8_t *rep
  * @fn      usb_hid_send_keyboard_report
  * @brief   旧兼容接口尝试将8B 6KRO暂存区原样写EP2；不是当前RID8报表编码。
  * @param   无；不检查配置/挂起，不保护端点选择，端点忙则静默跳过。
- * @return  无，不排队、不转换报表，不保证交付。
+ * @retval  无，不排队、不转换报表，不保证交付。
  */
 void usb_hid_send_keyboard_report(void)
 {
@@ -732,8 +756,13 @@ void usb_hid_send_keyboard_report(void)
         usb_Endpoints_SET_TxPktRdy();
     }
 }
-/* RAM旧接口：report至少len字节，len单位B，由调用方保证FIFO/报表长度有效；
- * 尝试原样写EP2，忙时丢本次提交，无返回值，不保护端点选择或排队。 */
+/**
+  * @fn      usb_hid_send_keyboard_report1
+  * @brief   RAM 段旧接口：把给定报表原样写 EP2，忙则丢弃本次提交。
+  * @param   report: 报表首地址，至少 len 字节
+  * @retval  None
+  * @note    len 由调用方保证与 FIFO/报表长度有效；不保护端点选择、不排队。
+  */
 __attribute__((section("ram_code")))void usb_hid_send_keyboard_report1(uint8_t *report,uint8_t len)
 {
     usb_selecet_endpoint(ENDPOINT_2);
@@ -748,8 +777,13 @@ __attribute__((section("ram_code")))void usb_hid_send_keyboard_report1(uint8_t *
     //memset(HID_Mouse_Report,0,REPORT0_LENGTH);
 }
 
-/* RAM旧接口：report至少64B，尝试写EP3；忙时跳过，无返回值。
- * 厂商OTA例程使用此接口，不具备桥应用4槽异步队列的重试语义。 */
+/**
+  * @fn      usb_hid_send_custom_report1
+  * @brief   RAM 段旧接口：把给定 64B 报表写 EP3，忙则跳过。
+  * @param   report: 报表首地址，至少 64 字节
+  * @retval  None
+  * @note    厂商 OTA 例程使用此接口，不具备桥应用 4 槽异步队列的重试语义。
+  */
 __attribute__((section("ram_code")))void usb_hid_send_custom_report1(uint8_t *report)
 {
     usb_selecet_endpoint(ENDPOINT_3);
@@ -764,8 +798,14 @@ __attribute__((section("ram_code")))void usb_hid_send_custom_report1(uint8_t *re
     //memset(HID_Mouse_Report,0,REPORT0_LENGTH);
 }
 
-/* endpoint为调用方保证有效的数据端点号（非0x80方向地址）；返回TxPktRdy。
- * 关中断保护端点选择并恢复原端点/PRIMASK；不判断是否枚举或挂起。 */
+/* ---------------------------- 端点原子收发 ---------------------------- */
+/**
+  * @fn      usb_hid_tx_busy
+  * @brief   查询指定数据端点的发送 FIFO 是否仍占用（TxPktRdy 置位）。
+  * @param   endpoint: 数据端点号，非 0x80 方向地址，由调用方保证有效
+  * @retval  true 表示端点忙，false 表示可写入
+  * @note    关中断保护端点选择，并恢复原端点与 PRIMASK；不判断枚举/挂起状态。
+  */
 bool usb_hid_tx_busy(uint8_t endpoint)
 {
     uint32_t primask = __get_PRIMASK();
@@ -781,9 +821,16 @@ bool usb_hid_tx_busy(uint8_t endpoint)
     return busy;
 }
 
-/* endpoint=EP1..EP4，data至少len字节，len=1..64B；关中断原子检查忙/复制FIFO。
- * 恢复原端点和原PRIMASK，true仅表示FIFO已接收；false为参数非法或端点忙。
- * 不保存data指针、不等待主机、不检查USB配置/挂起，调用方负责持久队列和状态。 */
+/**
+  * @fn      usb_hid_try_send
+  * @brief   关中断后原子地检查端点忙状态并写入 FIFO，忙则立即返回失败。
+  * @param   endpoint: 端点号，范围 ENDPOINT_1..ENDPOINT_4
+  * @param   data: 报表数据首地址，至少 len 字节
+  * @param   len: 报表长度，单位字节，范围 1..64
+  * @retval  true 表示 FIFO 已接收；false 表示参数非法或端点忙
+  * @note    恢复原端点与 PRIMASK；不保存 data 指针、不等待主机、
+  *          不检查 USB 配置/挂起，调用方负责持久队列和状态。
+  */
 bool usb_hid_try_send(uint8_t endpoint, const uint8_t *data, uint8_t len)
 {
     uint32_t primask = __get_PRIMASK();
@@ -807,19 +854,27 @@ bool usb_hid_try_send(uint8_t endpoint, const uint8_t *data, uint8_t len)
     return sent;
 }
 
-/* EP4旧兼容包装：report至少len字节，len=1..64B；无返回值。
- * 直接丢弃try_send结果，忙时不重试；BOOT发送方需自行等待端点空闲。 */
+/**
+  * @fn      usb_hid_send_QuDongData_report
+  * @brief   EP4 旧兼容包装：调用 usb_hid_try_send 并丢弃其结果。
+  * @param   report: 报表首地址，至少 len 字节
+  * @param   len: 报表长度，单位字节，范围 1..64
+  * @retval  None
+  * @note    忙时不重试，BOOT 发送方需自行等待端点空闲。
+  */
 __attribute__((section("ram_code")))void usb_hid_send_QuDongData_report(uint8_t *report,uint8_t len)
 {
     (void)usb_hid_try_send(ENDPOINT_4, report, len);
 }
-/*********************************************************************
- * @fn      usb_hid_SetReport_Out
- *
- * @brief   EP0 SET_REPORT数据阶段回调；无参数/返回。最多读8B并flush，
- *          有数据即把首字节存为LED并置变更；不剥离RID、不验证接口/报表类型。
- *          清数据阶段回调，防止后续OUT误复用；无线转发留给主循环。
- *********************************************************************/
+/* -------------------------- EP0 控制类请求回调 -------------------------- */
+/**
+  * @fn      usb_hid_SetReport_Out
+  * @brief   EP0 SET_REPORT 数据阶段回调：最多读 8B 并 flush，把 LED 字节存为当前状态。
+  * @param   None
+  * @retval  None
+  * @note    不剥离 RID、不验证接口/报表类型；读完即清数据阶段回调，防止后续 OUT 误复用；
+  *          无线转发留给主循环。
+  */
 static void usb_hid_SetReport_Out(void)
 {
     uint8_t buf[8];
@@ -847,7 +902,7 @@ static void usb_hid_SetReport_Out(void)
  * @brief   EP0 HID类请求：保存/读取协议值，SET_REPORT安装LED数据回调，
  *          GET/SET_IDLE回STALL；GET_REPORT及其他请求在此未实现。
  * @param   pStandardRequest：SETUP字段；pReturnData：输出数据指针/字节数。
- * @return  无；静态HID_Protocol为全接口共用，初始Report=1，非实际编码切换。
+ * @retval  无；静态HID_Protocol为全接口共用，初始Report=1，非实际编码切换。
  */
 static void usb_hid_ClassRequest_Handler(usb_StandardRequest_t* pStandardRequest, usb_ReturnData_t* pReturnData)
 {
@@ -894,7 +949,7 @@ static void usb_hid_ClassRequest_Handler(usb_StandardRequest_t* pStandardRequest
  *
  * @brief   按wIndex低字节接口0..3返回报表描述符或9B HID描述符。
  * @param   pStandardRequest：SETUP请求；pReturnData：描述符指针及长度（B）。
- * @return  无；报表数组跳过本地长度前缀；不支持的类型/接口不填返回数据。
+ * @retval  无；报表数组跳过本地长度前缀；不支持的类型/接口不填返回数据。
  */
 static void usb_hid_StandardClassRequest_Handler(usb_StandardRequest_t* pStandardRequest, usb_ReturnData_t* pReturnData)
 {
@@ -943,13 +998,14 @@ static void usb_hid_StandardClassRequest_Handler(usb_StandardRequest_t* pStandar
         default: break; 
     }
 }
+/* ---------------------------- 数据端点 ISR ---------------------------- */
 /*********************************************************************
  * @fn      usb_hid_Endpoints_Handler
  *
  * @brief   USB ISR数据端点回调：EP2 OUT只读出并丢弃，不用于LED；
  *          EP3 OUT读最多64B后送应用分类器或BOOT接收环，EP4 OUT未处理。
  * @param   RxStatus/TxStatus：按端点号置位的中断掩码；本实现忽略TxStatus。
- * @return  无；栈上包缓冲只在回调有效，接收方必须当场复制，不在此写Flash。
+ * @retval  无；栈上包缓冲只在回调有效，接收方必须当场复制，不在此写Flash。
  */
 /* 厂商遗留十六进制字符表；接收回调仅显式引用以消除未使用提示，不输出包内容。 */
 static char fput_c[]="0123456789abcdef";
@@ -1028,13 +1084,14 @@ void usb_hid_Endpoints_Handler(uint8_t RxStatus, uint8_t TxStatus)
 	
 }
 
+/* ------------------------------ 初始化 ------------------------------ */
 /*********************************************************************
  * @fn      usb_hid_init
  *
  * @brief   初次初始化及USB总线复位回调：清配置、注册默认描述符/回调，
  *          配置EP1..4 FIFO并启用EP2/3接收与挂起/恢复中断。
  * @param   无；注册的是描述符指针，不复制，也不在这里启用D+上拉。
- * @return  无；重置会重新注册默认VID/PID/产品名，不保留外层替换的描述符指针。
+ * @retval  无；重置会重新注册默认VID/PID/产品名，不保留外层替换的描述符指针。
  */
 void usb_hid_init(void)
 {

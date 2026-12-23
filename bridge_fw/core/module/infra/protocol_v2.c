@@ -1,26 +1,66 @@
+/**
+  ******************************************************************************
+  * @file    protocol_v2.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   键盘与主控之间的 V2 二进制帧协议编解码实现。
+  *          提供逐字节增量解码器、帧结构校验、CRC 计算与各类帧的构造接口。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的键盘侧模组基础设施层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  */
+
 #include "protocol_v2.h"
 
 #include <string.h>
 
 #include "v2_debug.h"
 
+/* CRC-32 反射多项式，按位计算时用于逐位折叠。 */
 #define PROTOCOL_V2_CRC_POLY 0xEDB88320u
 
+/* ------------------------------ 字节序小工具 ------------------------------ */
+
+/**
+  * @fn      put_le16
+  * @brief   把一个 16 位数值按小端序写入两字节缓冲。
+  * @param   dst: 目标缓冲，至少 2 字节
+  * @param   value: 待写入的数值
+  * @retval  None
+  * @note    协议线上格式统一为小端，避免两端主机字节序差异。
+  */
 static void put_le16(uint8_t *dst, uint16_t value)
 {
     dst[0] = (uint8_t)(value & 0xFFu);
     dst[1] = (uint8_t)((value >> 8) & 0xFFu);
 }
 
+/**
+  * @fn      get_le16
+  * @brief   从两字节缓冲按小端序取出一个 16 位数值。
+  * @param   src: 源缓冲，至少 2 字节
+  * @retval  取出的 16 位数值
+  */
 static uint16_t get_le16(const uint8_t *src)
 {
     return (uint16_t)((uint16_t)src[0] | ((uint16_t)src[1] << 8));
 }
 
-/*
- * CRC-8 走一步，多项式 0x07。
- * 单独拆出来是为了让 protocol_v2_profile_tag() 读起来就是一个循环。
- */
+/* ------------------------------ CRC 计算 ------------------------------ */
+
+/**
+  * @fn      profile_tag_crc8
+  * @brief   以多项式 0x07 推进一次 CRC-8 运算，处理一个字节。
+  * @param   crc: 当前 CRC 值（首次调用时传种子）
+  * @param   value: 待并入的字节
+  * @retval  推进后的 CRC 值
+  * @note    单独拆出来是为了让 protocol_v2_profile_tag() 读起来就是一个循环。
+  */
 static uint8_t profile_tag_crc8(uint8_t crc, uint8_t value)
 {
     uint8_t bit;
@@ -33,6 +73,14 @@ static uint8_t profile_tag_crc8(uint8_t crc, uint8_t value)
     return crc;
 }
 
+/**
+  * @fn      protocol_v2_crc32
+  * @brief   计算标准 CRC-32（反射多项式 0xEDB88320，初值与结果均异或 0xFFFFFFFF）。
+  * @param   data: 待校验数据起始地址
+  * @param   length: 待校验字节数
+  * @retval  32 位校验值
+  * @note    逐位实现、不查表，节省 flash 且与主控侧实现逐位对齐，便于人工比对。
+  */
 uint32_t protocol_v2_crc32(const uint8_t *data, size_t length)
 {
     uint32_t crc = 0xFFFFFFFFu;
@@ -49,12 +97,20 @@ uint32_t protocol_v2_crc32(const uint8_t *data, size_t length)
     return crc ^ 0xFFFFFFFFu;
 }
 
+/**
+  * @fn      protocol_v2_profile_tag
+  * @brief   由板级引脚表条目计算 8 位 profile 标签，用于主控快速识别当前配置。
+  * @param   entries: 引脚表原始字节序列，每项 PROTOCOL_V2_PIN_ENTRY_BYTES 字节
+  * @param   count: 条目数量
+  * @retval  8 位 profile 标签
+  * @note    CRC-8，多项式 0x07，种子 0xA5。刻意逐位算：它每秒最多跑几次，
+  *          保持不查表、无分支，才能让两份实现（主控/RF）一眼能确认完全一致。
+  *          entries 为 NULL 时只把条目数并入 CRC 后返回。
+  */
 uint8_t protocol_v2_profile_tag(const uint8_t *entries, uint8_t count)
 {
-        /*
-     * CRC-8，多项式 0x07，种子 0xA5。刻意逐位算：
-     * 它每秒最多跑几次，保持不查表、无分支
-     * 才能让两份实现（主控/RF）一眼能确认完全一致。
+    /*
+     * 先并入条目数，再逐字节并入表内容。
      */
     uint8_t crc = 0xA5u;
     uint8_t bytes = count * PROTOCOL_V2_PIN_ENTRY_BYTES;
@@ -70,6 +126,14 @@ uint8_t protocol_v2_profile_tag(const uint8_t *entries, uint8_t count)
     return crc;
 }
 
+/* ------------------------------ 解码器状态机 ------------------------------ */
+
+/**
+  * @fn      protocol_v2_decoder_init
+  * @brief   把解码器清空并置为等待首字节（SOF0）的初始状态。
+  * @param   decoder: 待初始化的解码器
+  * @retval  None
+  */
 void protocol_v2_decoder_init(protocol_v2_decoder_t *decoder)
 {
     if (decoder != NULL) {
@@ -78,17 +142,40 @@ void protocol_v2_decoder_init(protocol_v2_decoder_t *decoder)
     }
 }
 
+/**
+  * @fn      protocol_v2_decoder_reset
+  * @brief   丢弃当前半截帧并回到等待 SOF0 的状态。
+  * @param   decoder: 目标解码器
+  * @retval  None
+  * @note    用于运行期重新同步，不做空指针检查，调用方须保证 decoder 非空。
+  */
 void protocol_v2_decoder_reset(protocol_v2_decoder_t *decoder)
 {
     memset(decoder, 0, sizeof(*decoder));
     decoder->state = PROTOCOL_V2_RX_WAIT_SOF0;
 }
 
+/* ------------------------------ 帧合法性校验 ------------------------------ */
+
+/**
+  * @fn      protocol_v2_is_known_type
+  * @brief   判断帧类型码是否落在协议定义的连续取值区间内。
+  * @param   type: 待判定的帧类型码
+  * @retval  true 表示类型已定义
+  */
 static bool protocol_v2_is_known_type(uint8_t type)
 {
     return type >= PROTOCOL_V2_TYPE_STATUS && type <= PROTOCOL_V2_TYPE_HOST_POWER;
 }
 
+/**
+  * @fn      protocol_v2_validate_command
+  * @brief   校验 COMMAND 帧的载荷结构，并按命令号逐条核对参数长度。
+  * @param   frame: 待校验的帧
+  * @retval  PROTOCOL_V2_ERR_OK 表示合法；否则返回对应错误码
+  * @note    文本类命令（USB/BLE 名称等）额外要求载荷为可打印 ASCII，
+  *          以免把控制字符写进 flash 记录。
+  */
 protocol_v2_error_t protocol_v2_validate_command(const protocol_v2_frame_t *frame)
 {
     uint8_t len;
@@ -195,6 +282,14 @@ protocol_v2_error_t protocol_v2_validate_command(const protocol_v2_frame_t *fram
     }
 }
 
+/**
+  * @fn      protocol_v2_payload_length_valid
+  * @brief   按帧类型核对载荷长度是否符合该类型的固定或变长约定。
+  * @param   frame: 待校验的帧
+  * @retval  true 表示长度合法
+  * @note    HID_INPUT 的长度由载荷内自带的 length 字段决定；
+  *          未单列的类型直接放行，交给上层业务判断。
+  */
 static bool protocol_v2_payload_length_valid(const protocol_v2_frame_t *frame)
 {
     switch (frame->type) {
@@ -224,6 +319,19 @@ static bool protocol_v2_payload_length_valid(const protocol_v2_frame_t *frame)
     }
 }
 
+/* ------------------------------ 增量解码 ------------------------------ */
+
+/**
+  * @fn      protocol_v2_decoder_feed
+  * @brief   向状态机送入一个字节，逐级推进 SOF0/SOF1/帧头/载荷/CRC 各阶段。
+  * @param   decoder: 解码器上下文
+  * @param   byte: 新到达的字节
+  * @param   out_frame: 解出完整帧时的输出位置
+  * @retval  NEED_MORE 表示还需继续喂字节；FRAME_READY 表示解出合法帧；
+  *          其余为具体错误码
+  * @note    帧头阶段发现版本、类型或长度异常会立即复位并返回错误；
+  *          CRC 阶段校验通过后才把载荷拷贝到 out_frame。
+  */
 protocol_v2_decode_result_t protocol_v2_decoder_feed(protocol_v2_decoder_t *decoder,
                                                      uint8_t byte,
                                                      protocol_v2_frame_t *out_frame)
@@ -342,6 +450,17 @@ protocol_v2_decode_result_t protocol_v2_decoder_feed(protocol_v2_decoder_t *deco
     return result;
 }
 
+/* ------------------------------ 帧编码 ------------------------------ */
+
+/**
+  * @fn      protocol_v2_encode
+  * @brief   把帧结构体序列化成线上字节流，追加 SOF、版本与 CRC32。
+  * @param   frame: 待编码的帧
+  * @param   out_buffer: 输出缓冲区
+  * @param   out_capacity: 输出缓冲区可用字节数
+  * @retval  实际写出的总字节数；参数或容量不满足时返回 0
+  * @note    出口处再次核对类型与载荷长度，保证不会放出非法帧。
+  */
 uint16_t protocol_v2_encode(const protocol_v2_frame_t *frame,
                             uint8_t *out_buffer,
                             uint16_t out_capacity)
@@ -380,6 +499,17 @@ uint16_t protocol_v2_encode(const protocol_v2_frame_t *frame,
     return total;
 }
 
+/* ------------------------------ 帧构造 ------------------------------ */
+
+/**
+  * @fn      frame_init
+  * @brief   把帧结构体清零并写入类型、序号与载荷长度，作为各 build 函数的公共起点。
+  * @param   frame: 待初始化的帧
+  * @param   type: 帧类型码
+  * @param   seq: 帧序号
+  * @param   len: 载荷长度
+  * @retval  true 表示初始化成功；false 表示参数非法
+  */
 static bool frame_init(protocol_v2_frame_t *frame, uint8_t type, uint8_t seq, uint8_t len)
 {
     if (frame == NULL || len > PROTOCOL_V2_MAX_PAYLOAD) {
@@ -392,6 +522,14 @@ static bool frame_init(protocol_v2_frame_t *frame, uint8_t type, uint8_t seq, ui
     return true;
 }
 
+/**
+  * @fn      protocol_v2_build_status
+  * @brief   构造固定 8 字节载荷的 STATUS 帧，上报模式、信道、链路与电量等状态。
+  * @param   seq: 帧序号
+  * @param   status: 状态结构体
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功
+  */
 bool protocol_v2_build_status(uint8_t seq, const protocol_v2_status_t *status,
                               protocol_v2_frame_t *out_frame)
 {
@@ -412,6 +550,14 @@ bool protocol_v2_build_status(uint8_t seq, const protocol_v2_status_t *status,
     return true;
 }
 
+/**
+  * @fn      protocol_v2_build_hid
+  * @brief   构造 HID_INPUT 帧，载荷为 report_id + flags + 长度 + 报告内容。
+  * @param   seq: 帧序号
+  * @param   hid: HID 报告结构体
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功；false 表示报告过长或参数非法
+  */
 bool protocol_v2_build_hid(uint8_t seq, const protocol_v2_hid_t *hid,
                            protocol_v2_frame_t *out_frame)
 {
@@ -435,6 +581,17 @@ bool protocol_v2_build_hid(uint8_t seq, const protocol_v2_hid_t *hid,
     return true;
 }
 
+/**
+  * @fn      protocol_v2_build_command_raw
+  * @brief   用裸参数指针构造 COMMAND 帧，载荷为命令号 + 参数长度 + 参数。
+  * @param   seq: 帧序号
+  * @param   command_id: 命令号
+  * @param   params: 参数起始地址，param_len 为 0 时可为 NULL
+  * @param   param_len: 参数字节数
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功；false 表示参数非法或载荷超长
+  * @note    参数长度不受 PROTOCOL_V2_PARAM_MAX 限制，供超过 16 字节的板级表使用。
+  */
 bool protocol_v2_build_command_raw(uint8_t seq, uint8_t command_id,
                                    const uint8_t *params, uint8_t param_len,
                                    protocol_v2_frame_t *out_frame)
@@ -461,15 +618,20 @@ bool protocol_v2_build_command_raw(uint8_t seq, uint8_t command_id,
     return true;
 }
 
+/**
+  * @fn      protocol_v2_build_command
+  * @brief   用定长参数结构体构造 COMMAND 帧，实际编码交给 protocol_v2_build_command_raw()。
+  * @param   seq: 帧序号
+  * @param   command: 命令结构体
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功；false 表示参数超出结构体槽位或参数非法
+  * @note    结构体里只有 PROTOCOL_V2_PARAM_MAX 个槽位，param_len 再大就会读过
+  *          command->params 的末尾；更长的参数块必须走 protocol_v2_build_command_raw()。
+  *          （这里原来硬编码成 8u，把每一条 9~12 字节的蓝牙名都静默拒掉了。）
+  */
 bool protocol_v2_build_command(uint8_t seq, const protocol_v2_command_t *command,
                                protocol_v2_frame_t *out_frame)
 {
-        /*
-     * 结构体里只有 PROTOCOL_V2_PARAM_MAX 个槽位，
-     * param_len 再大就会读过 command->params 的末尾。
-     * 更长的参数块必须走 protocol_v2_build_command_raw()。
-     * （这里原来硬编码成 8u，把每一条 9~12 字节的蓝牙名都静默拒掉了。）
-     */
     if (command == NULL || command->param_len > PROTOCOL_V2_PARAM_MAX) {
         return false;
     }
@@ -478,6 +640,14 @@ bool protocol_v2_build_command(uint8_t seq, const protocol_v2_command_t *command
                                          out_frame);
 }
 
+/**
+  * @fn      protocol_v2_build_ack
+  * @brief   构造固定 3 字节载荷的 ACK 帧，回带被应答帧的类型、序号与处理结果。
+  * @param   seq: 本帧的序号
+  * @param   ack: 应答信息结构体
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功
+  */
 bool protocol_v2_build_ack(uint8_t seq, const protocol_v2_ack_t *ack,
                            protocol_v2_frame_t *out_frame)
 {
@@ -493,6 +663,15 @@ bool protocol_v2_build_ack(uint8_t seq, const protocol_v2_ack_t *ack,
     return true;
 }
 
+/**
+  * @fn      protocol_v2_build_event
+  * @brief   构造 EVENT 帧，载荷为事件号 + 参数长度 + 参数。
+  * @param   seq: 帧序号
+  * @param   event: 事件结构体
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功；false 表示参数过长或参数非法
+  * @note    事件参数上限为 8 字节，超出说明上层拼装出错。
+  */
 bool protocol_v2_build_event(uint8_t seq, const protocol_v2_event_t *event,
                              protocol_v2_frame_t *out_frame)
 {
@@ -515,6 +694,15 @@ bool protocol_v2_build_event(uint8_t seq, const protocol_v2_event_t *event,
     return true;
 }
 
+/**
+  * @fn      protocol_v2_build_gpio_state
+  * @brief   构造 GPIO_STATE 帧，把 32 位电平值与 32 位有效位掩码按小端拆成 8 字节载荷。
+  * @param   seq: 帧序号
+  * @param   levels: 各引脚电平，位 0 对应引脚 0
+  * @param   valid_mask: 参与上报的引脚掩码
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功
+  */
 bool protocol_v2_build_gpio_state(uint8_t seq, uint32_t levels, uint32_t valid_mask,
                                   protocol_v2_frame_t *out_frame)
 {
@@ -531,6 +719,15 @@ bool protocol_v2_build_gpio_state(uint8_t seq, uint32_t levels, uint32_t valid_m
     return true;
 }
 
+/**
+  * @fn      protocol_v2_build_raw
+  * @brief   构造固定 PROTOCOL_V2_RAW_SIZE 字节载荷的 RAW 帧，用于透传无线原始报文。
+  * @param   seq: 帧序号
+  * @param   data: 原始报文字节
+  * @param   len: 报文长度，必须等于 PROTOCOL_V2_RAW_SIZE
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功
+  */
 bool protocol_v2_build_raw(uint8_t seq, const uint8_t *data, uint8_t len,
                            protocol_v2_frame_t *out_frame)
 {
@@ -542,6 +739,14 @@ bool protocol_v2_build_raw(uint8_t seq, const uint8_t *data, uint8_t len,
     return true;
 }
 
+/**
+  * @fn      protocol_v2_build_hid_output
+  * @brief   构造 HID_OUTPUT 帧，把主机下发的 LED 掩码单独成帧。
+  * @param   seq: 帧序号
+  * @param   led_mask: LED 状态掩码
+  * @param   out_frame: 构造出的帧
+  * @retval  true 表示构造成功
+  */
 bool protocol_v2_build_hid_output(uint8_t seq, uint8_t led_mask,
                                   protocol_v2_frame_t *out_frame)
 {

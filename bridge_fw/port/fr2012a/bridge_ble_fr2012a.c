@@ -1,13 +1,26 @@
-/* FR2012A BLE 射频适配层实现
- *
- * 说明（与 CH58x 的差异）：
- *   1. 本芯片只有 BLE 射频；CH58x 的 2.4G 私有用例在这里用 BLE 私有 GATT
- *      链路（0xFFF0/0xFFF1/0xFFF2，见 bridge_gatt_fr2012a.c）替代。
- *   2. 键盘侧 BLE 模式 = HOGP 直连主机（hid_service，与 CH58x 相同）。
- *   3. 接收器为 BLE 主机：扫描带 0xFFF0 服务的广播 → 连接 → 订阅 0xFFF2 通知。
- *
- * 本文件是全工程除 SDK 原语外唯一直接使用 FreqChip BLE API 的地方。
- */
+/**
+  ******************************************************************************
+  * @file    bridge_ble_fr2012a.c
+  * @author  QMK-Wireless
+  * @version V1.0.0
+  * @date    2026-12-23
+  * @brief   FR2012A BLE 射频适配层实现，负责 GAP 连接管理、链路参数调优、
+  *          接收器侧扫描/连接与等待 CCC 订阅，以及桥帧的封包与入队。
+  ******************************************************************************
+  * @attention
+  *
+  * 本文件属于 FR2012A 三模无线桥接固件的 USB 接收器端口层。
+  * 仅限本项目内部使用。
+  *
+  ******************************************************************************
+  * 说明（与 CH58x 的差异）：
+  *   1. 本芯片只有 BLE 射频；CH58x 的 2.4G 私有用例在这里用 BLE 私有 GATT
+  *      链路（0xFFF0/0xFFF1/0xFFF2，见 bridge_gatt_fr2012a.c）替代。
+  *   2. 键盘侧 BLE 模式 = HOGP 直连主机（hid_service，与 CH58x 相同）。
+  *   3. 接收器为 BLE 主机：扫描带 0xFFF0 服务的广播 → 连接 → 订阅 0xFFF2 通知。
+  *
+  * 本文件是全工程除 SDK 原语外唯一直接使用 FreqChip BLE API 的地方。
+  */
 #include <string.h>
 
 #include "gap_api.h"
@@ -54,6 +67,12 @@
 #define FR_LINK_SCAN_ITVL       0x30u   /* 30ms */
 
 /* 实际可用的最小连接间隔：厂商完整 SDK 启用 double rate 后为 1.25ms */
+/**
+  * @fn      fr_itvl_min
+  * @brief   取当前硬件可用的最小 BLE 连接间隔（单位 1.25ms）。
+  * @param   None
+  * @retval  支持 double rate 时返回 1.25ms 对应单位，否则返回 7.5ms 规范下限
+  */
 static uint16_t fr_itvl_min(void)
 {
     return sdk_rf_fast_response_supported() ? FR_LINK_ITVL_FAST
@@ -84,6 +103,13 @@ static uint8_t s_write_count;
 static bool s_write_busy;
 static bool s_write_discard;
 
+/**
+  * @fn      fr_ready
+  * @brief   判断私有桥链路是否已具备收发条件。
+  * @param   None
+  * @retval  true 表示已连接、CCC 已订阅且 MTU 不小于 47
+  * @note    MTU 门槛用于保证 64B 桥载荷能被单次写请求承载。
+  */
 static bool fr_ready(void)
 {
     return s_conidx != FR_CONN_NONE && s_subscribed && s_mtu >= 47u;
@@ -101,6 +127,12 @@ static uint8_t  s_adv_name[BRIDGE_NAME_MAX + 1u];
 
 /* ============================ 公共工具 ============================ */
 
+/**
+  * @fn      bridge_fr_ble_is_connected
+  * @brief   查询桥链路连接状态（供 core 判断是否可发报表）。
+  * @param   None
+  * @retval  true 表示链路可用：接收器侧要求已订阅且 MTU 达标，模组侧只要求已连接
+  */
 bool bridge_fr_ble_is_connected(void)
 {
 #if BRIDGE_BOARD_IS_DONGLE
@@ -112,6 +144,13 @@ bool bridge_fr_ble_is_connected(void)
 
 /* 连上后立即把链路参数压到键盘档：7.5ms 间隔、latency 0、2M PHY。
  * 主/从两侧都主动请求，避免对端默认参数（30~50ms）拖慢按键延迟。 */
+/**
+  * @fn      fr_link_tune
+  * @brief   把已建立链路的连接间隔、latency 与 PHY 压到键盘档参数。
+  * @param   conidx: 连接索引
+  * @retval  None
+  * @note    主从两侧都主动请求，避免对端默认参数（30~50ms）拖慢按键延迟。
+  */
 static void fr_link_tune(uint8_t conidx)
 {
     uint16_t itvl = fr_itvl_min();
@@ -128,6 +167,13 @@ static void fr_link_tune(uint8_t conidx)
 #define FR_RPT_CONSUMER   1u
 #define FR_RPT_KEYBOARD   2u
 
+/**
+  * @fn      fr_adv_update
+  * @brief   按当前射频模式重建广播内容（Flags + 服务 UUID + 设备名）并写入协议栈。
+  * @param   None
+  * @retval  None
+  * @note    2.4G 私有链路只广播 0xFFF0，避免手机/PC 把它当 HOGP 键盘抢连。
+  */
 static void fr_adv_update(void)
 {
     uint8_t  adv[31];
@@ -170,6 +216,12 @@ static void fr_adv_update(void)
     s_adv_name[nlen] = 0u;
 }
 
+/**
+  * @fn      fr_adv_start
+  * @brief   以通用可发现、不可直连的模式启动 20ms 广播。
+  * @param   None
+  * @retval  None
+  */
 static void fr_adv_start(void)
 {
     gap_adv_param_t param;
@@ -193,6 +245,13 @@ static void fr_adv_start(void)
 
 #if BRIDGE_BOARD_IS_DONGLE
 
+/**
+  * @fn      fr_scan_start
+  * @brief   启动持续被动扫描并记录本轮扫描起始时刻。
+  * @param   None
+  * @retval  None
+  * @note    duration 为 0 表示不自动停止，由上层 poll 控制重扫节奏。
+  */
 static void fr_scan_start(void)
 {
     gap_scan_param_t param;
@@ -212,6 +271,12 @@ static void fr_scan_start(void)
 }
 
 /* 广播里是否带私有桥服务 0xFFF0 */
+/**
+  * @fn      fr_adv_is_bridge
+  * @brief   逐条解析广播数据，判断其中是否包含私有桥服务 0xFFF0。
+  * @param   rpt: 扫描上报的广播报告
+  * @retval  true 表示找到 0xFFF0 且报文长度自洽
+  */
 static bool fr_adv_is_bridge(const gap_evt_adv_report_t *rpt)
 {
     uint16_t i = 0u;
@@ -239,6 +304,14 @@ static bool fr_adv_is_bridge(const gap_evt_adv_report_t *rpt)
     return false;
 }
 
+/**
+  * @fn      fr_link_write
+  * @brief   把一帧桥数据复制进 8 槽发送环，由 poll 逐槽发起 GATT 写请求。
+  * @param   data: 待发送帧首地址
+  * @param   len: 帧长度，单位字节，不超过 FR_FRAME_MAX 且不超过 MTU-3
+  * @retval  BRIDGE_OK / BRIDGE_ERR_STATE / BRIDGE_ERR_PARAM / BRIDGE_ERR_BUSY
+  * @note    BRIDGE_OK 只表示软件队列已接受，void 型 SDK 调用不作为无线成功证据。
+  */
 static int fr_link_write(const uint8_t *data, uint8_t len)
 {
     uint8_t tail;
@@ -259,6 +332,13 @@ static int fr_link_write(const uint8_t *data, uint8_t len)
     return BRIDGE_OK;
 }
 
+/**
+  * @fn      fr_central_gatt_msg
+  * @brief   GATT 客户端消息回调，处理服务发现、CCC 订阅、写完成通知与断链。
+  * @param   msg: SDK 上报的 GATT 消息
+  * @retval  固定返回 0（SDK 约定）
+  * @note    CCC 订阅成功后才置 s_subscribed，并在 0xFFF2 通知到达时上抛 core。
+  */
 static uint16_t fr_central_gatt_msg(gatt_msg_t *msg)
 {
     if (msg->conn_idx != s_conidx) {
@@ -321,6 +401,13 @@ static uint16_t fr_central_gatt_msg(gatt_msg_t *msg)
 
 /* ============================ GAP 事件 ============================ */
 
+/**
+  * @fn      fr_gap_evt_cb
+  * @brief   GAP 事件回调：处理服务注册完成、扫描/广播、连接、MTU 与断链。
+  * @param   evt: SDK 上报的 GAP 事件
+  * @retval  None
+  * @note    模组侧断链后立即恢复广播；接收器侧断链后由 poll 重新扫描。
+  */
 static void fr_gap_evt_cb(gap_event_t *evt)
 {
     switch (evt->type) {
@@ -432,6 +519,13 @@ static void fr_gap_evt_cb(gap_event_t *evt)
 
 /* ============================ 对外接口 ============================ */
 
+/**
+  * @fn      bridge_fr_ble_init
+  * @brief   注册 GAP 回调、配置配对参数与 MTU，并创建 GATT 服务或客户端。
+  * @param   None
+  * @retval  None
+  * @note    接收器侧注册自定义 GATT 客户端表（0xFFF1 写 / 0xFFF2 通知）。
+  */
 void bridge_fr_ble_init(void)
 {
     gap_security_param_t sec;
@@ -468,6 +562,13 @@ void bridge_fr_ble_init(void)
     LOG_I(BRIDGE_MOD_BLE, "init name=%s", name);
 }
 
+/**
+  * @fn      bridge_fr_ble_start
+  * @brief   按指定射频类型启动 BLE：接收器侧开始扫描，模组侧开始广播。
+  * @param   radio: BRIDGE_RADIO_BLE 或 BRIDGE_RADIO_2G4
+  * @retval  BRIDGE_OK 或 BRIDGE_ERR_PARAM
+  * @note    2.4G 为 BLE 私有链路承载，不是独立物理层。
+  */
 int bridge_fr_ble_start(uint8_t radio)
 {
     if ((radio != BRIDGE_RADIO_BLE) && (radio != BRIDGE_RADIO_2G4)) {
@@ -488,6 +589,13 @@ int bridge_fr_ble_start(uint8_t radio)
     return BRIDGE_OK;
 }
 
+/**
+  * @fn      bridge_fr_ble_flush_tx
+  * @brief   丢弃所有未提交的写事务，只保留 SDK 仍在引用的在途缓冲。
+  * @param   None
+  * @retval  None
+  * @note    在途缓冲由完成事件释放（s_write_discard 标记），不能就地清零。
+  */
 void bridge_fr_ble_flush_tx(void)
 {
 #if BRIDGE_BOARD_IS_DONGLE
@@ -502,6 +610,13 @@ void bridge_fr_ble_flush_tx(void)
 #endif
 }
 
+/**
+  * @fn      bridge_fr_ble_stop
+  * @brief   停止扫描或广播，断开现有链路并复位本层连接状态。
+  * @param   None
+  * @retval  None
+  * @note    同时把 core 与 GATT 层的链路标志清为未连接。
+  */
 void bridge_fr_ble_stop(void)
 {
 #if BRIDGE_BOARD_IS_DONGLE
@@ -522,6 +637,14 @@ void bridge_fr_ble_stop(void)
     LOG_I(BRIDGE_MOD_BLE, "radio stopped");
 }
 
+/**
+  * @fn      bridge_fr_ble_send
+  * @brief   按报表长度把 HID 报表分派到私有桥链路或 HOGP 直连通知。
+  * @param   payload: 报表首地址，非空
+  * @param   len: 报表长度，单位字节
+  * @retval  BRIDGE_OK / BRIDGE_ERR_PARAM / BRIDGE_ERR_STATE / BRIDGE_ERR_UNSUPPORTED
+  * @note    接收器侧拒绝旧裸 HID 入口，只允许经类型明确的编码入口提交。
+  */
 int bridge_fr_ble_send(const uint8_t *payload, uint8_t len)
 {
     if (payload == NULL || len == 0u) {
@@ -559,6 +682,15 @@ int bridge_fr_ble_send(const uint8_t *payload, uint8_t len)
 #endif
 }
 
+/**
+  * @fn      fr_send_frame
+  * @brief   按桥帧格式（D3 91 03 + 类型 + 序号 + 长度 + 载荷 + CRC32）封包并入队。
+  * @param   type: 帧类型码
+  * @param   payload: 载荷首地址，可为空但 len 须为 0
+  * @param   len: 载荷长度，单位字节，不超过 FR_FRAME_MAX-10
+  * @retval  BRIDGE_OK / BRIDGE_ERR_PARAM / BRIDGE_ERR_STATE / BRIDGE_ERR_BUSY / BRIDGE_ERR_UNSUPPORTED
+  * @note    仅入队成功才递增序号；模组侧恒返回不支持。
+  */
 static int fr_send_frame(uint8_t type, const uint8_t *payload, uint8_t len)
 {
 #if BRIDGE_BOARD_IS_DONGLE
@@ -592,17 +724,38 @@ static int fr_send_frame(uint8_t type, const uint8_t *payload, uint8_t len)
 #endif
 }
 
+/**
+  * @fn      bridge_fr_ble_send_ack
+  * @brief   向对端回送 ACK 帧（类型 0x23，载荷为 类型/序号/状态）。
+  * @param   type: 被确认的帧类型
+  * @param   seq: 被确认的帧序号
+  * @param   status: 处理结果码
+  * @retval  同 fr_send_frame
+  */
 int bridge_fr_ble_send_ack(uint8_t type, uint8_t seq, uint8_t status)
 {
     uint8_t payload[3] = { type, seq, status };
     return fr_send_frame(0x23u, payload, sizeof(payload));
 }
 
+/**
+  * @fn      bridge_fr_ble_send_led
+  * @brief   把主机 LED 状态封成 LED 帧发往键盘模组。
+  * @param   leds: LED 位图
+  * @retval  同 fr_send_frame
+  */
 int bridge_fr_ble_send_led(uint8_t leds)
 {
     return fr_send_frame(FR_FRAME_LED, &leds, 1u);
 }
 
+/**
+  * @fn      bridge_fr_ble_send_raw
+  * @brief   把一段 32B raw HID 数据封成 raw 帧发往键盘模组。
+  * @param   payload: 32B 数据首地址
+  * @param   len: 长度，单位字节，必须为 32
+  * @retval  BRIDGE_ERR_PARAM 或 fr_send_frame 的返回值
+  */
 int bridge_fr_ble_send_raw(const uint8_t *payload, uint8_t len)
 {
     if (len != 32u) {
@@ -611,6 +764,12 @@ int bridge_fr_ble_send_raw(const uint8_t *payload, uint8_t len)
     return fr_send_frame(FR_FRAME_RAW, payload, len);
 }
 
+/**
+  * @fn      bridge_fr_ble_send_host_power
+  * @brief   把主机电源（挂起/唤醒）状态封成电源帧发往键盘模组。
+  * @param   state: 非 0 表示主机在运行，0 表示挂起
+  * @retval  同 fr_send_frame
+  */
 int bridge_fr_ble_send_host_power(uint8_t state)
 {
     uint8_t payload = (uint8_t)(state != 0u ? 1u : 0u);
@@ -619,6 +778,13 @@ int bridge_fr_ble_send_host_power(uint8_t state)
 }
 
 /* 把上报周期（ms）换算成 BLE 连接间隔；仅在链路已建立时下发参数更新 */
+/**
+  * @fn      bridge_fr_ble_set_interval_ms
+  * @brief   把期望上报周期（ms）换算成 BLE 连接间隔并下发参数更新。
+  * @param   ms: 期望周期，单位毫秒
+  * @retval  恒返回 BRIDGE_OK
+  * @note    结果被夹在最小间隔与 4s 之间；未连接时直接返回，连接后由 fr_link_tune 统一压到下限。
+  */
 int bridge_fr_ble_set_interval_ms(uint16_t ms)
 {
     uint32_t units = ((uint32_t)ms * 4u) / 5u;
@@ -637,6 +803,12 @@ int bridge_fr_ble_set_interval_ms(uint16_t ms)
     return BRIDGE_OK;
 }
 
+/**
+  * @fn      bridge_fr_ble_pair_start
+  * @brief   进入配对流程：清除绑定信息后重新扫描（接收器）或广播（模组）。
+  * @param   None
+  * @retval  None
+  */
 void bridge_fr_ble_pair_start(void)
 {
 #if BRIDGE_BOARD_IS_DONGLE
@@ -653,12 +825,26 @@ void bridge_fr_ble_pair_start(void)
     LOG_I(BRIDGE_MOD_BLE, "pair start");
 }
 
+/**
+  * @fn      bridge_fr_ble_unpair
+  * @brief   清除全部绑定信息。
+  * @param   None
+  * @retval  None
+  */
 void bridge_fr_ble_unpair(void)
 {
     gap_bond_manager_delete_all();
     LOG_I(BRIDGE_MOD_BLE, "bond cleared");
 }
 
+/**
+  * @fn      bridge_fr_ble_set_name
+  * @brief   更新设备名（超长截断到 BRIDGE_NAME_MAX），模组侧同时重建广播。
+  * @param   name: 单字节名称首地址，非空
+  * @param   len: 名称长度，单位字节
+  * @retval  None
+  * @note    参数非法时直接返回，协议栈设备名保持不变。
+  */
 void bridge_fr_ble_set_name(const uint8_t *name, uint8_t len)
 {
     uint8_t n = (len > BRIDGE_NAME_MAX) ? (uint8_t)BRIDGE_NAME_MAX : len;
@@ -679,6 +865,13 @@ void bridge_fr_ble_set_name(const uint8_t *name, uint8_t len)
 #endif
 }
 
+/**
+  * @fn      bridge_fr_ble_poll
+  * @brief   接收器侧主循环：上报链路恢复、逐个提交写队列、维持扫描与连接超时。
+  * @param   None
+  * @retval  None
+  * @note    连接尝试超过 3s 主动 gap_stop_conn 重扫，避免控制器卡在 connecting。
+  */
 void bridge_fr_ble_poll(void)
 {
 #if BRIDGE_BOARD_IS_DONGLE
@@ -721,6 +914,13 @@ void bridge_fr_ble_poll(void)
 
 #if !BRIDGE_BOARD_IS_DONGLE
 /* hid_service.c 的弱回调：主机写 Output Report（LED）时上抛 */
+/**
+  * @fn      bridge_fr_hid_out_report
+  * @brief   hid_service 的弱回调实现，把主机下发的 Output Report（LED）上抛 core。
+  * @param   leds: LED 位图
+  * @retval  None
+  * @note    只在模组（非接收器）构建中出现。
+  */
 void bridge_fr_hid_out_report(uint8_t leds)
 {
     bridge_fr2012a_hid_in(&leds, 1u);
