@@ -1189,7 +1189,10 @@
     var r = viaSim.handle(fr.cmd, fr.payload);
     if (!r.handled) { return; }
     var viaLabel = 'RAW';
-    /* 应答：V2 RAW(0x27) 快速路径（无 ACK，自动递增 seq、flags=0），经 sendFast 走监视器/日志 */
+    /* 先回 TYPE_ACK（镜像 via_kb_sim.py：受理确认），再回 TYPE_RAW 应答 */
+    var ack = new Uint8Array([F.TYPE.RAW, fr.seq & 0xFF, 0]);
+    link.sendRaw(F.TYPE.ACK, fr.seq, 0, ack).catch(function (e) { viaLog('ERR', 'TYPE_ACK 发送失败：' + e.message); });
+    /* 应答：RAW(0x27) 快速路径（自动递增 seq、flags=0），经 sendFast 走监视器/日志 */
     link.sendFast(r.replyCmd, r.reply).catch(function (e) { viaLog('ERR', 'LD7 VIA 应答发送失败：' + e.message); });
     setResult($('simResult'), '[' + viaLabel + '] TX VIA 请求: ' + Sim.hex(fr.payload) +
       '\n→ 应答: ' + r.summary + (r.detail ? ('　' + r.detail) : '') +
@@ -1284,11 +1287,11 @@
   renderScenarios();
   updateCounters();
   setHealth('', '链路：未连接');
-  ['simToggle', 'simReset', 'simPing', 'viaHidDiag'].forEach(function (id) {
+  ['viaHidDiag'].forEach(function (id) {
     $(id).disabled = true; $(id).title = '旧协议/模拟数据不用于v3真实回路验证，已禁用';
   });
   $('localHbHint').textContent = 'v3 无 PING/PONG：心跳控件已禁用，健康度仅看有效接收帧';
-  $('simState').textContent = '旧模拟已禁用（非真实数据）';
+  $('simState').textContent = '未启用';
   log('INFO', '调试工具就绪：请选择波特率（默认 921600 8N1）并连接串口（模组 PA0/PA1 共用UART0或PD6/PD7可选配置）');
   log('INFO', '提示：使用本工具时须断开主控；模组无独立升级命令，接收器OTA请先进入其BOOT');
 

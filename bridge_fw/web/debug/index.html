@@ -302,7 +302,7 @@ release</textarea>
         <span class="lbl">通路 C｜LD7 键盘 VIA 数据模拟（经串口扮演 SK32/LD7）</span>
         <span class="scn-badge" id="simState">未启用</span>
       </div>
-      <div class="cmd-desc">网页直接<b>扮演 LD7 键盘（SK32/QMK VIA）</b>应答桌面 VIA，无需真实 SK32。桌面 VIA 经<b>蓝牙（HOGP RID5）或 2.4G（Dongle RID0）</b>到模组 → 模组把 VIA Raw HID 经 UART 转成 <code>EVT_TUNNEL_BLE(0x86)/EVT_TUNNEL_USB(0x85)</code> → 本页通过串口（WebSerial）接收并应答 <code>CMD_TUNNEL_BLE(0x19)/CMD_TUNNEL_USB(0x18)</code>。镜像 <code>quantum/via.c</code>（协议版本 0x000D）、LD7 键位（1×7 = Z X C V A LCTL ENTER、4 层）与 <code>qmk_rgb_matrix</code> 自定义值。模拟状态保存在浏览器 localStorage，改动可跨刷新保留。</div>
+      <div class="cmd-desc">网页直接<b>扮演 LD7 键盘（SK32/QMK VIA）</b>应答桌面 VIA，无需真实 SK32。桌面 VIA 经<b>2.4G（接收器 VIA 接口 0xFF60/0x61，32B）</b>→ 键盘模组 → UART <code>TYPE_RAW(0x27)</code> 32B → 本页（WebSerial）先回 <code>TYPE_ACK</code> 再回 <code>TYPE_RAW</code> 应答，原路返回 VIA。镜像 <code>quantum/via.c</code>（协议版本 0x000D）、LD7 键位（1×7 = Z X C V A LCTL ENTER、4 层）与 <code>qmk_rgb_matrix</code> 自定义值。模拟状态保存在浏览器 localStorage，改动可跨刷新保留。</div>
       <div class="row">
         <button id="simToggle" class="btn" type="button">启用模拟</button>
         <button id="simReset" class="btn ghost small" type="button">重置为 LD7 默认</button>

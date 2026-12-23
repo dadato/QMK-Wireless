@@ -450,7 +450,7 @@
       "file": "bridge_fw/tools/via/sk32_wireless_3a27_ffc1.json",
       "vendor_id": "0x3A27",
       "product_id": "0xFFC1",
-      "matrix": "2x3",
+      "matrix": "1x7（早期该轮为 2x3；现已与 via_sim 的 LD7 对齐）",
       "layers": 4,
       "prerequisite": "VIA 4 只连接其定义库已收录的 VID/PID；自定义 VID/PID 必须先把 v3 定义写入 VIA 本地定义库（definitions[vpid].v3 + definitionIndex.supportedVendorProductIdMap[vpid]），否则界面一直停在“正在搜索设备……”"
     },
@@ -471,5 +471,23 @@
       "sk32sim_selftest": "178 通过 / 0 失败（离线协议与压力，非真实无线链路）"
     },
     "not_verified": "未接真实键盘固件；未验证 BLE 侧 VIA；未验证 VIA 键码宏写入落盘与掉电保存"
+  },
+  "via_web_sim_20261223": {
+    "overall": "PASS",
+    "tool": "VIA 桌面 via-nativia 4.7.4（--remote-debugging-port=9222）+ bridge_fw/web/debug 调试网页（Edge/WebSerial 接 COM11，内置 via_sim.js 扮演键盘侧），Python 应答器 via_kb_sim.py 已停",
+    "path": "VIA → 接收器 IF2(0xFF60/0x61, 32B) → RF → 模组 → UART TYPE_RAW(0x27, 32B) → 调试网页（先回 TYPE_ACK，再回 TYPE_RAW 应答） → 原路返回 VIA",
+    "read": "VIA 进配置页后自动读 01/02/11 + 4 次 0x12；层 0 显示 Z X C V A Lctl Enter，与 via_sim 的 LD7 默认键表一致",
+    "remap": {
+      "layer0": "点 L0(0,0) 选 Q → 写帧 05 00 00 00 00 14 ...，网页日志 DYNAMIC_KEYMAP_SET_KEYCODE L0 R0 C0 = 0x0014，层0 首键快照 0x001D→0x0014，VIA 显示 Q",
+      "layer1": "切层 1 后点 L1(0,0) 选数字键 P1 → L1 R0 C0 = 0x0059，层0 仍为 0x0014（层间互不影响）",
+      "persistence": "重载 VIA（webContents reload）后重新从设备读到 0x0014，界面仍显示 Q"
+    },
+    "buffer_layout": "KEYMAP_GET_BUFFER 请求 [0x12][offHi][offLo][size] 实测 off=0x2A size=0x0E，即 1x7x2B=14B/层、4 层共 56B（早期 2x3 定义时为 off=0x24 size=0x0C）",
+    "definition_fix": {
+      "symptom": "自定义 vpid 注入后 VIA 可显示键位但键位不可点、右下键码选择器全空；控制台有 1 条 Error captured，错误抽屉显示 Loading lighting/menu data failed",
+      "root_cause": "VIA 用 ajv 的 VIADefinitionV3Schema（additionalProperties:false）校验 v3 定义；注入对象里带 vendorId/productId/lighting 等非 v3 字段 → isVIADefinitionV3 返回 false → ConfigureGrid 的 getRowsForKeyboard 返回空、没有 Keymap 页标题 → configureKeyboardIsSelectable=false（键位 onClick 被置成空函数、CSS pointer-events:none），键码列表也因此为空",
+      "fix": "install_def.py 的 normalize() 只输出 schema 允许的字段（name/vendorProductId/firmwareVersion/menus/keycodes/matrix/layouts/customKeycodes），localStorage 写 KLE 原始形式、IndexedDB keyval-store 写归一化形式（layouts.keys 必需，缺它会抛 Cannot read properties of undefined (reading 'concat') 白屏）"
+    },
+    "not_verified": "未接真实键盘固件（网页扮演键盘侧）；未验证 BLE 侧 VIA；未验证灯光菜单（menus 为空）"
   }
 }
