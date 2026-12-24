@@ -7,6 +7,7 @@ build/
 *.elf
 *.hex
 *.bin
+*.exe
 *.lst
 *.map
 
@@ -29,31 +30,8 @@ CMSIS-DAP_DebugLog_*.log
 # local AI tooling
 .trae/
 
-# local test logs / scratch
-bridge_fw/tools/logs/
-bridge_fw/tools/scratch/
-
-# vendor reference packages and tools (local downloads, not source)
-vendor/FREQCHIP/*
-!vendor/FREQCHIP/sdk_v2.2/
-vendor/FREQCHIP/sdk_v2.2/*
-!vendor/FREQCHIP/sdk_v2.2/fr8000u-customer/
-vendor/WCH/WCH-LinkUtility/
-vendor/WCH/WCHISPTool_CMD/
-*.zip
-*.rar
-*.pdf
-*.PDF
-
-# FR2012A SDK v2.2 完整跟踪，包含厂商二进制与文档
-!vendor/FREQCHIP/sdk_v2.2/fr8000u-customer/**
-# 不跟踪厂商示例的 Keil 本地编译产物
-**/Objects/
-**/Listings/
-**/*.uvgui.*
-**/*.uvguix.*
-**/*.uvoptx
-**/*.scvd
-**/JLinkLog.txt
-**/JLinkSettings.ini
-**/CMSIS-DAP_DebugLog_*.log
+# local scratch
+Temp/
+reference/
+.screenshots/
+.trae-html-share-packages/

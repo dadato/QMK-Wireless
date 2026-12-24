@@ -1,94 +1,50 @@
 # QMK-Wireless
 
-面向 QMK 键盘的 **FR2012A 无线桥固件**，包含键盘侧无线模组（module）、USB 无线接收器（dongle）及主控侧客户端。当前项目只支持 **FR2012A（Cortex-M3）**；厂商 SDK 的 FR800x 符号和文件名保持原样，项目对外名称统一为 FR2012A。
+QMK 主控侧的 **FR2012A 无线桥客户端库**（`bridge_fw_client/`）。键盘固件引入本库后即可驱动 SK32 / FR2012A 无线模组：UART v3 协议、模式与通道切换、电量上报、RAW/VIA、配对与 profile 管理。
 
-## 角色与边界
+模组与接收器固件（`bridge_fw`、厂商 SDK、BOOT、网页 OTA、烧录工具链）已拆分到 **wireless-firmware**：
 
-- **module**：主控通过 UART 下发 HID、RAW、模式及 GPIO 配置，模组负责 BLE / 2.4G 无线链路。电量与充电策略由主控提供；键盘 USB 由主控直连，不迁入模组 USB / OTA。
-- **dongle**：接收 2.4G 报文并转发到 USB HID，保留配对、绑定、状态回传及常驻 BOOT / App / 浏览器 OTA 路径。
-- **client**：主控侧客户端与集成代码；模块线上协议以[当前协议说明](bridge_fw/docs/module/protocol.md)及其链接的源码为准。
+- GitHub：<https://github.com/dadato/wireless-firmware>（私有）
+- Gitee：<https://gitee.com/da_das/wireless-firmware>（私有）
 
-## 目录结构
+## 集成方式
 
-```text
-bridge_fw/
-  core/                  dongle 业务核心
-    module/              module 独立业务核心：domain / infra / include
-  app/module/            module 应用组装与事件分流
-  hal/module/            module 硬件抽象与引脚模型
-  port/fr2012a/
-    platform/module/     module SDK 后端与 HAL 实现
-    board/module/        module 板级配置
-    ld/module.sct        module Keil 散装载布局
-  keil/fr2012a/
-    module/              module 原生 Keil 工程
-    dongle/              dongle 原生 Keil 工程
-    boot_dongle/         dongle BOOT 原生 Keil 工程
-  boot/fr2012a/          dongle 常驻 BOOT 与分区定义
-  docs/module/           module 整合说明与当前 UART 协议
-  tools/                 构建与台架工具
-  web/ota/               dongle 浏览器 OTA
-bridge_fw_client/        主控侧客户端库
-vendor/FREQCHIP/sdk_v2.2/fr8000u-customer/
-                         统一使用的厂商 SDK v2.2
-```
+像 QMK OLED 驱动一样零参数接入：
 
-module 与 dongle 已整合在 `bridge_fw/`，角色代码与构建入口保持独立，不把旧 refactor 骨架混入 module 工程。SDK 全部指向上述 vendor 目录，无需另行复制或修改 vendor。
+1. 在本键盘工程里定义两个全局 `const` 对象：`wb_board_config_t`（引脚、波特率、身份）与 `wb_board_ops_t`（毫秒计时、UART 收发等回调），结构见 `wb_board.h`。
+2. `keyboard_post_init_kb()` 中调用 `wb_init()`。
+3. `housekeeping_task_kb()` 中调用 `wb_task()`。
+4. 按需读取 getter（`wb_mode()` / `wb_linked()` / `wb_batt_pct()` / `wb_profile()` …）或调用控制接口（`wb_mode_request()` / `wb_profile_next()` / `wb_pair()` / `wb_set_usb_ids()` …）。
 
-## 构建
+`WB_*` 键码位于 `wb_keycodes.h`，由键盘自行决定是否启用。
 
-### module：GNU make 包装 Keil，非 GCC
+## 文件角色
 
-实测环境：Windows PowerShell、**原生 GNU Make 4.2.1**（`D:\MounRiver\MounRiver_Studio2\resources\app\resources\win32\others\Build_Tools\Make\bin\make.exe`），`D:\Keil_v5\UV4\UV4.exe` **v5.38.0.0**，**ARMCC 5.06 update 6（build 750）**。
+| 文件 | 作用 |
+|---|---|
+| `wb.h` | 顶层公开 API：init/task、getter、控制接口 |
+| `wb_proto.c/.h` | UART v3 帧编解码：`D3 91｜VER TYPE SEQ LEN｜PAYLOAD｜CRC32_LE` |
+| `wb_session.c/.h` | 会话层：FIFO、逐帧 ACK 门控、模式/通道切换、STATUS 与 RAW |
+| `wb_transport.h` | 传输抽象（可移植层与平台层之间的 L1 边界） |
+| `wb_uart.c/.h` | USART1 传输实现，引脚与波特率取自 `wb_board_config` |
+| `wb_board.h` | 板级解耦缝：`wb_board_config_t` / `wb_board_ops_t` |
+| `wb_host.c/.h` | 把无线 HID 报告转发进 QMK host 的驱动 |
+| `wb_kbd.c/.h`、`wb_kbd_config.h`、`wb_kbd_qmk.c` | 键盘集成层与 QMK 适配 |
+| `wb_keycodes.c/.h` | 可选 `WB_*` 键码层 |
 
-建议将上述原生 make 所在目录加入 PATH，在 PowerShell 中调用；实测 `C:\msys64` 的 make / bash 直接运行该 module 入口退出 1，不作为已验证的构建环境。
+## 主机侧自测
 
-```powershell
-cd bridge_fw
-make module
-# 若 Keil 安装路径不同：
-make module KEIL="D:/Keil_v5/UV4/UV4.exe"
-```
-
-入口调用 `tools/build_module.ps1`，由 PowerShell 等待 UV4 `-r` 重建原生工程 `keil/fr2012a/module/module.uvprojx`（target `module`），不会走 GCC。产物均在 `bridge_fw/build/module-fr2012a/`：
-
-- `bridge_module.axf`
-- `bridge_module.hex`
-- `bridge_module.bin`
-- `build.log`（构建日志）
-
-首次直接 UV4 `-r` 构建记录：0 错误、0 警告，Code 125612、RO-data 7660、RW-data 4868、ZI-data 10260；BIN 146232 字节。**P4 原生 make module 端到端验证已通过**：返回 0，module 0 错误、0 警告，脚本支持 Keil 路径覆盖并检查新鲜、非空 AXF / HEX / BIN；不表示硬件验证完成。详细范围与核对表见[模块整合说明](bridge_fw/docs/module/README.md)。
-
-### dongle：保留 make / GCC 与原生 Keil
-
-依赖 GNU make、Arm GNU Toolchain（`arm-none-eabi-`）；整机镜像目标还需兼容现有 Makefile 命令的 shell 环境。
+`test/` 自带 QMK / ChibiOS 桩（`quantum.h`、`action.h`、`hal.h`、`ch.h`、`raw_hid.h`、`host.h`、`report.h` 等），可脱离键盘硬件独立编译运行：
 
 ```sh
-cd bridge_fw
-make dongle                         # 默认且唯一 CHIP=fr2012a
-make dongle LOG=0 SLEEP=1            # 关闭日志，允许休眠
-make dongle SLEEP=0                  # 台架调试：不休眠
-make images                         # dongle BOOT + APP 整机镜像
+make -C bridge_fw_client/test        # 需要 gcc，默认输出到 %TEMP%
 ```
 
-GCC 产物：`bridge_fw/build/dongle-fr2012a/bridge_dongle.elf/hex/bin`；`LOG=0` 使用 `dongle-fr2012a-release/`，`SLEEP=0` 优先使用 `dongle-fr2012a-nosleep/`。BOOT 与整机镜像在 `bridge_fw/build/boot-fr2012a/dongle/`（`boot.elf/hex/bin`、`full.hex/bin`）。
-
-Keil 分别打开 `bridge_fw/keil/fr2012a/dongle/dongle.uvprojx` 与 `bridge_fw/keil/fr2012a/boot_dongle/boot_dongle.uvprojx`；两者为独立原生工程，不调用 Makefile。本次 dongle Keil 验证未产生日志、UV4 窗口阻塞，已停止，不作成功结论。dongle GCC `__build TARGET=dongle` 已返回 0，编译隔离验证通过；原生 make 首次在 cmd 下因历史 `mkdir -p` 语法失败，仅预先用 PowerShell `New-Item -ItemType Directory -Force build/dongle-fr2012a` 创建目录后重跑成功，未修改历史 GCC 规则。此结果不覆盖 BOOT / images 或硬件验证。
-
-**module 没有独立 BOOT，不得套用 dongle 的 APP_A `0x10020000` 或 `make images`。** module ROM 从 `0x10000000` 开始，以 `module.sct` 为准。
-
-## 文档
-
-- [module 整合说明与 P1–P4 核对表](bridge_fw/docs/module/README.md)
-- [module 当前 UART 协议（D3 91 / version 03 / CRC32）](bridge_fw/docs/module/protocol.md)
-- [FR2012A 引脚定义](bridge_fw/docs/pinmap_fr2012a.md)
-- [功能规格](bridge_fw/docs/bridge_fw_spec.md)（早期键盘侧章节仅作历史参考）
-- [实现清单](bridge_fw/docs/bridge_impl_checklist.md)（早期键盘侧章节仅作历史参考）
-- [dongle OTA 页面说明](bridge_fw/web/ota/README.md)
+覆盖协议编解码、TX 队列深度（默认 / 8 / 7）、UART 传输与键盘层。
 
 ## 相关与许可
 
 - 键盘固件：[dadato/qmk_firmware](https://github.com/dadato/qmk_firmware)（`feat/sk32-wireless`）
 - SK32 ChibiOS HAL：[ChibiOS-Contrib PR #452](https://github.com/ChibiOS/ChibiOS-Contrib/pull/452)（已合并）
 
-个人项目，按现状提供。FR2012A 厂商 SDK v2.2 完整纳入版本库，其文件遵循厂商原始许可；其他厂商资料与本地下载工具默认不纳入版本库。
+个人项目，按现状提供。
