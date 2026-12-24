@@ -87,12 +87,15 @@ static const wb_kbd_cfg_t cfg = {
 };
 
 uint32_t wb_now_ms(void) { return now; }
+static unsigned uart_stops, uart_restarts, uart_polls;
 void wb_uart_start(void) {}
-void wb_uart_restart(void) {}
+void wb_uart_stop(void) { ++uart_stops; }
+void wb_uart_restart(void) { ++uart_restarts; }
 void wb_uart_cancel_pending(void) {}
 void wb_uart_note_rx(void) { last_rx = now; }
 uint32_t wb_uart_rx_age_ms(void) { return now - last_rx; }
 bool wb_uart_poll(wb_frame_t *out) {
+    ++uart_polls;
     (void)out;
     return false;
 }
@@ -183,6 +186,146 @@ static keyrecord_t make_press(bool pressed) {
     memset(&rec, 0, sizeof(rec));
     rec.event.pressed = pressed;
     return rec;
+}
+
+static bool module_powered;
+static unsigned power_calls;
+static void module_power_hook(bool on) { module_powered = on; ++power_calls; }
+
+static void hard_power_tests(void) {
+    wb_kbd_cfg_t hard = cfg;
+    hard.hooks.module_power = module_power_hook;
+    usb = true;
+    idle_ms = 0u;
+    assert(wb_kbd_init(&kb, &hard));
+    assert(wb_kbd_restore(&kb, WB_KBD_MODE_2G4, 3u));
+    unsigned mark = sent_count, polls = uart_polls;
+    wb_kbd_task(&kb);
+    assert(!module_powered && uart_stops && !wb_host_is_wireless());
+    assert(wb_kbd_mode_get(&kb) == WB_KBD_MODE_USB && !wb_has_status());
+    batt_pct = 63u;
+    now += 1000u;
+    wb_kbd_task(&kb);
+    wb_kbd_snapshot_t snap;
+    wb_kbd_snapshot(&kb, &snap);
+    assert(snap.batt_pct == 63u && snap.profile == 3u);
+    assert(sent_count == mark && uart_polls == polls);
+
+    usb = false;
+    wb_kbd_task(&kb);
+    assert(module_powered && !wb_kbd_ready(&kb));
+    wb_kbd_snapshot(&kb, &snap);
+    assert(snap.mode == WB_KBD_MODE_2G4 && snap.profile == 3u);
+    unsigned restarts = uart_restarts;
+    run_task(99u);
+    assert(sent_count == mark && uart_restarts == restarts);
+    run_task(1u);
+    assert(uart_restarts == restarts + 1u);
+    const wb_frame_t *f = find_cmd(mark, WB_CMD_SET_CHANNEL);
+    assert(f && f->payload[2] == 2u);
+    f = find_cmd(mark, WB_CMD_SET_MODE);
+    assert(f && f->payload[2] == WB_WIRE_MODE_2G4);
+    inject_status(WB_WIRE_MODE_2G4, 2u, WB_LINK_CONNECTED, 63u);
+    run_task(0u);
+    assert(find_cmd(mark, WB_CMD_SET_USB_IDS));
+    assert(wb_kbd_ready(&kb));
+
+    /* 未确认旧报告/主机缓存不得阻止USB，且不能跨断电重放。 */
+    uint8_t report[WB_REPORT_KBD_LEN] = {7u};
+    assert(wb_tx_hid(WB_CMD_HID_KEYBOARD, report, sizeof(report)));
+    wb_kbd_task(&kb); /* 不ACK */
+    for (unsigned i = 0; i < 48u; ++i) {
+        report_keyboard_t key = {.mods = 7u};
+        host_get_driver()->send_keyboard(&key);
+    }
+    usb = true;
+    wb_kbd_task(&kb);
+    assert(!module_powered && !wb_host_is_wireless() && wb_tx_idle());
+    assert(!wb_has_status() && !wb_linked() && !wb_led());
+    mark = sent_count;
+    now += 2000u;
+    wb_kbd_task(&kb);
+    assert(sent_count == mark);
+
+    /* 插USB仍允许显式无线，硬件last不能每拍自动切回。 */
+    wb_kbd_mode_set(&kb, WB_KBD_MODE_BLE);
+    keyrecord_t rec = make_press(true);
+    assert(!wb_kbd_process_record(&kb, WB_PROFILE_2, &rec));
+    run_task(100u);
+    f = find_cmd(mark, WB_CMD_SET_CHANNEL);
+    assert(f && f->payload[2] == 1u);
+    inject_status(WB_WIRE_MODE_BLE, 0u, WB_LINK_CONNECTED, 63u);
+    assert(!wb_has_status()); /* 冷启动默认slot1不能覆盖请求偏好。 */
+    inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 63u);
+    run_task(0u);
+    assert(module_powered && wb_host_is_wireless());
+    for (unsigned i = mark; i < sent_count; ++i) { assert(sent[i].type != WB_TYPE_HID); }
+    usb = false;
+    run_task(100u);
+    assert(wb_tx_hid(WB_CMD_HID_KEYBOARD, report, sizeof(report)));
+    wb_kbd_task(&kb);
+    /* 模组失联、队列等ACK时仍可直接硬断电深睡。 */
+    wb_comm_lost = 1u;
+    unsigned sleeps = mcu_sleep_calls;
+    mark = sent_count;
+    assert(wb_kbd_sleep_now(&kb));
+    assert(!module_powered && mcu_sleep_calls == sleeps + 1u);
+    assert(!find_cmd(mark, WB_CMD_DEEP_SLEEP) && !find_cmd(mark, WB_CMD_OFFLINE));
+    assert(wb_kbd_wake(&kb));
+    mark = sent_count;
+    run_task(99u);
+    assert(sent_count == mark);
+    run_task(1u);
+    f = find_cmd(mark, WB_CMD_SET_CHANNEL);
+    assert(f && f->payload[2] == 1u);
+    assert(!find_cmd(mark, WB_CMD_OFFLINE));
+    inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 63u);
+    run_task(0u);
+    assert(find_cmd(mark, WB_CMD_SET_USB_IDS));
+    unsigned calls = power_calls;
+    assert(wb_kbd_restart_module(&kb));
+    assert(power_calls == calls + 1u && !module_powered && !wb_has_status());
+    mark = sent_count;
+    restarts = uart_restarts;
+    run_task(19u);
+    assert(!module_powered && power_calls == calls + 1u && uart_restarts == restarts);
+    run_task(1u);
+    assert(module_powered && power_calls == calls + 2u && uart_restarts == restarts);
+    run_task(99u);
+    assert(sent_count == mark && uart_restarts == restarts);
+    run_task(1u);
+    assert(uart_restarts == restarts + 1u && find_cmd(mark, WB_CMD_SET_CHANNEL));
+
+    /* USB显式切换、插拔边沿及pair都取消旧重启定时器。 */
+    assert(wb_kbd_restart_module(&kb));
+    wb_kbd_mode_set(&kb, WB_KBD_MODE_USB);
+    calls = power_calls;
+    run_task(120u);
+    assert(!module_powered && power_calls == calls);
+
+    assert(wb_kbd_restart_module(&kb));
+    usb = true;
+    run_task(1u);
+    calls = power_calls;
+    run_task(120u);
+    assert(!module_powered && power_calls == calls);
+
+    assert(wb_kbd_restart_module(&kb));
+    wb_kbd_mode_set(&kb, WB_KBD_MODE_2G4);
+    calls = power_calls;
+    run_task(20u);
+    assert(module_powered && power_calls == calls);
+    run_task(80u);
+    assert(power_calls == calls);
+
+    assert(wb_kbd_restart_module(&kb));
+    wb_kbd_pair(&kb);
+    calls = power_calls;
+    run_task(20u);
+    assert(module_powered && power_calls == calls);
+    run_task(80u);
+    assert(power_calls == calls);
+    puts("PASS: hard power USB without ACK, battery cache, 100ms cold start, slot/identity restore, lost-module sleep");
 }
 
 int main(void) {
@@ -353,5 +496,6 @@ int main(void) {
 
     puts("PASS: wb_kbd init/ready, identity sync, battery events, idle/standby/sleep, "
          "wake key suppress, wake guard, mode/profile keycodes, USB priority/restore, sleep-now/wake");
+    hard_power_tests();
     return 0;
 }

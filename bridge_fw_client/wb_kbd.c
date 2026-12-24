@@ -235,7 +235,10 @@ static void fill_snapshot(const wb_kbd_t *k, wb_kbd_snapshot_t *out) {
     out->mode = map_mode(wb_mode());
     out->wl = link_state_of(k);
     out->power = (wb_kbd_power_state_t)k->power;
-    out->profile = wb_profile();
+    out->profile = k->cfg->hooks.module_power && !wb_kbd_ready(k) ? k->saved_profile : wb_profile();
+    if (k->cfg->hooks.module_power && k->module_on && !wb_kbd_ready(k)) {
+        out->mode = (wb_kbd_mode_t)k->last_wireless_mode;
+    }
     out->linked = (k->power == WB_KBD_POWER_SLEEP || k->power == WB_KBD_POWER_STANDBY)
                       ? false
                       : wb_linked();
@@ -287,6 +290,8 @@ static bool text_valid_len(const char *s, uint8_t max_len, uint8_t *out_len) {
 /* ------------------------------ 事件差分 ------------------------------ */
 
 static void note_activity(wb_kbd_t *k);
+static void module_off(wb_kbd_t *k);
+static void module_start(wb_kbd_t *k, uint8_t mode);
 
 /**
   * @fn      try_resume_standby
@@ -596,40 +601,44 @@ static void enter_sleep(wb_kbd_t *k) {
     if (usb_present_now(k)) {
         return; /* 固件在 USB 模式拒绝深睡，策略也保持一致 */
     }
-    if (k->sleep_req_state == 0u) {
-        if ((int32_t)(now - k->sleep_retry_at) < 0) {
-            return; /* 上次失败后的冷却期 */
+    if (k->cfg->hooks.module_power) {
+        module_off(k);
+    } else {
+        if (k->sleep_req_state == 0u) {
+            if ((int32_t)(now - k->sleep_retry_at) < 0) {
+                return; /* 上次失败后的冷却期 */
+            }
+            if (!wb_tx_idle()) {
+                return;
+            }
+            if (!wb_cmd_enqueue(WB_CMD_DEEP_SLEEP, NULL, 0u)) {
+                return;
+            }
+            k->sleep_req_state = 1u;
+            k->sleep_req_ms = now;
+            return;
+        }
+        /* 等待 DEEP_SLEEP 的 ACK 与队列排空 */
+        if (wb_tx_error || wb_tx_blocked) {
+            k->sleep_req_state = 0u;
+            k->sleep_retry_at = now + WB_KBD_SLEEP_RETRY_MS;
+            wb_kbd_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.id = WB_KBD_EVT_ERROR;
+            ev.error = wb_tx_error;
+            if (k->cfg->hooks.on_event) {
+                k->cfg->hooks.on_event(k->cfg->hooks.ctx, k, &ev);
+            }
+            return;
         }
         if (!wb_tx_idle()) {
+            /* 不取消已入队的深睡命令，避免稍后误睡；超时后保持 STANDBY 继续等。 */
+            if ((uint32_t)(now - k->sleep_req_ms) > WB_KBD_SLEEP_ACK_TIMEOUT_MS &&
+                k->power != WB_KBD_POWER_STANDBY) {
+                k->power = WB_KBD_POWER_STANDBY;
+            }
             return;
         }
-        if (!wb_cmd_enqueue(WB_CMD_DEEP_SLEEP, NULL, 0u)) {
-            return;
-        }
-        k->sleep_req_state = 1u;
-        k->sleep_req_ms = now;
-        return;
-    }
-    /* 等待 DEEP_SLEEP 的 ACK 与队列排空 */
-    if (wb_tx_error || wb_tx_blocked) {
-        k->sleep_req_state = 0u;
-        k->sleep_retry_at = now + WB_KBD_SLEEP_RETRY_MS;
-        wb_kbd_event_t ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.id = WB_KBD_EVT_ERROR;
-        ev.error = wb_tx_error;
-        if (k->cfg->hooks.on_event) {
-            k->cfg->hooks.on_event(k->cfg->hooks.ctx, k, &ev);
-        }
-        return;
-    }
-    if (!wb_tx_idle()) {
-        /* 不取消已入队的深睡命令，避免稍后误睡；超时后保持 STANDBY 继续等。 */
-        if ((uint32_t)(now - k->sleep_req_ms) > WB_KBD_SLEEP_ACK_TIMEOUT_MS &&
-            k->power != WB_KBD_POWER_STANDBY) {
-            k->power = WB_KBD_POWER_STANDBY;
-        }
-        return;
     }
     /* ACK 完成且队列空闲：进入深睡。 */
     k->sleep_req_state = 0u;
@@ -782,11 +791,63 @@ static void fill_board_cfg(const wb_kbd_t *k) {
   * @note    推迟到首次 wb_kbd_task() 才调用 wb_init()，适配 QMK 安装 USB
   *          驱动的时序。
   */
+static void module_off(wb_kbd_t *k) {
+    k->restart_pending = false;
+    wb_session_power_off();
+    k->cfg->hooks.module_power(false);
+    k->module_on = k->module_starting = false;
+    k->have_status = k->sync_active = k->offline_sent = false;
+    k->sync_done = !sync_needed(k);
+    k->sync_step = k->sleep_req_state = 0u;
+}
+
+static void module_start(wb_kbd_t *k, uint8_t mode) {
+    k->restart_pending = false;
+    k->start_mode = mode;
+    if (k->module_on) { return; }
+    k->cfg->hooks.module_power(true);
+    k->module_on = k->module_starting = true;
+    k->module_on_ms = now_ms();
+    k->have_status = k->sync_active = false;
+    k->sync_done = !sync_needed(k);
+    k->sync_step = 0u;
+}
+
+bool wb_kbd_restore(wb_kbd_t *k, wb_kbd_mode_t mode, uint8_t profile) {
+    if (!k || !k->cfg || k->started ||
+        (mode != WB_KBD_MODE_BLE && mode != WB_KBD_MODE_2G4) ||
+        profile < 1u || profile > max_profiles(k)) { return false; }
+    k->last_wireless_mode = (uint8_t)mode;
+    k->saved_profile = profile;
+    sync_hw_mode(k);
+    return true;
+}
+
+bool wb_kbd_restart_module(wb_kbd_t *k) {
+    if (!k || !k->cfg || !k->started || !k->cfg->hooks.module_power) { return false; }
+    module_off(k);
+    k->restart_pending = true;
+    k->restart_off_ms = now_ms();
+    return true;
+}
+
+bool wb_kbd_ready(const wb_kbd_t *k) {
+    return k && k->started && !k->module_starting && wb_has_status() && wb_tx_idle();
+}
+
 static void start_kbd(wb_kbd_t *k) {
     k->started = true;
     k->last_activity_ms = now_ms();
     k->sync_done = !sync_needed(k);
-    wb_init();
+    if (k->cfg->hooks.module_power) {
+        k->usb_last = usb_present_now(k);
+        module_off(k);
+        if (!kbd_usb_present()) {
+            module_start(k, k->last_wireless_mode == WB_KBD_MODE_2G4 ? WB_MODE_2G4 : WB_MODE_BLE);
+        }
+    } else {
+        wb_init();
+    }
 }
 
 /**
@@ -811,6 +872,7 @@ bool wb_kbd_init(wb_kbd_t *k, const wb_kbd_cfg_t *cfg) {
     k->batt_period_ms = cfg->battery.sample_period_ms ? cfg->battery.sample_period_ms
                                                       : WB_KBD_DEFAULT_BATT_PERIOD_MS;
     k->power = WB_KBD_POWER_ACTIVE;
+    k->saved_profile = 1u;
     k->last_wireless_mode = (uint8_t)WB_KBD_MODE_BLE;
     k->last_activity_ms = now_ms();
     k->wake_ms = k->last_activity_ms - k->wake_guard_ms;
@@ -863,6 +925,12 @@ void wb_kbd_mode_set(wb_kbd_t *k, wb_kbd_mode_t mode) {
     }
     if (mode != WB_KBD_MODE_USB) {
         sync_hw_mode(k);
+    }
+    if (k->cfg->hooks.module_power) {
+        k->usb_last = usb_present_now(k);
+        if (mode == WB_KBD_MODE_USB) { module_off(k); return; }
+        module_start(k, wire);
+        if (k->module_starting) { return; }
     }
     wb_mode_request(wire);
 }
@@ -918,6 +986,8 @@ void wb_kbd_profile_set(wb_kbd_t *k, uint8_t slot) {
     } else {
         note_activity(k);
     }
+    k->saved_profile = slot;
+    if (k->cfg->hooks.module_power && (!k->module_on || k->module_starting)) { return; }
     wb_profile_request(slot);
 }
 
@@ -931,7 +1001,7 @@ void wb_kbd_profile_next(wb_kbd_t *k) {
     if (!k || !k->cfg) {
         return;
     }
-    uint8_t p = wb_profile();
+    uint8_t p = k->cfg->hooks.module_power && !wb_kbd_ready(k) ? k->saved_profile : wb_profile();
     uint8_t max = max_profiles(k);
     wb_kbd_profile_set(k, p >= max ? 1u : (uint8_t)(p + 1u));
 }
@@ -946,7 +1016,7 @@ void wb_kbd_profile_prev(wb_kbd_t *k) {
     if (!k || !k->cfg) {
         return;
     }
-    uint8_t p = wb_profile();
+    uint8_t p = k->cfg->hooks.module_power && !wb_kbd_ready(k) ? k->saved_profile : wb_profile();
     uint8_t max = max_profiles(k);
     wb_kbd_profile_set(k, p <= 1u ? max : (uint8_t)(p - 1u));
 }
@@ -980,6 +1050,11 @@ void wb_kbd_pair(wb_kbd_t *k) {
         k->last_wireless_mode = (uint8_t)WB_KBD_MODE_BLE;
     }
     sync_hw_mode(k);
+    if (k->cfg->hooks.module_power) {
+        k->usb_last = usb_present_now(k);
+        module_start(k, wire);
+        if (k->module_starting) { return; }
+    }
     wb_mode_request(wire);
 }
 
@@ -1212,6 +1287,14 @@ bool wb_kbd_wake(wb_kbd_t *k) {
     if (k->cfg->hooks.mcu_wake) {
         k->cfg->hooks.mcu_wake();
     }
+    if (k->cfg->hooks.module_power) {
+        k->usb_last = usb_present_now(k);
+        if (!kbd_usb_present()) {
+            module_start(k, k->last_wireless_mode == WB_KBD_MODE_2G4 ? WB_MODE_2G4 : WB_MODE_BLE);
+        }
+        emit_event(k, WB_KBD_EVT_SLEEP_EXIT);
+        return true;
+    }
     if (k->offline_sent && wb_cmd_enqueue(WB_CMD_OFFLINE, &off, 1u)) {
         k->offline_sent = false;
     }
@@ -1244,6 +1327,10 @@ bool wb_kbd_sleep_now(wb_kbd_t *k) {
     }
     k->force_idle = true;
     k->wake_ms = 0u;
+    if (k->cfg->hooks.module_power) {
+        enter_sleep(k);
+        return k->power == WB_KBD_POWER_SLEEP;
+    }
     if (!k->offline_sent) {
         enter_standby(k);
         k->power = WB_KBD_POWER_STANDBY;
@@ -1311,6 +1398,24 @@ void wb_kbd_task(wb_kbd_t *k) {
         sleep_poll(k);
         return;
     }
+    if (k->cfg->hooks.module_power) {
+        bool usb = usb_present_now(k);
+        if (usb != k->usb_last) {
+            k->usb_last = usb;
+            k->restart_pending = false;
+            if (!(k->cfg->policy.flags & WB_KBD_POLICY_NO_USB_PRIORITY)) {
+                if (usb) { module_off(k); }
+                else { module_start(k, k->last_wireless_mode == WB_KBD_MODE_2G4 ? WB_MODE_2G4 : WB_MODE_BLE); }
+            }
+        }
+        if (k->restart_pending && (uint32_t)(now_ms() - k->restart_off_ms) >= 20u) {
+            module_start(k, k->last_wireless_mode == WB_KBD_MODE_2G4 ? WB_MODE_2G4 : WB_MODE_BLE);
+        }
+        if (k->module_starting && (uint32_t)(now_ms() - k->module_on_ms) >= 100u) {
+            wb_session_power_on(k->start_mode, k->saved_profile);
+            k->module_starting = false;
+        }
+    }
     if (k->offline_sent && k->power == WB_KBD_POWER_ACTIVE) {
         (void)try_resume_standby(k);
     }
@@ -1324,7 +1429,12 @@ void wb_kbd_task(wb_kbd_t *k) {
         k->ready_emitted = true;
         emit_event(k, WB_KBD_EVT_READY);
     }
-    dispatch_events(k);
+    if (!k->cfg->hooks.module_power || wb_kbd_ready(k)) {
+        if (k->cfg->hooks.module_power && wb_mode() != WB_MODE_USB) {
+            k->saved_profile = wb_profile();
+        }
+        dispatch_events(k);
+    }
     sync_task(k);
     power_task(k);
 }

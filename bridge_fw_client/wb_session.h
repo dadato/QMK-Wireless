@@ -10,6 +10,11 @@
 void wb_init(void);
 void wb_task(void);
 
+/* 硬断电边界：本地切回 USB、尽力释放旧主机并丢弃所有在途事务。
+ * power_on 必须由板级上电稳定后调用，重启 UART 并恢复模式和槽位。 */
+void wb_session_power_off(void);
+void wb_session_power_on(uint8_t mode, uint8_t profile);
+
 /* TYPE_COMMAND载荷为[cmd,param_len,params]；拒绝有计数，bool接口可重试。 */
 void wb_cmd(uint8_t cmd, const uint8_t payload[], uint8_t len);
 bool wb_cmd_enqueue(uint8_t cmd, const uint8_t payload[], uint8_t len);

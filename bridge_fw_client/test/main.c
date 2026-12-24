@@ -29,6 +29,7 @@ static bool batt_sample(uint16_t *mv, uint8_t *pct, bool *charging) {
 const wb_board_ops_t wb_board_ops = {.usb_present = usb_present, .batt_sample=batt_sample};
 uint32_t wb_now_ms(void) { return now; }
 void wb_uart_start(void) {}
+void wb_uart_stop(void) {}
 void wb_uart_restart(void) { ++restarted; }
 void wb_uart_cancel_pending(void) { ++cancelled; }
 void wb_uart_note_rx(void) { last_rx = now; }

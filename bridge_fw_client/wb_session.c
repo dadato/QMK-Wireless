@@ -76,6 +76,8 @@ volatile uint16_t wb_hw_resets;
 #define WB_HW_RESET_SETTLE_MS 100u
 #define WB_HW_RESET_COOLDOWN_MS 10000u
 static bool s_inited, s_wireless_path, s_offline, s_status_seen;
+static bool s_power_off, s_restore_pending;
+static uint8_t s_restore_mode, s_restore_profile;
 static bool s_raw_rx_guard;
 static uint32_t s_raw_rx_guard_ms;
 static bool s_pending_pair, s_pair_mode_sent;
@@ -263,7 +265,7 @@ static bool wb_command_supported(uint8_t cmd) {
 }
 
 bool wb_cmd_enqueue(uint8_t cmd, const uint8_t payload[], uint8_t len) {
-    if (!s_inited || len > WB_MAX_PAYLOAD - 2u || (len && !payload) ||
+    if (!s_inited || s_power_off || len > WB_MAX_PAYLOAD - 2u || (len && !payload) ||
         !wb_command_supported(cmd)) {
         ++wb_command_dropped;
         return false;
@@ -363,7 +365,7 @@ void wb_mode_request(uint8_t mode) {
         case WB_MODE_2G4_PAIR: wire = WB_WIRE_MODE_2G4; break;
         default: return;
     }
-    if (!s_inited) {
+    if (!s_inited || s_power_off) {
         return;
     }
     /* 同目标已在途：避免每个tick重复入队SET_MODE。 */
@@ -414,7 +416,7 @@ void wb_pair(void) {
 }
 
 void wb_on_frame(const wb_frame_t *f) {
-    if (!s_inited) {
+    if (!s_inited || s_power_off) {
         return;
     }
     wb_uart_note_rx();
@@ -473,6 +475,13 @@ void wb_on_frame(const wb_frame_t *f) {
         tx_pop_head();
     } else if (f->type == WB_TYPE_STATUS && f->len == WB_STATUS_LEN &&
         f->payload[0] <= WB_WIRE_MODE_USB && f->payload[1] <= 2u) {
+        if (s_restore_pending) {
+            uint8_t wire = s_restore_mode == WB_MODE_2G4 || s_restore_mode == WB_MODE_2G4_PAIR
+                               ? WB_WIRE_MODE_2G4 : WB_WIRE_MODE_BLE;
+            if (!wb_tx_idle() || f->payload[0] != wire ||
+                f->payload[1] + 1u != s_restore_profile) { return; }
+            s_restore_pending = false;
+        }
         s_status_seen = true;
         /* STATUS依次为模式、通道、连接、LED、电量、state、intent、tag。
          * 不根据STATUS切换QMK主机驱动，后三字段保持协议原值。 */
@@ -593,6 +602,68 @@ static void module_reset_poll(uint32_t now) {
     }
 }
 
+static void power_clear(void) {
+    wb_uart_cancel_pending();
+    s_tx_count = 0u;
+#if WB_TX_LONG_SLOTS
+    s_tx_slots = 0u;
+#endif
+    s_tx_waiting_ack = s_tx_active = false;
+    s_mode_pending = s_pending_pair = s_pair_mode_sent = false;
+    s_status_seen = s_restore_pending = false;
+    s_link = s_led = s_state = s_intent = s_tag = 0u;
+    s_offline = s_comm_lost = s_blocked = s_pair_prev = false;
+    s_raw_rx_guard = false;
+    s_mode_fail_ms = s_probe_ms = s_hw_reset_ms = 0u;
+    s_hw_reset_stage = s_err_repeat = s_err_seq = 0u;
+    wb_tx_error = wb_tx_blocked = wb_comm_lost = 0u;
+    wb_host_clear_pending();
+}
+
+void wb_session_power_off(void) {
+    if (!s_power_off && s_wireless_path) {
+        /* 不等待 ACK；只尽力发一次各类释放，绝不发送旧队首。 */
+        wb_uart_cancel_pending();
+        static const uint8_t lengths[] = {0u, WB_REPORT_KBD_LEN, WB_REPORT_NKRO_LEN,
+                                         WB_REPORT_MOUSE_LEN, WB_REPORT_CONSUMER_LEN,
+                                         WB_REPORT_SYSTEM_LEN};
+        uint8_t release[3u + WB_REPORT_NKRO_LEN] = {0};
+        for (uint8_t rid = 1u; rid <= 5u; ++rid) {
+            release[0] = rid;
+            release[2] = lengths[rid];
+            if (!wb_uart_send(WB_TYPE_HID, wb_seq_next(), release, lengths[rid] + 3u)) {
+                break;
+            }
+        }
+    }
+    s_power_off = true;
+    s_inited = true;
+    s_wireless_path = false;
+    wb_host_use_wireless(false);
+    power_clear();
+    wb_uart_stop();
+    s_mode = WB_MODE_USB;
+    s_hw_last = hw_mode();
+    emit_state();
+}
+
+void wb_session_power_on(uint8_t mode, uint8_t profile) {
+    power_clear();
+    s_power_off = false;
+    s_inited = true;
+    wb_uart_restart();
+    s_hw_last = hw_mode(); /* 显式无线覆盖 USB，直到硬件输入真正改变。 */
+    s_last_key_ms = s_last_poll_ms = wb_now_ms();
+    s_profile = profile >= 1u && profile <= max_profile() ? profile : 1u;
+    wb_mode_request(mode);
+    uint8_t channel = s_profile - 1u;
+    wb_cmd(WB_CMD_SET_CHANNEL, &channel, 1u);
+    wb_cmd(WB_CMD_GET_STATUS, NULL, 0u);
+    s_restore_pending = true;
+    s_restore_mode = mode;
+    s_restore_profile = s_profile;
+}
+
 void wb_init(void) {
     if (s_inited) {
         return;
@@ -619,32 +690,35 @@ void wb_task(void) {
         wb_init();
         return;
     }
-    wb_frame_t f;
-    while (wb_uart_poll(&f)) {
-        wb_on_frame(&f);
-    }
-    uint32_t now = wb_now_ms();
-    uint8_t hw = hw_mode();
-    if (hw != s_hw_last) {
-        wb_mode_request(hw);
-        if (s_mode == hw) {
-            s_hw_last = hw;
+    if (!s_power_off) {
+        wb_frame_t f;
+        while (wb_uart_poll(&f)) {
+            wb_on_frame(&f);
+        }
+        uint32_t now = wb_now_ms();
+        uint8_t hw = hw_mode();
+        if (hw != s_hw_last) {
+            wb_mode_request(hw);
+            if (s_mode == hw) {
+                s_hw_last = hw;
+            }
+        }
+        bool pair = WB_CFG->pair_line != PAL_NOLINE && palReadLine(WB_CFG->pair_line);
+        if (pair && !s_pair_prev && s_wireless_path) {
+            wb_pair();
+        }
+        s_pair_prev = pair;
+        probe_poll(now);
+        link_check(now);
+        wb_host_task();
+        tx_flush();
+        if (now - s_last_poll_ms >= WB_WL_POLL_MS && s_tx_count == 0u &&
+            wb_cmd_enqueue(WB_CMD_GET_STATUS, NULL, 0u)) {
+            s_last_poll_ms = now;
         }
     }
-    bool pair = WB_CFG->pair_line != PAL_NOLINE && palReadLine(WB_CFG->pair_line);
-    if (pair && !s_pair_prev && s_wireless_path) {
-        wb_pair();
-    }
-    s_pair_prev = pair;
-    probe_poll(now);
-    link_check(now);
-    wb_host_task();
-    tx_flush();
-    if (now - s_last_poll_ms >= WB_WL_POLL_MS && s_tx_count == 0u &&
-        wb_cmd_enqueue(WB_CMD_GET_STATUS, NULL, 0u)) {
-        s_last_poll_ms = now;
-    }
-    if (now - s_last_batt_ms >= WB_BATT_PERIOD_MS && s_tx_count < WB_TX_QUEUE_SIZE - 2u) {
+    uint32_t batt_now = wb_now_ms();
+    if (batt_now - s_last_batt_ms >= WB_BATT_PERIOD_MS && s_tx_count < WB_TX_QUEUE_SIZE - 2u) {
         uint16_t mv = s_batt_mv;
         uint8_t pct = s_batt_pct;
         bool charging = s_charging;
@@ -654,10 +728,12 @@ void wb_task(void) {
             s_charging = charging;
             s_batt_known = pct <= 100u;
             uint8_t battery[2] = {pct, charging ? 1u : 0u};
-            wb_cmd(WB_CMD_BATTERY, battery, sizeof(battery));
+            if (!s_power_off) { wb_cmd(WB_CMD_BATTERY, battery, sizeof(battery)); }
         }
-        s_last_batt_ms = now;
+        s_last_batt_ms = batt_now;
     }
+    if (s_power_off) { return; }
+    uint32_t now = wb_now_ms();
     /* OFFLINE可由UART恢复，不调用模块SLEEP或主控STOP。 */
     (void)set_offline(s_wireless_path && !board_usb_present() && s_idle_offline_ms != 0u &&
                       now - s_last_key_ms >= s_idle_offline_ms);
@@ -742,7 +818,10 @@ void wb_profile_request(uint8_t profile) {
         wb_tx_hid(WB_CMD_HID_SYSTEM, zero, WB_REPORT_SYSTEM_LEN);
     }
     uint8_t channel = profile - 1u;
-    if (wb_cmd_enqueue(WB_CMD_SET_CHANNEL, &channel, 1u)) { s_profile = profile; }
+    if (wb_cmd_enqueue(WB_CMD_SET_CHANNEL, &channel, 1u)) {
+        s_profile = profile;
+        if (s_restore_pending) { s_restore_profile = profile; }
+    }
 }
 void wb_profile_next(void) {
     wb_profile_request(s_profile >= max_profile() ? 1u : s_profile + 1u);

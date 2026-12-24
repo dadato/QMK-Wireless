@@ -11,6 +11,7 @@ void sdStop(void *driver);
 int sdGetTimeout(void *driver, uint32_t timeout);
 #define PAL_NOLINE 0u
 #define PAL_MODE_INPUT_PULLDOWN 1u
+#define PAL_MODE_INPUT_ANALOG 3u
 #define PAL_MODE_OUTPUT_PUSHPULL 2u
 static inline int palReadLine(ioline_t line) { (void)line; return 0; }
 static inline void palSetLineMode(ioline_t line, uint32_t mode) { (void)line; (void)mode; }

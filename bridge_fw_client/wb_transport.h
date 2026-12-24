@@ -15,6 +15,8 @@
 
 /* Bring the transport up (pins + receiver + serial).  Idempotent. */
 void wb_uart_start(void);
+/* 停止串口并将 TX/RX 置模拟高阻，防止给断电模组反灌。 */
+void wb_uart_stop(void);
 
 /* 重启本地串口并等待25ms半帧清理窗口；会话保留未确认帧和序号。 */
 void wb_uart_restart(void);

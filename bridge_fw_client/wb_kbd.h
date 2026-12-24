@@ -216,6 +216,7 @@ typedef struct {
     bool (*usb_present)(void);                     /*!< USB 在位检测；NULL 使用 QMK 默认 */
     uint32_t (*idle_elapsed_ms)(void);             /*!< 输入空闲计时；NULL 使用 QMK 默认 */
     void (*mcu_sleep)(void);                       /*!< 进入 SLEEP 时调用，不可阻塞 */
+    void (*module_power)(bool on);                /*!< 非阻塞电源开关；存在即支持硬断电，库等待100ms后恢复UART */
     void (*mcu_wake)(void);                        /*!< 退出 SLEEP 时调用 */
     void (*on_event)(void *ctx, const wb_kbd_t *kbd, const wb_kbd_event_t *evt); /*!< 事件回调，任务上下文调用 */
     void *ctx;                                     /*!< 透传给 on_event 的用户上下文 */
@@ -244,6 +245,11 @@ struct wb_kbd_s {
     uint8_t             low_pct;        /*!< 生效的低电量阈值 */
     uint8_t             crit_pct;       /*!< 生效的严重低电量阈值 */
     uint16_t            batt_period_ms; /*!< 生效的电量采样周期 */
+    bool                module_on, module_starting, usb_last;
+    uint32_t            module_on_ms;
+    bool                restart_pending;
+    uint32_t            restart_off_ms;
+    uint8_t             saved_profile, start_mode;
     bool                started;        /*!< 是否已完成首次 wb_init */
     bool                have_status;    /*!< 是否收到过模组 STATUS */
     bool                ready_emitted;  /*!< 是否已发出 READY 事件 */
@@ -280,6 +286,13 @@ struct wb_kbd_s {
   *         keyboard_post_init 之后才安装 USB 驱动的时序。
   */
 bool wb_kbd_init(wb_kbd_t *k, const wb_kbd_cfg_t *cfg);
+/* init后、首次task前恢复EEPROM偏好，USB仍优先。 */
+bool wb_kbd_restore(wb_kbd_t *k, wb_kbd_mode_t mode, uint8_t profile);
+/* 支持硬断电时立即断电，task等待至少20ms后上电，再等100ms恢复UART。
+ * 显式mode_set/pair或USB在位变化取消待重启；无电源钩子返回false。 */
+bool wb_kbd_restart_module(wb_kbd_t *k);
+/* 模组已收到STATUS且启动/模式/槽位事务均排空，可保存当前偏好。 */
+bool wb_kbd_ready(const wb_kbd_t *k);
 
 /**
   * @brief  应用库周期任务

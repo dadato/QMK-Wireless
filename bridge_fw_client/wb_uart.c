@@ -94,6 +94,20 @@ void wb_uart_start(void) {
     s_started = true;
 }
 
+void wb_uart_stop(void) {
+    if (s_started) { sdStop(&SD1); }
+    s_started = false;
+    s_tx_len = s_tx_offset = 0u;
+    s_tx_cancel_guard = false;
+    wb_rx_reset();
+    if (wb_board_get_config()->tx_line != PAL_NOLINE) {
+        palSetLineMode(wb_board_get_config()->tx_line, PAL_MODE_INPUT_ANALOG);
+    }
+    if (wb_board_get_config()->rx_line != PAL_NOLINE) {
+        palSetLineMode(wb_board_get_config()->rx_line, PAL_MODE_INPUT_ANALOG);
+    }
+}
+
 void wb_uart_restart(void) {
     if (s_started) {
         sdStop(&SD1);
@@ -116,6 +130,7 @@ void wb_uart_cancel_pending(void) {
 
 uint16_t wb_uart_send(uint8_t type, uint8_t seq,
                       const uint8_t payload[], uint8_t len) {
+    if (!s_started) { return 0u; }
     uint32_t now = wb_now_ms();
     if (s_tx_cancel_guard) {
         if ((uint32_t)(now - s_tx_cancel_ms) < 25u) {
@@ -148,6 +163,7 @@ uint16_t wb_uart_send(uint8_t type, uint8_t seq,
 }
 
 bool wb_uart_poll(wb_frame_t *out) {
+    if (!s_started) { return false; }
     msg_t   r;
     bool    got = false;
     /* Drain as much as is ready (non-blocking-ish small timeout). */

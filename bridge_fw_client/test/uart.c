@@ -61,6 +61,15 @@ int main(void) {
     wire_len=0; limit=WB_FRAME_MAX; now=524;
     assert(!wb_uart_send(WB_TYPE_RAW,3,NULL,0));
     now=525; assert(wb_uart_send(WB_TYPE_RAW,3,NULL,0)==WB_FRAME_OVERHEAD);
+    wb_uart_stop();
+    assert(stops == 2u);
+    size_t before = writes;
+    assert(!wb_uart_send(WB_TYPE_RAW, 4u, NULL, 0u) && writes == before);
+    wb_frame_t f;
+    assert(!wb_uart_poll(&f));
+    wb_uart_start();
+    wire_len = 0u;
+    assert(wb_uart_send(WB_TYPE_RAW, 4u, NULL, 0u) == WB_FRAME_OVERHEAD);
     puts("PASS: real UART partial cancellation, 25ms guard, wraparound, RX preserved");
     return 0;
 }
