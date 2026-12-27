@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "wb_fr2012.h"
 #include "wb_session.h"
 #include "wb_host.h"
 #include "wb_transport.h"
@@ -71,7 +72,7 @@ static void settle(void) {
 static void stop_and_wait(void) {
     uint8_t key[8] = {1}, raw[32] = {0};
     count=0;
-    assert(wb_tx_hid(1,key,8)==8 && wb_tx_raw(raw,32)==32);
+    assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8 && wb_tx_raw(raw,32)==32);
     wb_task(); assert(count==1 && sent[0].type==WB_TYPE_HID);
     for (unsigned i=0;i<10;++i) { wb_task(); }
     assert(count==1);
@@ -91,13 +92,13 @@ static void stop_and_wait(void) {
     acknowledge(&sent[0],0); wb_task(); assert(count==3);
     acknowledge(&sent[2],0); drain(); assert(count==3);
     now=0; count=0;
-    assert(wb_tx_hid(1,key,8)==8); wb_task(); assert(count==1);
+    assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8); wb_task(); assert(count==1);
     wb_mode_request(WB_MODE_BLE);
     wb_task(); assert(count==1); /* 切换也不能越过在途帧。 */
     acknowledge(&sent[0],0); drain();
     assert(count==7 && sent[6].payload[0]==WB_CMD_SET_MODE);
     count=0; now=UINT32_MAX-50u;
-    assert(wb_tx_hid(1,key,8)==8); /* 同步活动时间，避免触发OFFLINE。 */
+    assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8); /* 同步活动时间，避免触发OFFLINE。 */
     assert(wb_cmd_enqueue(WB_CMD_GET_STATUS,NULL,0));
     wb_task(); assert(count==1);
     for (unsigned i=0;i<6;++i) {
@@ -166,7 +167,7 @@ int main(void) {
     stop_and_wait();
     uint8_t key[8]={1}, zero[8]={0}, raw[32]; memset(raw,0xA5,32);
     uint8_t old_nkro[16] = {0};
-    assert(!wb_tx_hid(WB_CMD_HID_NKRO, old_nkro, sizeof(old_nkro)));
+    assert(!wb_tx_hid(WB_HID_NKRO, old_nkro, sizeof(old_nkro)));
     report_nkro_t nkro = {.mods=2};
     nkro.bits[200u / 8u] = 1u << (200u % 8u);
     uint32_t hid_drops = wb_hid_dropped;
@@ -177,7 +178,7 @@ int main(void) {
     assert(sent[0].payload[4u + 200u / 8u]==1);
     count=0;
     accept=false;
-    assert(wb_tx_hid(1,key,8)==8); assert(wb_tx_hid(1,zero,8)==8);
+    assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8); assert(wb_tx_hid(WB_HID_KEYBOARD,zero,8)==8);
     assert(wb_tx_raw(raw,32)==32); wb_cmd(WB_CMD_GET_STATUS,NULL,0);
     wb_task(); assert(count==0); accept=true; drain();
     assert(count==4 && sent[0].len==11 && sent[1].len==11);
@@ -185,10 +186,10 @@ int main(void) {
     assert(!memcmp(sent[1].payload,(uint8_t[]){1,0,8,0,0,0,0,0,0,0,0},11));
     assert(sent[2].type==WB_TYPE_RAW && sent[2].len==32 && !memcmp(sent[2].payload,raw,32));
     assert(sent[3].type==WB_TYPE_COMMAND && sent[3].payload[0]==0x38 && sent[3].payload[1]==0);
-    count=0; wb_tx_hid(1,key,8); wb_tx_raw(raw,32); wb_profile_request(2); drain();
+    count=0; wb_tx_hid(WB_HID_KEYBOARD,key,8); wb_tx_raw(raw,32); wb_profile_request(2); drain();
     assert(count==6 && sent[5].payload[0]==0x32 && sent[5].payload[2]==1);
     for(unsigned i=0;i<5;++i)assert(sent[i].type==WB_TYPE_HID && sent[i].payload[3]==0);
-    count=0; wb_tx_hid(1,key,8); accept=false; wb_task();
+    count=0; wb_tx_hid(WB_HID_KEYBOARD,key,8); accept=false; wb_task();
     unsigned cancels = cancelled;
     wb_mode_request(WB_MODE_BLE); assert(cancelled==cancels+1); accept=true; drain();
     assert(count==6 && sent[0].payload[3]==0 && sent[5].payload[0]==0x31);
@@ -200,7 +201,7 @@ int main(void) {
     count=0; wb_profile_request(3); wb_profile_request(4); drain();
     assert(count==6 && sent[5].payload[0]==0x32 && sent[5].len==3 && sent[5].payload[1]==1 && sent[5].payload[2]==2);
     wb_profile_request(1); wb_profile_prev(); assert(wb_profile()==3); drain();
-    count=0; wb_tx_hid(1,key,8); wb_tx_raw(raw,32);
+    count=0; wb_tx_hid(WB_HID_KEYBOARD,key,8); wb_tx_raw(raw,32);
     wb_cmd(WB_CMD_SET_CHANNEL,(uint8_t[]){2},1);
     wb_cmd(WB_CMD_PAIR,NULL,0);
     wb_mode_request(WB_MODE_2G4_PAIR); drain();
@@ -244,7 +245,7 @@ int main(void) {
     assert(offline); count=0;
     uint32_t offline_drops=wb_raw_dropped; r.len=32; wb_on_frame(&r); drain();
     assert(received==1 && count==0 && wb_raw_dropped==offline_drops+1);
-    assert(wb_tx_hid(1,key,8)==8); drain();
+    assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8); drain();
     assert(sent[0].payload[0]==0x39 && sent[0].payload[2]==0 && sent[1].type==WB_TYPE_HID);
     count=0; wb_profile_unpair(); drain();
     assert(count==1 && sent[0].type==0x22 && sent[0].len==2 && !memcmp(sent[0].payload,(uint8_t[]){0x35,0},2));
@@ -276,7 +277,7 @@ int main(void) {
     wb_mode_request(WB_MODE_BLE); drain(); count=0;
     wb_frame_t alive={.type=WB_TYPE_STATUS,.len=8,.payload={0,0,3,0,50,0,0,0}};
     /* 永久拒绝：保留队首、连续拒绝标记、STATUS解除后同序号重试。 */
-    assert(wb_tx_hid(1,key,8)==8 && wb_tx_raw(raw,32)==32);
+    assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8 && wb_tx_raw(raw,32)==32);
     wb_task(); assert(count==1);
     for (unsigned i=1;i<=3;++i) {
         acknowledge(&sent[count-1],2);

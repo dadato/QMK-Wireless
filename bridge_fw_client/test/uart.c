@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "wb_board.h"
+#include "wb_fr2012.h"
 #include "wb_transport.h"
 #include "ch.h"
 

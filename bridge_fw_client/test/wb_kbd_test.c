@@ -6,6 +6,7 @@
 #include "wb_kbd.h"
 #include "wb_board.h"
 #include "wb_keycodes.h"
+#include "wb_fr2012.h"
 #include "wb_session.h"
 #include "wb_host.h"
 #include "wb_transport.h"
@@ -232,7 +233,7 @@ static void hard_power_tests(void) {
 
     /* 未确认旧报告/主机缓存不得阻止USB，且不能跨断电重放。 */
     uint8_t report[WB_REPORT_KBD_LEN] = {7u};
-    assert(wb_tx_hid(WB_CMD_HID_KEYBOARD, report, sizeof(report)));
+    assert(wb_tx_hid(WB_HID_KEYBOARD, report, sizeof(report)));
     wb_kbd_task(&kb); /* 不ACK */
     for (unsigned i = 0; i < 48u; ++i) {
         report_keyboard_t key = {.mods = 7u};
@@ -262,7 +263,7 @@ static void hard_power_tests(void) {
     for (unsigned i = mark; i < sent_count; ++i) { assert(sent[i].type != WB_TYPE_HID); }
     usb = false;
     run_task(100u);
-    assert(wb_tx_hid(WB_CMD_HID_KEYBOARD, report, sizeof(report)));
+    assert(wb_tx_hid(WB_HID_KEYBOARD, report, sizeof(report)));
     wb_kbd_task(&kb);
     /* 模组失联、队列等ACK时仍可直接硬断电深睡。 */
     wb_comm_lost = 1u;

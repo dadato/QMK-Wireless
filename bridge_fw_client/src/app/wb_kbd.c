@@ -170,10 +170,10 @@ static uint8_t max_profiles(const wb_kbd_t *k) {
 static void sync_hw_mode(const wb_kbd_t *k) {
     bool restore = !(k->cfg->policy.flags &
                      (WB_KBD_POLICY_NO_USB_PRIORITY | WB_KBD_POLICY_NO_RESTORE));
-    uint8_t wire = (restore && k->last_wireless_mode == (uint8_t)WB_KBD_MODE_2G4)
-                       ? WB_WIRE_MODE_2G4
-                       : WB_WIRE_MODE_BLE;
-    wb_set_hw_wireless_mode(wire);
+    uint8_t mode = (restore && k->last_wireless_mode == (uint8_t)WB_KBD_MODE_2G4)
+                       ? WB_MODE_2G4
+                       : WB_MODE_BLE;
+    wb_set_hw_wireless_mode(mode);
 }
 
 /**
@@ -304,7 +304,7 @@ static bool try_resume_standby(wb_kbd_t *k) {
     if (!k->offline_sent) {
         return true;
     }
-    if (!wb_cmd_enqueue(WB_CMD_OFFLINE, &p, 1u)) {
+    if (!wb_request(WB_REQ_OFFLINE, &p, 1u)) {
         return false;
     }
     k->offline_sent = false;
@@ -446,10 +446,10 @@ static bool sync_needed(const wb_kbd_t *k) {
   * @param   k: 应用库句柄
   * @param   payload: 输出命令载荷缓冲
   * @param   len: 输出载荷长度
-  * @retval  下一条要发送的命令码；0 表示全部步骤已完成
+  * @retval  下一条要发送的逻辑请求；WB_REQ_COUNT 表示全部步骤已完成
   * @note    未配置的步骤会被自动跳过。
   */
-static uint8_t sync_next_command(wb_kbd_t *k, uint8_t *payload, uint8_t *len) {
+static wb_req_t sync_next_request(wb_kbd_t *k, uint8_t *payload, uint8_t *len) {
     const wb_kbd_identity_cfg_t *id = &k->cfg->identity;
     uint8_t n;
     while (true) {
@@ -458,7 +458,7 @@ static uint8_t sync_next_command(wb_kbd_t *k, uint8_t *payload, uint8_t *len) {
                 /* BLE 电量上报开关：模组 RAM 状态，每次同步重新下发。 */
                 payload[0] = (k->cfg->policy.flags & WB_KBD_POLICY_NO_BLE_BATTERY_REPORT) ? 0u : 1u;
                 *len = 1u;
-                return WB_CMD_SET_BLE_BATTERY_REPORT;
+                return WB_REQ_BLE_BATTERY_REPORT;
             case 1:
                 if (id->usb_vid && id->usb_pid) {
                     payload[0] = (uint8_t)(id->usb_vid & 0xFFu);
@@ -466,46 +466,46 @@ static uint8_t sync_next_command(wb_kbd_t *k, uint8_t *payload, uint8_t *len) {
                     payload[2] = (uint8_t)(id->usb_pid & 0xFFu);
                     payload[3] = (uint8_t)(id->usb_pid >> 8);
                     *len = 4u;
-                    return WB_CMD_SET_USB_IDS;
+                    return WB_REQ_SET_USB_IDS;
                 }
                 break;
             case 2:
                 if (text_valid_len(id->usb_manufacturer, WB_KBD_USB_TEXT_MAX, &n)) {
                     memcpy(payload, id->usb_manufacturer, n);
                     *len = n;
-                    return WB_CMD_SET_USB_MANUFACTURER;
+                    return WB_REQ_SET_USB_MANUFACTURER;
                 }
                 break;
             case 3:
                 if (text_valid_len(id->usb_product, WB_KBD_USB_TEXT_MAX, &n)) {
                     memcpy(payload, id->usb_product, n);
                     *len = n;
-                    return WB_CMD_SET_USB_NAME;
+                    return WB_REQ_SET_USB_NAME;
                 }
                 break;
             case 4:
                 if (text_valid_len(id->ble_manufacturer, WB_KBD_BLE_TEXT_MAX, &n)) {
                     memcpy(payload, id->ble_manufacturer, n);
                     *len = n;
-                    return WB_CMD_SET_BLE_MANUFACTURER;
+                    return WB_REQ_SET_BLE_MANUFACTURER;
                 }
                 break;
             case 5:
                 if (text_valid_len(id->ble_product, WB_KBD_BLE_TEXT_MAX, &n)) {
                     memcpy(payload, id->ble_product, n);
                     *len = n;
-                    return WB_CMD_SET_BLE_PRODUCT_NAME;
+                    return WB_REQ_SET_BLE_PRODUCT;
                 }
                 break;
             case 6:
                 if (text_valid_len(id->ble_name, WB_KBD_BLE_NAME_MAX, &n)) {
                     memcpy(payload, id->ble_name, n);
                     *len = n;
-                    return WB_CMD_BLE_NAME;
+                    return WB_REQ_SET_BLE_NAME;
                 }
                 break;
             default:
-                return 0u;
+                return WB_REQ_COUNT;
         }
         k->sync_step++;
     }
@@ -553,13 +553,13 @@ static void sync_task(wb_kbd_t *k) {
     }
     uint8_t payload[WB_KBD_BLE_TEXT_MAX];
     uint8_t len = 0u;
-    uint8_t cmd = sync_next_command(k, payload, &len);
-    if (cmd == 0u) {
+    wb_req_t req = sync_next_request(k, payload, &len);
+    if (req >= WB_REQ_COUNT) {
         k->sync_active = false;
         k->sync_done = true;
         return;
     }
-    if (!wb_cmd_enqueue(cmd, payload, len)) {
+    if (!wb_request(req, payload, len)) {
         return; /* 队列暂满，下一拍重试同一步 */
     }
     k->sync_step++;
@@ -580,7 +580,7 @@ static void enter_standby(wb_kbd_t *k) {
     if (k->offline_sent) {
         return;
     }
-    if (wb_cmd_enqueue(WB_CMD_OFFLINE, &p, 1u)) {
+    if (wb_request(WB_REQ_OFFLINE, &p, 1u)) {
         k->offline_sent = true;
     }
 }
@@ -611,7 +611,7 @@ static void enter_sleep(wb_kbd_t *k) {
             if (!wb_tx_idle()) {
                 return;
             }
-            if (!wb_cmd_enqueue(WB_CMD_DEEP_SLEEP, NULL, 0u)) {
+            if (!wb_request(WB_REQ_DEEP_SLEEP, NULL, 0u)) {
                 return;
             }
             k->sleep_req_state = 1u;
@@ -1069,7 +1069,7 @@ void wb_kbd_unpair(wb_kbd_t *k) {
         return;
     }
     note_activity(k);
-    wb_cmd(WB_CMD_CLEAR, NULL, 0u);
+    wb_request(WB_REQ_CLEAR_BOND, NULL, 0u);
 }
 
 /**
@@ -1091,7 +1091,7 @@ void wb_kbd_reset_module(wb_kbd_t *k) {
         return;
     }
     note_activity(k);
-    wb_cmd(WB_CMD_RESET, NULL, 0u);
+    wb_request(WB_REQ_RESET, NULL, 0u);
 }
 
 /* ------------------------------ 状态查询 ------------------------------ */
@@ -1295,11 +1295,11 @@ bool wb_kbd_wake(wb_kbd_t *k) {
         emit_event(k, WB_KBD_EVT_SLEEP_EXIT);
         return true;
     }
-    if (k->offline_sent && wb_cmd_enqueue(WB_CMD_OFFLINE, &off, 1u)) {
+    if (k->offline_sent && wb_request(WB_REQ_OFFLINE, &off, 1u)) {
         k->offline_sent = false;
     }
     /* 至少发一帧到 UART 作为唤醒脉冲，并立即获取模组状态。 */
-    (void)wb_cmd_enqueue(WB_CMD_GET_STATUS, NULL, 0u);
+    (void)wb_request(WB_REQ_GET_STATUS, NULL, 0u);
     emit_event(k, WB_KBD_EVT_SLEEP_EXIT);
     return true;
 }

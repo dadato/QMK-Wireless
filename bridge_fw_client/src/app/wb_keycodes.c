@@ -1,6 +1,5 @@
 /* Custom keycodes for the wireless bridge client (optional layer). */
 #include "wb_keycodes.h"
-#include "wb_proto.h"
 #include "wb_session.h"
 
 #include "quantum.h"
@@ -44,10 +43,10 @@ bool wb_process_record(uint16_t keycode, keyrecord_t *record) {
                 wb_pair();
                 return false;
             case WB_UNPAIR:
-                wb_cmd(WB_CMD_CLEAR, NULL, 0u);
+                wb_request(WB_REQ_CLEAR_BOND, NULL, 0u);
                 return false;
             case WB_RESET:
-                wb_cmd(WB_CMD_RESET, NULL, 0u);
+                wb_request(WB_REQ_RESET, NULL, 0u);
                 return false;
             /* BLE multi-host (stage 2): host slot switching. */
             case WB_HOST_NEXT:

@@ -1,9 +1,13 @@
-/* 无线HID报告的QMK主机驱动。 */
+/* 无线HID报告的QMK主机驱动。
+ *
+ * 本文件只按逻辑报告类别（wb_hid_t）转发，不出现模组 report_id：
+ * report_id 由模组驱动在编码时填入。
+ */
 #include <limits.h>
 #include <string.h>
 
 #include "wb_host.h"
-#include "wb_proto.h"
+#include "wb_types.h"
 #include "wb_session.h"
 
 #include "action.h"   /* clear_keyboard() */
@@ -19,8 +23,6 @@ extern keymap_config_t keymap_config;
 
 static bool s_wireless = false;
 
-/* LED状态由会话缓存STATUS/TYPE_LED。 */
-
 /* 保存直连USB驱动及NKRO偏好，回到有线时恢复。 */
 static host_driver_t *s_saved_driver = NULL;
 static bool           s_saved_nkro   = false;
@@ -35,16 +37,19 @@ static bool           s_saved_nkro   = false;
 #endif
 #define WB_HOST_FALLBACK_COUNT 5u
 
+/* 主机侧报告种类：HID 走 wb_tx_hid，RAW 走 wb_tx_raw。 */
+typedef enum { WB_HOST_HID = 0, WB_HOST_RAW } wb_host_class_t;
+
 typedef struct {
-    uint8_t type;
-    uint8_t rid;
+    uint8_t class;
+    uint8_t kind; /* wb_hid_t；RAW 时为 0 */
     uint8_t len;
     uint8_t data[32];
 } wb_host_report_t;
 
 static wb_host_report_t s_fifo[WB_HOST_FIFO_DEPTH];
 static uint8_t s_head, s_count;
-/* 状态按RID紧凑保存，避免每种状态都分配32字节。 */
+/* 状态按报告类别紧凑保存，避免每种状态都分配32字节。 */
 static uint8_t s_keyboard[WB_REPORT_KBD_LEN];
 static uint8_t s_nkro[WB_REPORT_NKRO_LEN];
 static uint8_t s_consumer[WB_REPORT_CONSUMER_LEN];
@@ -56,29 +61,29 @@ static uint8_t s_mouse_buttons;
 uint32_t wb_host_raw_rejected;
 uint32_t wb_host_mouse_overflow;
 
-static uint8_t *state_data(uint8_t rid) {
-    switch (rid) {
-        case WB_CMD_HID_KEYBOARD: return s_keyboard;
-        case WB_CMD_HID_NKRO: return s_nkro;
-        case WB_CMD_HID_CONSUMER: return s_consumer;
-        case WB_CMD_HID_SYSTEM: return s_system;
+static uint8_t *state_data(uint8_t kind) {
+    switch (kind) {
+        case WB_HID_KEYBOARD: return s_keyboard;
+        case WB_HID_NKRO: return s_nkro;
+        case WB_HID_CONSUMER: return s_consumer;
+        case WB_HID_SYSTEM: return s_system;
         default: return NULL;
     }
 }
 
-static void fallback_mark(uint8_t rid) {
+static void fallback_mark(uint8_t kind) {
     for (uint8_t i = 0; i < s_fallback_count; ++i) {
-        if (s_fallback_order[i] == rid) {
+        if (s_fallback_order[i] == kind) {
             return;
         }
     }
-    s_fallback_order[s_fallback_count++] = rid;
+    s_fallback_order[s_fallback_count++] = kind;
 }
 
-static void fifo_push(uint8_t type, uint8_t rid, const uint8_t *data, uint8_t len) {
+static void fifo_push(uint8_t cls, uint8_t kind, const uint8_t *data, uint8_t len) {
     wb_host_report_t *entry = &s_fifo[(s_head + s_count) % WB_HOST_FIFO_DEPTH];
-    entry->type = type;
-    entry->rid = rid;
+    entry->class = cls;
+    entry->kind = kind;
     entry->len = len;
     memcpy(entry->data, data, len);
     ++s_count;
@@ -90,15 +95,12 @@ static int8_t mouse_chunk(int32_t value) {
 
 /* 只搬运有界数量，溢出状态排在原FIFO后，后来的报告不能越过积压。 */
 static void promote_fallback(void) {
-    static const uint8_t lengths[] = {0, WB_REPORT_KBD_LEN, WB_REPORT_NKRO_LEN,
-                                     WB_REPORT_MOUSE_LEN, WB_REPORT_CONSUMER_LEN,
-                                     WB_REPORT_SYSTEM_LEN};
     while (s_count < WB_HOST_FIFO_DEPTH && s_fallback_count) {
-        uint8_t rid = s_fallback_order[0];
-        if (rid == WB_CMD_HID_MOUSE) {
+        uint8_t kind = s_fallback_order[0];
+        if (kind == WB_HID_MOUSE) {
             int8_t x = mouse_chunk(s_mouse_x), y = mouse_chunk(s_mouse_y), v = mouse_chunk(s_mouse_v);
             uint8_t data[WB_REPORT_MOUSE_LEN] = {s_mouse_buttons, (uint8_t)x, (uint8_t)y, (uint8_t)v};
-            fifo_push(WB_TYPE_HID, rid, data, sizeof(data));
+            fifo_push(WB_HOST_HID, kind, data, sizeof(data));
             s_mouse_x -= x;
             s_mouse_y -= y;
             s_mouse_v -= v;
@@ -106,30 +108,31 @@ static void promote_fallback(void) {
                 continue;
             }
         } else {
-            fifo_push(WB_TYPE_HID, rid, state_data(rid), lengths[rid]);
+            fifo_push(WB_HOST_HID, kind, state_data(kind), wb_report_len((wb_hid_t)kind));
         }
         --s_fallback_count;
         memmove(s_fallback_order, s_fallback_order + 1, s_fallback_count);
     }
 }
 
-static bool send_report(uint8_t type, uint8_t rid, const uint8_t *data, uint8_t len) {
-    return (type == WB_TYPE_RAW ? wb_tx_raw(data, len) : wb_tx_hid(rid, data, len)) != 0u;
+static bool send_report(uint8_t cls, uint8_t kind, const uint8_t *data, uint8_t len) {
+    return (cls == WB_HOST_RAW ? wb_tx_raw(data, len)
+                               : wb_tx_hid((wb_hid_t)kind, data, len)) != 0u;
 }
 
-static void submit_report(uint8_t type, uint8_t rid, const uint8_t *data, uint8_t len) {
+static void submit_report(uint8_t cls, uint8_t kind, const uint8_t *data, uint8_t len) {
     promote_fallback();
-    if (!s_count && send_report(type, rid, data, len)) {
+    if (!s_count && send_report(cls, kind, data, len)) {
         return;
     }
     if (s_count < WB_HOST_FIFO_DEPTH) {
-        fifo_push(type, rid, data, len);
-    } else if (type == WB_TYPE_RAW) {
+        fifo_push(cls, kind, data, len);
+    } else if (cls == WB_HOST_RAW) {
         /* RAW不能合并或覆盖，计数仅表示主机缓存真正拒绝的新报告。 */
         ++wb_host_raw_rejected;
     } else {
-        memcpy(state_data(rid), data, len);
-        fallback_mark(rid);
+        memcpy(state_data(kind), data, len);
+        fallback_mark(kind);
     }
 }
 
@@ -153,7 +156,7 @@ void wb_host_task(void) {
     }
     wb_host_report_t *entry = &s_fifo[s_head];
     /* 每次最多一次会话排队尝试，拒绝时原样保留队首。 */
-    if (send_report(entry->type, entry->rid, entry->data, entry->len)) {
+    if (send_report(entry->class, entry->kind, entry->data, entry->len)) {
         s_head = (s_head + 1u) % WB_HOST_FIFO_DEPTH;
         --s_count;
     }
@@ -166,13 +169,13 @@ void wb_host_clear_pending(void) {
     s_mouse_buttons = 0;
 }
 
-/* TYPE_HID由会话封装为[rid,flags=0,len,data...]。 */
+/* ------------------------------------------------------------------ */
 
 static void wb_kbd(report_keyboard_t *report) {
     /* QMK共享端点可能带report_id，线上报告数据不带此前缀。 */
     uint8_t pl[WB_REPORT_KBD_LEN] = {report->mods, report->reserved};
     memcpy(&pl[2], report->keys, WB_REPORT_KBD_LEN - 2u);
-    submit_report(WB_TYPE_HID, WB_CMD_HID_KEYBOARD, pl, WB_REPORT_KBD_LEN);
+    submit_report(WB_HOST_HID, WB_HID_KEYBOARD, pl, WB_REPORT_KBD_LEN);
 }
 
 static void wb_nkro(report_nkro_t *report) {
@@ -181,7 +184,7 @@ static void wb_nkro(report_nkro_t *report) {
     uint8_t pl[WB_REPORT_NKRO_LEN];
     pl[0] = report->mods;
     memcpy(&pl[1], report->bits, WB_REPORT_NKRO_LEN - 1u);
-    submit_report(WB_TYPE_HID, WB_CMD_HID_NKRO, pl, WB_REPORT_NKRO_LEN);
+    submit_report(WB_HOST_HID, WB_HID_NKRO, pl, WB_REPORT_NKRO_LEN);
 }
 
 static void wb_extra(report_extra_t *report) {
@@ -189,10 +192,10 @@ static void wb_extra(report_extra_t *report) {
     if (report->report_id == REPORT_ID_CONSUMER) {
         pl[0] = (uint8_t)(report->usage & 0xFFu);
         pl[1] = (uint8_t)(report->usage >> 8);
-        submit_report(WB_TYPE_HID, WB_CMD_HID_CONSUMER, pl, WB_REPORT_CONSUMER_LEN);
+        submit_report(WB_HOST_HID, WB_HID_CONSUMER, pl, WB_REPORT_CONSUMER_LEN);
     } else if (report->report_id == REPORT_ID_SYSTEM) {
         pl[0] = (uint8_t)(report->usage & 0xFFu);
-        submit_report(WB_TYPE_HID, WB_CMD_HID_SYSTEM, pl, WB_REPORT_SYSTEM_LEN);
+        submit_report(WB_HOST_HID, WB_HID_SYSTEM, pl, WB_REPORT_SYSTEM_LEN);
     }
 }
 
@@ -206,7 +209,7 @@ static void wb_mouse(report_mouse_t *report) {
         mouse_accumulate(&s_mouse_x, x);
         mouse_accumulate(&s_mouse_y, y);
         mouse_accumulate(&s_mouse_v, v);
-        fallback_mark(WB_CMD_HID_MOUSE);
+        fallback_mark(WB_HID_MOUSE);
         return;
     }
     uint8_t pl[WB_REPORT_MOUSE_LEN];
@@ -214,7 +217,7 @@ static void wb_mouse(report_mouse_t *report) {
     pl[1] = (uint8_t)(report->x & 0xFFu);
     pl[2] = (uint8_t)(report->y & 0xFFu);
     pl[3] = (uint8_t)(report->v & 0xFFu);
-    submit_report(WB_TYPE_HID, WB_CMD_HID_MOUSE, pl, WB_REPORT_MOUSE_LEN);
+    submit_report(WB_HOST_HID, WB_HID_MOUSE, pl, WB_REPORT_MOUSE_LEN);
 }
 
 static uint8_t wb_leds(void) {
@@ -228,7 +231,7 @@ static void wb_raw(uint8_t *data, uint8_t len) {
         ++wb_host_raw_rejected;
         return;
     }
-    submit_report(WB_TYPE_RAW, 0u, data, len);
+    submit_report(WB_HOST_RAW, 0u, data, len);
 }
 #endif
 
