@@ -1,6 +1,13 @@
 # QMK-Wireless
 
-QMK 主控侧的 **FR2012A 无线桥客户端库**（`bridge_fw_client/`）。键盘固件引入本库后即可驱动 SK32 / FR2012A 无线模组：UART v3 协议、模式与通道切换、电量上报、RAW/VIA、配对与 profile 管理。
+QMK 主控侧的**三模无线客户端库**（`bridge_fw_client/`）。键盘固件引入后即可通过 UART v3 协议驱动 FR2012A 三模模组（BLE / 2.4G / USB 直通），获得模式与槽位切换、配对与绑定管理、电量与充电状态、RAW/VIA 通道、失联检测与模组硬复位等能力。
+
+库提供两个接入层次，按键盘工程成熟度二选一即可：
+
+- **`wb.h` 通讯层**：`wb_init()` / `wb_task()` 加 getter 与控制接口，适合已有自己状态机的工程；
+- **`wb_kbd.h` 键盘应用层**：不透明句柄 `wb_kbd_t` + 事件回调，内置 USB 优先、断线重连、身份同步、电量监测与空闲/待机/深睡功耗策略，键盘侧只需提供引脚与板级采样。
+
+模组命令集被隔离在 `src/module/` 的能力表之后，换一款指令集不同的三模模组只需新增驱动，键盘业务代码不动。
 
 ## 仓库关系
 
@@ -27,6 +34,25 @@ include bridge_fw_client/wb.mk
 4. 按需读取 getter（`wb_mode()` / `wb_linked()` / `wb_batt_pct()` / `wb_profile()` …）或调用控制接口（`wb_mode_request()` / `wb_profile_next()` / `wb_pair()` / `wb_set_usb_ids()` …）。
 
 `WB_*` 键码位于 `wb_keycodes.h`，由键盘自行决定是否启用。
+
+若直接使用键盘应用层，则只保留句柄与三个回调：
+
+```c
+#include "wb_kbd.h"
+
+static const wb_kbd_cfg_t kb_cfg = {
+    .link     = { .tx_line = PAL_LINE(GPIOA, 9), .rx_line = PAL_LINE(GPIOA, 10) },
+    .identity = { .usb_vid = 0x3A27, .usb_pid = 0xFFC1, .ble_name = "KB-BT1" },
+    .battery  = { .sample = board_batt_sample },
+};
+static wb_kbd_t kb;
+
+void keyboard_post_init_kb(void) { wb_kbd_init(&kb, &kb_cfg); }
+void housekeeping_task_kb(void)  { wb_kbd_task(&kb); }
+bool process_record_kb(uint16_t keycode, keyrecord_t *rec) {
+    return wb_kbd_process_record(&kb, keycode, rec);
+}
+```
 
 ## 多模组支持
 
