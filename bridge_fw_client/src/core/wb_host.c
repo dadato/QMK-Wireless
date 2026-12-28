@@ -22,6 +22,7 @@
 extern keymap_config_t keymap_config;
 
 static bool s_wireless = false;
+static bool s_startup;
 
 /* 保存直连USB驱动及NKRO偏好，回到有线时恢复。 */
 static host_driver_t *s_saved_driver = NULL;
@@ -29,9 +30,9 @@ static bool           s_saved_nkro   = false;
 
 /* ------------------------------------------------------------------ */
 /* 会话拒绝时保存报告；不在主机回调中等待ACK或循环重试。 */
-/* 小SRAM板采用单项FIFO，其余板保留8项；状态fallback不缩减。 */
+/* 小SRAM板保留四项以容纳启动期间的短按，其余板保留八项。 */
 #if defined(WB_TX_QUEUE_SIZE) && WB_TX_QUEUE_SIZE <= 8
-#    define WB_HOST_FIFO_DEPTH 1u
+#    define WB_HOST_FIFO_DEPTH 4u
 #else
 #    define WB_HOST_FIFO_DEPTH 8u
 #endif
@@ -116,6 +117,7 @@ static void promote_fallback(void) {
 }
 
 static bool send_report(uint8_t cls, uint8_t kind, const uint8_t *data, uint8_t len) {
+    if (s_startup) { return false; }
     return (cls == WB_HOST_RAW ? wb_tx_raw(data, len)
                                : wb_tx_hid((wb_hid_t)kind, data, len)) != 0u;
 }
@@ -150,6 +152,7 @@ static void mouse_accumulate(int32_t *total, int32_t delta) {
 }
 
 void wb_host_task(void) {
+    if (s_startup) { return; }
     promote_fallback();
     if (!s_count) {
         return;
@@ -163,7 +166,8 @@ void wb_host_task(void) {
 }
 
 void wb_host_clear_pending(void) {
-    /* 只丢弃旧链路积压，不生成额外释放；诊断计数保留。 */
+    /* 启动期间的报告属于即将建立的新链路，不能被模式初始化清掉。 */
+    if (s_startup) { return; }
     s_head = s_count = s_fallback_count = 0;
     s_mouse_x = s_mouse_y = s_mouse_v = 0;
     s_mouse_buttons = 0;
@@ -257,7 +261,22 @@ void wb_host_raw_receive(uint8_t *data, uint8_t len) {
 
 /* ------------------------------------------------------------------ */
 
+void wb_host_begin_startup(void) {
+    wb_host_use_wireless(true);
+    wb_host_clear_pending();
+    s_startup = true;
+}
+
+void wb_host_end_startup(void) {
+    s_startup = false;
+}
+
+bool wb_host_starting(void) {
+    return s_startup;
+}
+
 void wb_host_use_wireless(bool on) {
+    if (!on) { s_startup = false; }
     if (s_wireless == on) {
         return;
     }

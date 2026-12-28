@@ -8,6 +8,9 @@
 void wb_host_use_wireless(bool on);
 
 bool wb_host_is_wireless(void);
+void wb_host_begin_startup(void);
+void wb_host_end_startup(void);
+bool wb_host_starting(void);
 
 /* 主循环调用：每次至多尝试补发一份报告，不等待会话ACK。 */
 void wb_host_task(void);

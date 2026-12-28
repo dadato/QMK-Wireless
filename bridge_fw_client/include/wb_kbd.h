@@ -262,6 +262,10 @@ struct wb_kbd_s {
     bool                sync_active;    /*!< 身份同步是否进行中 */
     bool                sync_done;      /*!< 身份同步是否已完成 */
     bool                offline_sent;   /*!< 是否已发送 OFFLINE(1) 离线 */
+    uint8_t             pending_profile; /*!< 待 BLE 模式生效后切换的槽位 1..3；0 表示无 */
+    uint8_t             pending_ctrl_req;/*!< 待模块就绪后下发的控制请求；WB_REQ_COUNT 表示无 */
+    uint8_t             pending_ctrl_arg;
+    uint32_t            sync_retry_ms;  /*!< 身份同步失败后的重试时刻 */
     bool                suspended;      /*!< 板级 suspend 标记 */
     uint32_t            last_activity_ms; /*!< 最近一次活动时刻 */
     uint32_t            wake_ms;        /*!< 最近一次唤醒时刻 */

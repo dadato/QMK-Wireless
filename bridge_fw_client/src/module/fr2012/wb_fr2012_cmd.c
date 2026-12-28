@@ -47,7 +47,10 @@ bool wb_fr2012_build(wb_req_t req, const uint8_t *arg, uint8_t arglen, wb_mod_fr
             return cmd_frame(WB_CMD_SET_CHANNEL, &channel, 1u, out);
         }
         case WB_REQ_PAIR: return cmd_frame(WB_CMD_PAIR, NULL, 0u, out);
-        case WB_REQ_CLEAR_BOND: return cmd_frame(WB_CMD_CLEAR, NULL, 0u, out);
+        case WB_REQ_CLEAR_BOND:
+            if (arglen == 0u) { return cmd_frame(WB_CMD_CLEAR, NULL, 0u, out); }
+            if (arglen == 1u && arg != NULL) { return cmd_frame(WB_CMD_CLEAR, arg, 1u, out); }
+            return false;
         case WB_REQ_RECONNECT: return cmd_frame(WB_CMD_RECONNECT, NULL, 0u, out);
         case WB_REQ_RESET: return cmd_frame(WB_CMD_RESET, NULL, 0u, out);
         case WB_REQ_DEEP_SLEEP: return cmd_frame(WB_CMD_DEEP_SLEEP, NULL, 0u, out);

@@ -234,6 +234,7 @@ static void tx_clear_old_path(void) {
     s_raw_rx_guard_ms = wb_now_ms();
     s_raw_rx_guard = true;
     uint8_t keep = 0u;
+    bool    dropped_set_mode = false;
     for (uint8_t i = 0u; i < s_tx_count; ++i) {
         if (i == 0u && s_tx_waiting_ack) {
             s_tx[keep++] = s_tx[i]; /* 在途帧必须等到ACK */
@@ -242,11 +243,21 @@ static void tx_clear_old_path(void) {
         switch (wb_module.classify(s_tx[i].type, s_tx[i].payload, s_tx[i].len)) {
             case WB_TX_DROP_HID: ++wb_hid_dropped; break;
             case WB_TX_DROP_RAW: ++wb_raw_dropped; break;
-            case WB_TX_DROP: ++wb_command_dropped; break;
+            case WB_TX_DROP:
+                if (s_tx[i].req == WB_REQ_SET_MODE) { dropped_set_mode = true; }
+                ++wb_command_dropped;
+                break;
             default: s_tx[keep++] = s_tx[i]; break;
         }
     }
     s_tx_count = keep;
+    if (dropped_set_mode && !(s_tx_count > 0u && s_tx[0].req == WB_REQ_SET_MODE)) {
+        /* 只丢弃了 SET_MODE 且没有新的 SET_MODE 接替：清掉待确认目标，
+         * 否则 s_mode_pending 会永久卡住 tx_idle()/ready()。 */
+        s_mode_pending = false;
+        s_pending_pair = false;
+        s_pair_mode_sent = false;
+    }
 #if WB_TX_LONG_SLOTS
     /* 帧结构随压缩一起搬移，槽位归属不变，只需按剩余帧重建占用图。 */
     s_tx_slots = 0u;
@@ -347,9 +358,17 @@ static void mode_commit(uint8_t mode) {
     s_wireless_path = false;
     wb_host_use_wireless(mode != WB_MODE_USB);
     s_wireless_path = mode != WB_MODE_USB;
+    wb_host_end_startup();
     s_last_key_ms = wb_now_ms();
     s_mode_pending = false;
     s_mode_fail_ms = 0u;
+    /* 记录与模式切换一致的硬件期望，避免下一次 wb_task() 误判 hw 变化
+     * 再发一次 SET_MODE（会无条件释放按键并清空待发 HID/RAW）。
+     * 只有板级期望模式已同步到目标时才记，避免测试/旧板未调用
+     * wb_set_hw_wireless_mode() 时被误判为需要再切一次。 */
+    if (hw_mode() == mode) {
+        s_hw_last = mode;
+    }
     emit_state();
 }
 void wb_mode_request(uint8_t mode) {
@@ -366,8 +385,17 @@ void wb_mode_request(uint8_t mode) {
     if (!s_inited || s_power_off) {
         return;
     }
-    /* 同目标已在途：避免每个tick重复入队SET_MODE。 */
+    /* 同目标已在途：避免每个tick重复入队SET_MODE，但不要丢掉配对意图。 */
     if (s_mode_pending && s_pending_mode == target) {
+        if (pair) {
+            s_pending_pair = true;
+            s_pair_mode = target;
+            s_pair_mode_sent = (s_mode == target);
+        }
+        return;
+    }
+    /* 已经在目标无线模式且不是配对请求：不再发重复 SET_MODE（避免清空队列/释放按键）。 */
+    if (!pair && !s_mode_pending && s_wireless_path && s_mode == target) {
         return;
     }
     if (s_mode_fail_ms && (uint32_t)(wb_now_ms() - s_mode_fail_ms) < 1000u) {
@@ -392,7 +420,7 @@ void wb_mode_request(uint8_t mode) {
     s_pair_mode = target;
     if (s_wireless_path) {
         release_wireless_host();
-    } else {
+    } else if (!wb_host_starting()) {
         clear_keyboard(); /* 切换前释放直连USB主机 */
     }
     (void)wb_request(WB_REQ_SET_MODE, &target, 1u);
@@ -427,7 +455,9 @@ void wb_on_frame(const wb_frame_t *f) {
                 s_tx_sent_ms = wb_now_ms();
                 s_tx_recovery_ms = s_tx_sent_ms;
             } else {
-                /* 永久拒绝保留队首并停止重发；不能静默跳帧。 */
+                /* 永久拒绝：HID/RAW 立即丢帧；逻辑命令连续拒绝到上限后丢帧，
+                 * 否则任意一帧被永久拒绝都会把整个发送队列死死阻塞。 */
+                uint32_t now = wb_now_ms();
                 ++wb_tx_rejected;
                 wb_tx_error = ack_status;
                 s_tx_waiting_ack = false; /* 已不在此帧的确认窗口内 */
@@ -436,7 +466,7 @@ void wb_on_frame(const wb_frame_t *f) {
                     s_mode_pending = false;
                     s_pending_pair = false;
                     s_pair_mode_sent = false;
-                    s_mode_fail_ms = wb_now_ms() ? wb_now_ms() : 1u;
+                    s_mode_fail_ms = now ? now : 1u;
                 }
                 if (s_err_seq == s_tx[0].seq) {
                     if (s_err_repeat < 0xFFu) { ++s_err_repeat; }
@@ -444,9 +474,20 @@ void wb_on_frame(const wb_frame_t *f) {
                     s_err_seq = s_tx[0].seq;
                     s_err_repeat = 1u;
                 }
-                s_blocked = s_err_repeat >= WB_ERR_MAX_REPEAT;
-                wb_tx_blocked = s_blocked;
-                s_probe_ms = wb_now_ms(); /* 到点后绕过队首探测模块活性 */
+                if (s_tx[0].req == WB_NO_REQ || s_err_repeat >= WB_ERR_MAX_REPEAT) {
+                    tx_pop_head();
+                    wb_tx_error = 0u;
+                    wb_tx_blocked = 0u;
+                    s_err_repeat = 0u;
+                    s_err_seq = 0u;
+                    s_blocked = false;
+                    s_probe_ms = 0u;
+                    if (!s_tx_count) { s_tx_active = false; }
+                } else {
+                    s_blocked = false;
+                    wb_tx_blocked = 0u;
+                    s_probe_ms = now; /* 到点后绕过队首探测模块活性 */
+                }
             }
             return;
         }
@@ -547,7 +588,9 @@ static void probe_poll(uint32_t now) {
 }
 /* 失联判定：任何合法帧都会刷新接收时间；持续失联才升级到硬件复位。 */
 static void link_check(uint32_t now) {
-    if (!s_wireless_path || s_offline) {
+    /* 模组已上电且未主动离线时应持续有 STATUS，无论模式切换是否已确认；
+     * 这样冷启动模组无响应时也能置 wb_comm_lost 触发上层断电重启。 */
+    if (!s_inited || s_power_off || s_offline) {
         s_comm_lost = false;
         wb_comm_lost = 0u;
         return;
@@ -781,8 +824,8 @@ bool wb_host_awake(void) { return !s_offline; }
 uint8_t wb_wl(void) {
     if (s_mode == WB_MODE_USB) { return WB_WL_USB; }
     if (s_offline) { return WB_WL_SLEEP; }
-    if (s_mode == WB_MODE_BLE_PAIR) { return WB_WL_BLE_PAIRING; }
-    if (s_mode == WB_MODE_2G4_PAIR) { return WB_WL_2G4_PAIRING; }
+    if (s_mode == WB_MODE_BLE_PAIR || (s_mode == WB_MODE_BLE && s_intent == 2u)) { return WB_WL_BLE_PAIRING; }
+    if (s_mode == WB_MODE_2G4_PAIR || (s_mode == WB_MODE_2G4 && s_intent == 2u)) { return WB_WL_2G4_PAIRING; }
     return s_mode == WB_MODE_BLE ? (s_link ? WB_WL_BLE_LINKED : WB_WL_BLE_DISCONN)
                                  : (s_link ? WB_WL_2G4_LINKED : WB_WL_2G4_DISCONN);
 }
@@ -794,7 +837,7 @@ bool wb_sleep_countdown(uint32_t *remaining_ms) {
 }
 uint8_t wb_profile(void) { return s_profile; }
 void wb_profile_request(uint8_t profile) {
-    if (profile < 1u || profile > max_profile()) { return; }
+    if (profile < 1u || profile > max_profile() || s_mode_pending) { return; }
     uint8_t keep = 0u;
     for (uint8_t i = 0u; i < s_tx_count; ++i) { keep += tx_keep_on_mode(i); }
     uint8_t needed = (s_wireless_path ? 5u : 0u) + 1u + (s_offline ? 1u : 0u);

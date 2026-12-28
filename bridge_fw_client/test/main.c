@@ -94,9 +94,9 @@ static void stop_and_wait(void) {
     now=0; count=0;
     assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8); wb_task(); assert(count==1);
     wb_mode_request(WB_MODE_BLE);
-    wb_task(); assert(count==1); /* 切换也不能越过在途帧。 */
+    wb_task(); assert(count==1); /* 已在 BLE：重复模式请求不再发 SET_MODE/清队列。 */
     acknowledge(&sent[0],0); drain();
-    assert(count==7 && sent[6].payload[0]==WB_CMD_SET_MODE);
+    assert(count==1 && sent[0].type==WB_TYPE_HID);
     count=0; now=UINT32_MAX-50u;
     assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8); /* 同步活动时间，避免触发OFFLINE。 */
     assert(wb_cmd_enqueue(WB_CMD_GET_STATUS,NULL,0));
@@ -191,7 +191,7 @@ int main(void) {
     for(unsigned i=0;i<5;++i)assert(sent[i].type==WB_TYPE_HID && sent[i].payload[3]==0);
     count=0; wb_tx_hid(WB_HID_KEYBOARD,key,8); accept=false; wb_task();
     unsigned cancels = cancelled;
-    wb_mode_request(WB_MODE_BLE); assert(cancelled==cancels+1); accept=true; drain();
+    wb_mode_request(WB_MODE_2G4); assert(cancelled==cancels+1); accept=true; drain();
     assert(count==6 && sent[0].payload[3]==0 && sent[5].payload[0]==0x31);
     count=0; assert(wb_tx_raw(raw,32)==32); accept=false; wb_task();
     cancels=cancelled;
@@ -276,33 +276,16 @@ int main(void) {
     assert(sent[6].payload[0]==WB_CMD_SET_MODE && sent[6].payload[2]==WB_WIRE_MODE_USB);
     wb_mode_request(WB_MODE_BLE); drain(); count=0;
     wb_frame_t alive={.type=WB_TYPE_STATUS,.len=8,.payload={0,0,3,0,50,0,0,0}};
-    /* 永久拒绝：保留队首、连续拒绝标记、STATUS解除后同序号重试。 */
+    /* 永久拒绝：HID/RAW 立即丢帧并解除阻塞，后续报告不会被一帧永久堵死。 */
     assert(wb_tx_hid(WB_HID_KEYBOARD,key,8)==8 && wb_tx_raw(raw,32)==32);
-    wb_task(); assert(count==1);
-    for (unsigned i=1;i<=3;++i) {
-        acknowledge(&sent[count-1],2);
-        assert(wb_tx_error==2);
-        if (i==3) { assert(wb_tx_blocked); }
-        wb_on_frame(&alive);
-        assert(!wb_tx_error);
-        if (i<3) { assert(!wb_tx_blocked); }
-        wb_task();
-        assert(sent[count-1].type==WB_TYPE_HID && sent[count-1].seq==sent[0].seq);
-    }
-    /* 停发期间用GET_STATUS探测，探测帧不占队首也不参与ACK匹配。 */
-    acknowledge(&sent[count-1],2);
-    unsigned before_probe=count;
-    now+=2000; wb_task();
-    assert(count==before_probe+1 && sent[count-1].type==WB_TYPE_COMMAND &&
-           sent[count-1].payload[0]==WB_CMD_GET_STATUS && sent[count-1].seq!=sent[0].seq);
-    wb_on_frame(&alive); assert(!wb_tx_error);
-    wb_task(); assert(sent[count-1].type==WB_TYPE_HID && sent[count-1].seq==sent[0].seq);
-    acknowledge(&sent[count-1],0);
-    assert(!wb_tx_blocked);
-    wb_task(); assert(sent[count-1].type==WB_TYPE_RAW);
-    unsigned restart0=restarted;
-    now+=1000; wb_task(); assert(restarted==restart0+1);
-    acknowledge(&sent[count-1],0); drain();
+    wb_task(); assert(count==1 && sent[0].type==WB_TYPE_HID);
+    acknowledge(&sent[0],2);
+    assert(!wb_tx_error && !wb_tx_blocked);
+    wb_task(); assert(count==2 && sent[1].type==WB_TYPE_RAW);
+    acknowledge(&sent[1],2);
+    assert(!wb_tx_error && !wb_tx_blocked);
+    wb_task(); assert(count==2); /* 队列已清空，无残留阻塞 */
+    wb_on_frame(&alive);
     /* 模式切换：确认前不改状态，被拒时回退。 */
     count=0; wb_mode_request(WB_MODE_USB);
     assert(wb_mode()==WB_MODE_BLE && wb_mode_switching());
@@ -364,7 +347,7 @@ int main(void) {
     assert(key_release && mouse_release && sum_x==1000 && sum_y==-800 && sum_v==300);
     drain(); count=0;
     for(unsigned i=0;i<WB_TX_QUEUE_SIZE;++i) assert(wb_tx_raw(raw,32)==32);
-    unsigned host_depth=WB_TX_QUEUE_SIZE<=8u?1u:8u;
+    unsigned host_depth=WB_TX_QUEUE_SIZE<=8u?4u:8u;
     uint32_t rejected=wb_host_raw_rejected;
     for(unsigned i=0;i<host_depth+1u;++i) { raw[0]=(uint8_t)i; driver->send_raw_hid(raw,32); }
     assert(wb_host_raw_rejected==rejected+1u);

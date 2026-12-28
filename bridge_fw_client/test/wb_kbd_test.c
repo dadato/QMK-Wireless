@@ -100,7 +100,8 @@ bool wb_uart_poll(wb_frame_t *out) {
     (void)out;
     return false;
 }
-void clear_keyboard(void) {}
+static unsigned keyboard_clears;
+void clear_keyboard(void) { ++keyboard_clears; }
 void raw_hid_receive(uint8_t *data, uint8_t len) {
     (void)data;
     (void)len;
@@ -196,6 +197,7 @@ static void module_power_hook(bool on) { module_powered = on; ++power_calls; }
 static void hard_power_tests(void) {
     wb_kbd_cfg_t hard = cfg;
     hard.hooks.module_power = module_power_hook;
+    hard.policy.flags |= WB_KBD_POLICY_REPORT_WAKE_KEY;
     usb = true;
     idle_ms = 0u;
     assert(wb_kbd_init(&kb, &hard));
@@ -272,8 +274,23 @@ static void hard_power_tests(void) {
     assert(wb_kbd_sleep_now(&kb));
     assert(!module_powered && mcu_sleep_calls == sleeps + 1u);
     assert(!find_cmd(mark, WB_CMD_DEEP_SLEEP) && !find_cmd(mark, WB_CMD_OFFLINE));
-    assert(wb_kbd_wake(&kb));
+    rec = make_press(true);
+    assert(wb_kbd_process_record(&kb, 4u, &rec));
+    assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_ACTIVE);
+    assert(wb_host_is_wireless());
+    unsigned wake_clears = keyboard_clears;
     mark = sent_count;
+    report_keyboard_t wake_key = {0};
+    wake_key.keys[0] = 4u;
+    host_get_driver()->send_keyboard(&wake_key);
+    rec = make_press(false);
+    assert(wb_kbd_process_record(&kb, 4u, &rec));
+    memset(&wake_key, 0, sizeof(wake_key));
+    host_get_driver()->send_keyboard(&wake_key);
+    wake_key.keys[0] = 5u;
+    host_get_driver()->send_keyboard(&wake_key);
+    memset(&wake_key, 0, sizeof(wake_key));
+    host_get_driver()->send_keyboard(&wake_key);
     run_task(99u);
     assert(sent_count == mark);
     run_task(1u);
@@ -283,6 +300,45 @@ static void hard_power_tests(void) {
     inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 63u);
     run_task(0u);
     assert(find_cmd(mark, WB_CMD_SET_USB_IDS));
+    unsigned wake_reports = 0;
+    for (unsigned i = mark; i < sent_count; ++i) {
+        if (sent[i].type == WB_TYPE_HID && sent[i].payload[0] == 1u) {
+            assert(sent[i].payload[5] == (wake_reports == 0 ? 4u : wake_reports == 2 ? 5u : 0u));
+            ++wake_reports;
+        }
+    }
+    assert(wake_reports == 4u && keyboard_clears == wake_clears);
+    assert(wb_kbd_sleep_now(&kb));
+    assert(wb_kbd_wake(&kb));
+    mark = sent_count;
+    report_nkro_t wake_nkro = {0};
+    wake_nkro.bits[0] = 0x10u;
+    host_get_driver()->send_nkro(&wake_nkro);
+    memset(&wake_nkro, 0, sizeof(wake_nkro));
+    host_get_driver()->send_nkro(&wake_nkro);
+    run_task(100u);
+    unsigned nkro_reports = 0;
+    for (unsigned i = mark; i < sent_count; ++i) {
+        if (sent[i].type == WB_TYPE_HID && sent[i].payload[0] == 2u) {
+            assert(sent[i].payload[4] == (nkro_reports == 0 ? 0x10u : 0u));
+            ++nkro_reports;
+        }
+    }
+    assert(nkro_reports == 2u);
+    inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 63u);
+    run_task(0u);
+    wb_frame_t pairing = {0};
+    pairing.type = WB_TYPE_STATUS;
+    pairing.len = WB_STATUS_LEN;
+    pairing.payload[0] = WB_WIRE_MODE_BLE;
+    pairing.payload[1] = 1u;
+    pairing.payload[4] = 63u;
+    pairing.payload[6] = 2u;
+    wb_on_frame(&pairing);
+    assert(wb_wl() == WB_WL_BLE_PAIRING);
+    pairing.payload[6] = 0u;
+    wb_on_frame(&pairing);
+    assert(wb_wl() == WB_WL_BLE_DISCONN);
     unsigned calls = power_calls;
     assert(wb_kbd_restart_module(&kb));
     assert(power_calls == calls + 1u && !module_powered && !wb_has_status());
@@ -319,6 +375,12 @@ static void hard_power_tests(void) {
     run_task(80u);
     assert(power_calls == calls);
 
+    /* USB 在位时配对入口应被拒绝，不启动模组。 */
+    assert(wb_kbd_restart_module(&kb));
+    calls = power_calls;
+    wb_kbd_pair(&kb);
+    assert(!module_powered && power_calls == calls);
+    usb = false;
     assert(wb_kbd_restart_module(&kb));
     wb_kbd_pair(&kb);
     calls = power_calls;
@@ -384,7 +446,7 @@ int main(void) {
     assert(had_event_from(mark, WB_KBD_EVT_BATTERY_CHANGED));
     assert(had_event_from(mark, WB_KBD_EVT_BATTERY_LOW));
 
-    /* 4. 功耗：IDLE -> STANDBY(OFFLINE 1) -> SLEEP(DEEP_SLEEP 0x51)。 */
+    /* 4. 功耗：IDLE -> STANDBY(保持链路) -> SLEEP(DEEP_SLEEP 0x51)。 */
     idle_ms = 60000u;
     run_task(1u);
     assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_IDLE);
@@ -393,9 +455,8 @@ int main(void) {
     idle_ms = 300000u;
     run_task(1u);
     assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_STANDBY);
-    f = find_cmd(mark, WB_CMD_OFFLINE);
-    assert(f != NULL && f->len == 3u && f->payload[2] == 1u);
-    assert(wb_kbd_link_state(&kb) == WB_KBD_WL_SLEEP);
+    assert(find_cmd(mark, WB_CMD_OFFLINE) == NULL); /* STANDBY 不再主动断开无线链路 */
+    assert(wb_kbd_link_state(&kb) != WB_KBD_WL_SLEEP);
 
     mark = sent_count;
     unsigned ev_mark = event_count;
@@ -415,7 +476,7 @@ int main(void) {
     }
     assert(sent_count == sleep_mark);
 
-    /* 6. 按键唤醒：默认唤醒键被抑制，发出 OFFLINE(0)+GET_STATUS。 */
+    /* 6. 按键唤醒：默认唤醒键被抑制，发出 GET_STATUS 作为唤醒脉冲。 */
     keyrecord_t rec = make_press(true);
     ev_mark = event_count;
     assert(!wb_kbd_process_record(&kb, 0x0004u, &rec));
@@ -425,7 +486,7 @@ int main(void) {
     idle_ms = 0u;
     run_task(0u);
     f = find_cmd(sleep_mark, WB_CMD_OFFLINE);
-    assert(f != NULL && f->len == 3u && f->payload[2] == 0u);
+    assert(f == NULL); /* STANDBY 不再发 OFFLINE(1)，唤醒无需配对地发 OFFLINE(0) */
     assert(find_cmd(sleep_mark, WB_CMD_GET_STATUS) != NULL);
 
     /* 7. 唤醒防抖：guard 内不重新入睡。 */
@@ -448,15 +509,21 @@ int main(void) {
     assert(wb_kbd_mode_get(&kb) == WB_KBD_MODE_2G4);
     assert(had_event_from(mark, WB_KBD_EVT_MODE_CHANGED));
 
-    /* 9. 槽位切换：PROFILE_2 -> SET_CHANNEL(1)。 */
+    /* 9. 槽位切换：2.4G 下按 PROFILE_2 先切 BLE，确认后再 SET_CHANNEL(1)。 */
     mark = sent_count;
     ev_mark = event_count;
     assert(!wb_kbd_process_record(&kb, WB_PROFILE_2, &rec));
     run_task(0u);
+    assert(find_cmd(mark, WB_CMD_SET_MODE) != NULL);
     f = find_cmd(mark, WB_CMD_SET_CHANNEL);
     assert(f != NULL && f->len == 3u && f->payload[2] == 1u);
-    inject_status(WB_WIRE_MODE_2G4, 1u, WB_LINK_CONNECTED, 80u);
+    inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 80u);
     run_task(0u);
+    for (unsigned i = ev_mark; i < event_count; ++i) {
+        if (events[i].id == WB_KBD_EVT_PROFILE_CHANGED) {
+            assert(events[i].mode == WB_KBD_MODE_BLE && events[i].profile == 2u);
+        }
+    }
     wb_kbd_snapshot_t snap;
     wb_kbd_snapshot(&kb, &snap);
     assert(snap.profile == 2u);
@@ -470,20 +537,20 @@ int main(void) {
     assert(had_event_from(mark, WB_KBD_EVT_USB_PLUGGED));
     assert(had_event_from(mark, WB_KBD_EVT_MODE_CHANGED));
 
-    /* 11. USB 拔出：恢复上次无线模式（2.4G）。 */
+    /* 11. USB 拔出：恢复上次无线模式（槽位键已切到 BLE 槽 2）。 */
     mark = event_count;
     usb = false;
     run_task(0u);
-    inject_status(WB_WIRE_MODE_2G4, 1u, WB_LINK_CONNECTED, 80u);
+    inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 80u);
     run_task(0u);
-    assert(wb_kbd_mode_get(&kb) == WB_KBD_MODE_2G4);
+    assert(wb_kbd_mode_get(&kb) == WB_KBD_MODE_BLE);
     assert(had_event_from(mark, WB_KBD_EVT_USB_UNPLUGGED));
 
-    /* 12. 主动休眠与 USB 插入唤醒。 */
+    /* 12. 主动休眠（不再先发 OFFLINE）与 USB 插入唤醒。 */
     mark = sent_count;
-    assert(!wb_kbd_sleep_now(&kb)); /* 先进入 STANDBY */
+    assert(!wb_kbd_sleep_now(&kb)); /* 入队 DEEP_SLEEP，等待 ACK */
     run_task(0u);
-    assert(find_cmd(mark, WB_CMD_OFFLINE) != NULL);
+    assert(find_cmd(mark, WB_CMD_OFFLINE) == NULL);
     assert(wb_kbd_sleep_now(&kb) || wb_kbd_power_state(&kb) == WB_KBD_POWER_SLEEP);
     run_task(0u);
     assert(wb_kbd_power_state(&kb) == WB_KBD_POWER_SLEEP);

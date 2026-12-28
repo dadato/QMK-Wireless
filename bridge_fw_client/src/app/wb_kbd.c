@@ -21,6 +21,7 @@
 #include "wb_kbd.h"
 #include "wb_keycodes.h"
 #include "wb_session.h"
+#include "wb_host.h"
 #include "wb_transport.h" /* wb_now_ms */
 
 #if defined(__GNUC__)
@@ -217,7 +218,8 @@ static void emit_event(wb_kbd_t *k, wb_kbd_evt_t id) {
   * @retval  无线状态枚举；STANDBY/SLEEP 时归一为 WB_KBD_WL_SLEEP
   */
 static wb_kbd_wl_t link_state_of(const wb_kbd_t *k) {
-    if (k->power == WB_KBD_POWER_SLEEP || k->power == WB_KBD_POWER_STANDBY) {
+    /* STANDBY 仅表示空闲省电状态，不再主动断开无线链路；仅深睡才归一为 SLEEP。 */
+    if (k->power == WB_KBD_POWER_SLEEP) {
         return WB_KBD_WL_SLEEP;
     }
     return (wb_kbd_wl_t)wb_wl();
@@ -239,9 +241,7 @@ static void fill_snapshot(const wb_kbd_t *k, wb_kbd_snapshot_t *out) {
     if (k->cfg->hooks.module_power && k->module_on && !wb_kbd_ready(k)) {
         out->mode = (wb_kbd_mode_t)k->last_wireless_mode;
     }
-    out->linked = (k->power == WB_KBD_POWER_SLEEP || k->power == WB_KBD_POWER_STANDBY)
-                      ? false
-                      : wb_linked();
+    out->linked = (k->power == WB_KBD_POWER_SLEEP) ? false : wb_linked();
     out->usb_present = usb_present_now(k);
     out->charging = wb_batt_charging();
     out->batt_pct = wb_batt_pct();
@@ -339,6 +339,7 @@ static void dispatch_events(wb_kbd_t *k) {
         memset(&ev, 0, sizeof(ev));
         ev.id = WB_KBD_EVT_MODE_CHANGED;
         ev.mode = (uint8_t)cur.mode;
+        ev.profile = cur.profile;
         if (k->cfg->hooks.on_event) {
             k->cfg->hooks.on_event(k->cfg->hooks.ctx, k, &ev);
         }
@@ -347,6 +348,7 @@ static void dispatch_events(wb_kbd_t *k) {
         wb_kbd_event_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.id = WB_KBD_EVT_PROFILE_CHANGED;
+        ev.mode = (uint8_t)cur.mode;
         ev.profile = cur.profile;
         if (k->cfg->hooks.on_event) {
             k->cfg->hooks.on_event(k->cfg->hooks.ctx, k, &ev);
@@ -528,19 +530,27 @@ static void sync_task(wb_kbd_t *k) {
         return;
     }
     if (!k->sync_active) {
+        if (k->sync_retry_ms && (int32_t)(now - k->sync_retry_ms) < 0) {
+            return; /* 失败后的重试冷却窗口 */
+        }
+        k->sync_retry_ms = 0u;
         k->sync_active = true;
         k->sync_step = 0u;
         k->sync_ms = now;
     }
     if (wb_tx_error || wb_tx_blocked) {
+        /* 一次瞬时/永久拒绝不应让身份同步永久放弃：冷却后从第 0 步重试。 */
         k->sync_active = false;
-        k->sync_done = true;
-        wb_kbd_event_t ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.id = WB_KBD_EVT_ERROR;
-        ev.error = wb_tx_error;
-        if (k->cfg->hooks.on_event) {
-            k->cfg->hooks.on_event(k->cfg->hooks.ctx, k, &ev);
+        k->sync_done = false;
+        k->sync_retry_ms = now + 2000u;
+        if (wb_tx_error) {
+            wb_kbd_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.id = WB_KBD_EVT_ERROR;
+            ev.error = wb_tx_error;
+            if (k->cfg->hooks.on_event) {
+                k->cfg->hooks.on_event(k->cfg->hooks.ctx, k, &ev);
+            }
         }
         return;
     }
@@ -576,13 +586,10 @@ static void sync_task(wb_kbd_t *k) {
   * @note    若此前已发送过离线则不重复发送。
   */
 static void enter_standby(wb_kbd_t *k) {
-    uint8_t p = 1u;
-    if (k->offline_sent) {
-        return;
-    }
-    if (wb_request(WB_REQ_OFFLINE, &p, 1u)) {
-        k->offline_sent = true;
-    }
+    /* STANDBY 只表示空闲省电（灯灭），不向模组下发 OFFLINE 断链：
+     * 避免离开 5 分钟后首键需要重新广播/回连而出现无响应。
+     * 真正的省电由模组协议栈睡眠与 30 分钟后的 SLEEP（硬断电）承担。 */
+    (void)k;
 }
 
 /**
@@ -797,19 +804,25 @@ static void module_off(wb_kbd_t *k) {
     k->cfg->hooks.module_power(false);
     k->module_on = k->module_starting = false;
     k->have_status = k->sync_active = k->offline_sent = false;
+    k->ready_emitted = false;
     k->sync_done = !sync_needed(k);
+    k->sync_retry_ms = 0u;
     k->sync_step = k->sleep_req_state = 0u;
+    k->pending_profile = 0u;
 }
 
 static void module_start(wb_kbd_t *k, uint8_t mode) {
     k->restart_pending = false;
     k->start_mode = mode;
     if (k->module_on) { return; }
+    wb_host_begin_startup();
     k->cfg->hooks.module_power(true);
     k->module_on = k->module_starting = true;
     k->module_on_ms = now_ms();
     k->have_status = k->sync_active = false;
+    k->ready_emitted = false;
     k->sync_done = !sync_needed(k);
+    k->sync_retry_ms = 0u;
     k->sync_step = 0u;
 }
 
@@ -873,6 +886,7 @@ bool wb_kbd_init(wb_kbd_t *k, const wb_kbd_cfg_t *cfg) {
                                                       : WB_KBD_DEFAULT_BATT_PERIOD_MS;
     k->power = WB_KBD_POWER_ACTIVE;
     k->saved_profile = 1u;
+    k->pending_ctrl_req = WB_REQ_COUNT;
     k->last_wireless_mode = (uint8_t)WB_KBD_MODE_BLE;
     k->last_activity_ms = now_ms();
     k->wake_ms = k->last_activity_ms - k->wake_guard_ms;
@@ -912,10 +926,12 @@ void wb_kbd_mode_set(wb_kbd_t *k, wb_kbd_mode_t mode) {
     switch (mode) {
         case WB_KBD_MODE_USB:
             wire = WB_MODE_USB;
+            k->pending_profile = 0u;
             break;
         case WB_KBD_MODE_2G4:
             wire = WB_MODE_2G4;
             k->last_wireless_mode = (uint8_t)WB_KBD_MODE_2G4;
+            k->pending_profile = 0u;
             break;
         case WB_KBD_MODE_BLE:
         default:
@@ -963,7 +979,9 @@ void wb_kbd_mode_next(wb_kbd_t *k) {
     } else if (m == WB_KBD_MODE_BLE) {
         wb_kbd_mode_set(k, WB_KBD_MODE_2G4);
     } else {
-        wb_kbd_mode_set(k, WB_KBD_MODE_USB);
+        /* 没有 USB 主机时切到“USB 模式”会让键盘输出到不存在的有线主机，
+         * 因此在无线模式之间循环，漏掉 USB 档。 */
+        wb_kbd_mode_set(k, usb_present_now(k) ? WB_KBD_MODE_USB : WB_KBD_MODE_BLE);
     }
 }
 
@@ -988,6 +1006,15 @@ void wb_kbd_profile_set(wb_kbd_t *k, uint8_t slot) {
     }
     k->saved_profile = slot;
     if (k->cfg->hooks.module_power && (!k->module_on || k->module_starting)) { return; }
+    if (wb_mode() != WB_MODE_BLE || wb_mode_switching()) {
+        /* 当前不在 BLE 或切换在途：先切到 BLE，待模式确认后再下发 SET_CHANNEL。
+         * 不能在这里直接 wb_profile_request()：它会清掉尚未确认的 SET_MODE，
+         * 留下 s_mode_pending 永久卡住会话。 */
+        k->pending_profile = slot;
+        wb_kbd_mode_set(k, WB_KBD_MODE_BLE);
+        return;
+    }
+    k->pending_profile = 0u;
     wb_profile_request(slot);
 }
 
@@ -1033,6 +1060,10 @@ void wb_kbd_pair(wb_kbd_t *k) {
     if (!k || !k->cfg || !k->started) {
         return;
     }
+    if (usb_present_now(k)) {
+        /* USB 在位时不切走有线主机驱动；配对需在无线模式下进行。 */
+        return;
+    }
     if (k->power == WB_KBD_POWER_SLEEP) {
         (void)wb_kbd_wake(k);
     } else {
@@ -1064,21 +1095,56 @@ void wb_kbd_pair(wb_kbd_t *k) {
   * @param   k: 应用库句柄
   * @retval  None
   */
+static bool request_control(wb_kbd_t *k, wb_req_t req, const uint8_t *arg, uint8_t arglen) {
+    if (k->cfg->hooks.module_power && (!k->module_on || k->module_starting || !wb_kbd_ready(k))) {
+        /* 模组断电/启动窗口内直接 wb_request() 会被 s_power_off 拒绝；
+         * 暂存到就绪后由 wb_kbd_task() 补发。 */
+        k->pending_ctrl_req = (uint8_t)req;
+        k->pending_ctrl_arg = (arglen && arg) ? arg[0] : 0u;
+        return false;
+    }
+    return wb_request(req, arg, arglen);
+}
+
 void wb_kbd_unpair(wb_kbd_t *k) {
+    uint8_t arg;
     if (!k || !k->cfg || !k->started) {
         return;
     }
-    note_activity(k);
-    wb_request(WB_REQ_CLEAR_BOND, NULL, 0u);
+    if (k->power == WB_KBD_POWER_SLEEP) {
+        (void)wb_kbd_wake(k);
+    } else {
+        note_activity(k);
+    }
+    if (wb_mode() == WB_MODE_BLE) {
+        uint8_t p = wb_profile();
+        arg = (uint8_t)((p >= 1u && p <= max_profiles(k)) ? (p - 1u) : 0u);
+    } else if (wb_mode() == WB_MODE_2G4) {
+        arg = 0xFEu; /* 仅清除 Dongle 绑定记录 */
+    } else {
+        arg = 0xFFu;
+    }
+    (void)request_control(k, WB_REQ_CLEAR_BOND, &arg, 1u);
 }
 
 /**
   * @fn      wb_kbd_unpair_all
-  * @brief   清除全部绑定信息（当前实现等同 wb_kbd_unpair）。
+  * @brief   清除全部绑定信息（BLE 三槽 + Dongle）。
   * @param   k: 应用库句柄
   * @retval  None
   */
-void wb_kbd_unpair_all(wb_kbd_t *k) { wb_kbd_unpair(k); }
+void wb_kbd_unpair_all(wb_kbd_t *k) {
+    uint8_t arg = 0xFFu;
+    if (!k || !k->cfg || !k->started) {
+        return;
+    }
+    if (k->power == WB_KBD_POWER_SLEEP) {
+        (void)wb_kbd_wake(k);
+    } else {
+        note_activity(k);
+    }
+    (void)request_control(k, WB_REQ_CLEAR_BOND, &arg, 1u);
+}
 
 /**
   * @fn      wb_kbd_reset_module
@@ -1090,8 +1156,12 @@ void wb_kbd_reset_module(wb_kbd_t *k) {
     if (!k || !k->cfg || !k->started) {
         return;
     }
-    note_activity(k);
-    wb_request(WB_REQ_RESET, NULL, 0u);
+    if (k->power == WB_KBD_POWER_SLEEP) {
+        (void)wb_kbd_wake(k);
+    } else {
+        note_activity(k);
+    }
+    (void)request_control(k, WB_REQ_RESET, NULL, 0u);
 }
 
 /* ------------------------------ 状态查询 ------------------------------ */
@@ -1106,7 +1176,7 @@ bool wb_kbd_linked(const wb_kbd_t *k) {
     if (!k || !k->cfg) {
         return false;
     }
-    if (k->power == WB_KBD_POWER_SLEEP || k->power == WB_KBD_POWER_STANDBY) {
+    if (k->power == WB_KBD_POWER_SLEEP) {
         return false;
     }
     return wb_linked();
@@ -1331,11 +1401,6 @@ bool wb_kbd_sleep_now(wb_kbd_t *k) {
         enter_sleep(k);
         return k->power == WB_KBD_POWER_SLEEP;
     }
-    if (!k->offline_sent) {
-        enter_standby(k);
-        k->power = WB_KBD_POWER_STANDBY;
-        return false;
-    }
     if (k->power != WB_KBD_POWER_STANDBY) {
         k->power = WB_KBD_POWER_STANDBY;
     }
@@ -1405,7 +1470,14 @@ void wb_kbd_task(wb_kbd_t *k) {
             k->restart_pending = false;
             if (!(k->cfg->policy.flags & WB_KBD_POLICY_NO_USB_PRIORITY)) {
                 if (usb) { module_off(k); }
-                else { module_start(k, k->last_wireless_mode == WB_KBD_MODE_2G4 ? WB_MODE_2G4 : WB_MODE_BLE); }
+                else {
+                    uint32_t now = now_ms();
+                    /* 刚拔线/刚回落无线：刷新活动时间，避免沿用插着 USB 时的旧空闲时长
+                     * 立即触发 STANDBY 甚至直接 enter_sleep()。 */
+                    k->last_activity_ms = now;
+                    k->wake_ms = now;
+                    module_start(k, k->last_wireless_mode == WB_KBD_MODE_2G4 ? WB_MODE_2G4 : WB_MODE_BLE);
+                }
             }
         }
         if (k->restart_pending && (uint32_t)(now_ms() - k->restart_off_ms) >= 20u) {
@@ -1428,6 +1500,25 @@ void wb_kbd_task(wb_kbd_t *k) {
     if (k->have_status && !k->ready_emitted) {
         k->ready_emitted = true;
         emit_event(k, WB_KBD_EVT_READY);
+    }
+    if ((!k->cfg->hooks.module_power || wb_kbd_ready(k))) {
+        if (k->pending_ctrl_req < WB_REQ_COUNT && (!k->cfg->hooks.module_power || k->module_on)) {
+            uint8_t req = k->pending_ctrl_req;
+            uint8_t arg = k->pending_ctrl_arg;
+            k->pending_ctrl_req = WB_REQ_COUNT;
+            if (req == WB_REQ_CLEAR_BOND) {
+                (void)wb_request((wb_req_t)req, &arg, 1u);
+            } else {
+                (void)wb_request((wb_req_t)req, NULL, 0u);
+            }
+        }
+        if (k->pending_profile && (!k->cfg->hooks.module_power || k->module_on) &&
+            !k->module_starting &&
+            wb_mode() == WB_MODE_BLE && !wb_mode_switching() && wb_tx_idle()) {
+            uint8_t slot = k->pending_profile;
+            k->pending_profile = 0u;
+            wb_profile_request(slot);
+        }
     }
     if (!k->cfg->hooks.module_power || wb_kbd_ready(k)) {
         if (k->cfg->hooks.module_power && wb_mode() != WB_MODE_USB) {
