@@ -359,6 +359,14 @@ static void dispatch_events(wb_kbd_t *k) {
         return;
     }
     const wb_kbd_snapshot_t *p = &k->prev;
+    if (cur.mode != p->mode || (cur.linked && !p->linked)) {
+        /* 模式切换或 2.4G 建链后重新跑一轮身份同步：
+         * BLE 模式跳过 USB 配置，切到 2.4G 建链后才补发 Dongle USB 身份。 */
+        k->sync_done = false;
+        k->sync_active = false;
+        k->sync_step = 0u;
+        k->sync_retry_ms = 0u;
+    }
     if (cur.mode != p->mode) {
         wb_kbd_event_t ev;
         memset(&ev, 0, sizeof(ev));
@@ -487,28 +495,12 @@ static wb_req_t sync_next_request(wb_kbd_t *k, uint8_t *payload, uint8_t *len) {
                 *len = 1u;
                 return WB_REQ_BLE_BATTERY_REPORT;
             case 1:
-                if (id->usb_vid && id->usb_pid) {
-                    payload[0] = (uint8_t)(id->usb_vid & 0xFFu);
-                    payload[1] = (uint8_t)(id->usb_vid >> 8);
-                    payload[2] = (uint8_t)(id->usb_pid & 0xFFu);
-                    payload[3] = (uint8_t)(id->usb_pid >> 8);
-                    *len = 4u;
-                    return WB_REQ_SET_USB_IDS;
-                }
-                break;
             case 2:
-                if (text_valid_len(id->usb_manufacturer, WB_KBD_USB_TEXT_MAX, &n)) {
-                    memcpy(payload, id->usb_manufacturer, n);
-                    *len = n;
-                    return WB_REQ_SET_USB_MANUFACTURER;
-                }
-                break;
             case 3:
-                if (text_valid_len(id->usb_product, WB_KBD_USB_TEXT_MAX, &n)) {
-                    memcpy(payload, id->usb_product, n);
-                    *len = n;
-                    return WB_REQ_SET_USB_NAME;
-                }
+                /* USB 身份（VID/PID、名称、厂商）由模组缓存并在 2.4G 建链后自动
+                 * 同步给接收器；主控再连续下发会与模组的转发事务重叠，被以
+                 * LINK_UNAVAILABLE(0x07) 拒绝并造成每 2s 刷 error 0x07。
+                 * 这里跳过，仅保留 BLE DIS/名称身份同步。 */
                 break;
             case 4:
                 if (text_valid_len(id->ble_manufacturer, WB_KBD_BLE_TEXT_MAX, &n)) {

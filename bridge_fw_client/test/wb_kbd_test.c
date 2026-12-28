@@ -299,7 +299,9 @@ static void hard_power_tests(void) {
     assert(!find_cmd(mark, WB_CMD_OFFLINE));
     inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 63u);
     run_task(0u);
-    assert(find_cmd(mark, WB_CMD_SET_USB_IDS));
+    /* BLE 模式不同步 Dongle USB 身份项，只同步 BLE DIS/名称。 */
+    assert(!find_cmd(mark, WB_CMD_SET_USB_IDS));
+    assert(find_cmd(mark, WB_CMD_BLE_NAME));
     unsigned wake_reports = 0;
     for (unsigned i = mark; i < sent_count; ++i) {
         if (sent[i].type == WB_TYPE_HID && sent[i].payload[0] == 1u) {
@@ -416,7 +418,8 @@ int main(void) {
     assert(wb_kbd_link_state(&kb) == WB_KBD_WL_BLE_LINKED);
     assert(wb_kbd_batt_pct(&kb) == 80u);
 
-    /* 2. 身份同步：按顺序逐条下发，等 ACK 再发下一条。 */
+    /* 2. 身份同步：按顺序逐条下发，等 ACK 再发下一条；
+     *    BLE 模式跳过仅 2.4G 建链后受理的 Dongle USB 身份项。 */
     unsigned sync_mark = 0u;
     for (unsigned i = 0u; i < sent_count; ++i) {
         if (sent[i].type == WB_TYPE_COMMAND && sent[i].payload[0] == WB_CMD_SET_BLE_BATTERY_REPORT) {
@@ -432,10 +435,7 @@ int main(void) {
     const wb_frame_t *c5 = find_cmd(sync_mark, WB_CMD_SET_BLE_PRODUCT_NAME);
     const wb_frame_t *c6 = find_cmd(sync_mark, WB_CMD_BLE_NAME);
     assert(c0 && c0->len == 3u && c0->payload[2] == 1u);
-    assert(c1 && c1->payload[2] == 0x27u && c1->payload[3] == 0x3Au &&
-           c1->payload[4] == 0xC1u && c1->payload[5] == 0xFFu);
-    assert(c2 && c2->len == 2u + 7u && !memcmp(&c2->payload[2], "NUTWANG", 7u));
-    assert(c3 && c3->len == 2u + 7u && !memcmp(&c3->payload[2], "KB-TEST", 7u));
+    assert(c1 == NULL && c2 == NULL && c3 == NULL);
     assert(c4 && c4->len == 2u + 7u && !memcmp(&c4->payload[2], "NUTWANG", 7u));
     assert(c5 && c5->len == 2u + 11u && !memcmp(&c5->payload[2], "KB-TEST-BT1", 11u));
     assert(c6 && c6->len == 2u + 7u && !memcmp(&c6->payload[2], "KB-TEST", 7u));
