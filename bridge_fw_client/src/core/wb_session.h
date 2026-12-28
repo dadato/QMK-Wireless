@@ -43,19 +43,23 @@ void wb_set_hw_wireless_mode(uint8_t mode);
 /* 返回FIFO接受的报告字节数；拒绝返回0并计数。 */
 uint16_t wb_tx_hid(wb_hid_t kind, const uint8_t payload[], uint8_t len);
 uint16_t wb_tx_raw(const uint8_t payload[], uint8_t len);
+#if !defined(WB_DIAG_STATS) || WB_DIAG_STATS
 extern volatile uint32_t wb_tx_overflow, wb_raw_dropped;
 extern volatile uint32_t wb_hid_dropped, wb_command_dropped;
+#endif
 /* 永久拒绝时保留队首并停发；模块回STATUS后自动解除并以原序号重试。
  * 连续WB_ERR_MAX_REPEAT次被拒置wb_tx_blocked，仍不丢帧。 */
 extern volatile uint8_t wb_tx_error;
 extern volatile uint8_t wb_tx_blocked, wb_comm_lost;
+#if !defined(WB_DIAG_STATS) || WB_DIAG_STATS
 extern volatile uint32_t wb_tx_recoveries, wb_tx_busy, wb_tx_rejected;
 extern volatile uint16_t wb_hw_resets;
+#endif
 void wb_on_frame(const wb_frame_t *f);
 
 /* 最近STATUS与本地电量采样缓存。 */
 uint8_t wb_mode(void); /* 切换确认前返回旧模式 */
-bool wb_mode_switching(void); /* SET_MODE已发但尚未确认 */
+bool wb_mode_switching(void); /* SET_MODE待确认，或无线目标尚未通过fresh状态屏障 */
 bool wb_linked(void);
 uint8_t wb_wl(void);
 uint8_t wb_led(void);

@@ -16,6 +16,15 @@
 #ifndef WB_TX_QUEUE_SIZE
 #    define WB_TX_QUEUE_SIZE 32u
 #endif
+/* 诊断计数器（SWD/测试可读）；小板可 -DWB_DIAG_STATS=0 省 RAM。 */
+#ifndef WB_DIAG_STATS
+#    define WB_DIAG_STATS 1
+#endif
+#if WB_DIAG_STATS
+#    define WB_STAT_INC(v) (++(v))
+#else
+#    define WB_STAT_INC(v) ((void)0)
+#endif
 #ifndef WB_WL_POLL_MS
 #    define WB_WL_POLL_MS 1000u
 #endif
@@ -47,6 +56,7 @@ typedef struct {
     uint8_t type, seq, len;
     uint8_t slot; /* 长帧占用的尾部槽号，仅在WB_TX_LONG_SLOTS>0时有效 */
     uint8_t req;  /* 产生该帧的逻辑请求；WB_NO_REQ表示无 */
+    uint8_t mode; /* SET_MODE的逻辑目标，随队列项绑定，不解释模组载荷 */
     uint8_t payload[WB_TX_INLINE_LEN];
 } wb_tx_frame_t;
 static wb_tx_frame_t s_tx[WB_TX_QUEUE_SIZE];
@@ -63,9 +73,9 @@ static uint32_t s_tx_recovery_ms;
 static uint32_t s_probe_ms;
 static uint8_t s_err_repeat, s_err_seq;
 static bool s_blocked;
-/* SET_MODE在ACK确认后才切换主机驱动，避免模块拒绝时状态错位。 */
-static bool s_mode_pending;
-static uint8_t s_pending_mode; /* 逻辑模式 WB_MODE_* */
+/* 无线SET_MODE受理后还需GET_STATUS成功ACK及随后STATUS，才能释放HID。 */
+static bool s_mode_pending, s_mode_accepted, s_mode_ready, s_ready_probe_sent;
+static uint8_t s_pending_mode, s_pending_mode_seq, s_ready_probe_seq; /* 逻辑目标及屏障序号 */
 static uint32_t s_mode_fail_ms; /* 切换被拒后的重试冷却，防止每tick重发 */
 /* 失联判定与模块硬复位(仅板级接了nreset_line时生效)。 */
 static bool s_comm_lost;
@@ -73,6 +83,7 @@ static uint8_t s_hw_reset_stage;
 static uint32_t s_hw_reset_ms;
 volatile uint8_t wb_tx_error;
 volatile uint8_t wb_tx_blocked, wb_comm_lost;
+#if WB_DIAG_STATS
 volatile uint32_t wb_tx_overflow;
 volatile uint32_t wb_raw_dropped;
 volatile uint32_t wb_hid_dropped;
@@ -80,6 +91,7 @@ volatile uint32_t wb_command_dropped;
 volatile uint32_t wb_tx_recoveries, wb_tx_busy, wb_tx_rejected;
 volatile uint32_t wb_dbg_frames;
 volatile uint16_t wb_hw_resets;
+#endif
 #define WB_ACK_TIMEOUT_MS 120u
 #define WB_UART_RECOVERY_MS 1000u
 #define WB_PROBE_MS 2000u
@@ -139,7 +151,7 @@ static void release_wireless_host(void);
 static bool tx_push(const wb_mod_frame_t *fr, uint8_t req) {
     uint8_t slot = 0xFFu;
     if (s_tx_count == WB_TX_QUEUE_SIZE) {
-        ++wb_tx_overflow;
+        WB_STAT_INC(wb_tx_overflow);
         return false;
     }
 #if WB_TX_LONG_SLOTS
@@ -153,7 +165,7 @@ static bool tx_push(const wb_mod_frame_t *fr, uint8_t req) {
             }
         }
         if (slot == 0xFFu) {
-            ++wb_tx_overflow;
+            WB_STAT_INC(wb_tx_overflow);
             return false;
         }
     }
@@ -209,7 +221,7 @@ static void tx_flush(void) {
     if ((uint32_t)(now - s_tx_recovery_ms) >= WB_UART_RECOVERY_MS) {
         /* 只恢复本地 UART，保留原帧与序号，不复位对端去重状态。 */
         wb_uart_restart();
-        ++wb_tx_recoveries;
+        WB_STAT_INC(wb_tx_recoveries);
         s_tx_recovery_ms = now;
         s_tx_sent_ms = now;
         return;
@@ -241,11 +253,11 @@ static void tx_clear_old_path(void) {
             continue;
         }
         switch (wb_module.classify(s_tx[i].type, s_tx[i].payload, s_tx[i].len)) {
-            case WB_TX_DROP_HID: ++wb_hid_dropped; break;
-            case WB_TX_DROP_RAW: ++wb_raw_dropped; break;
+            case WB_TX_DROP_HID: WB_STAT_INC(wb_hid_dropped); break;
+            case WB_TX_DROP_RAW: WB_STAT_INC(wb_raw_dropped); break;
             case WB_TX_DROP:
                 if (s_tx[i].req == WB_REQ_SET_MODE) { dropped_set_mode = true; }
-                ++wb_command_dropped;
+                WB_STAT_INC(wb_command_dropped);
                 break;
             default: s_tx[keep++] = s_tx[i]; break;
         }
@@ -281,8 +293,11 @@ bool wb_request(wb_req_t req, const uint8_t *arg, uint8_t arglen) {
     wb_mod_frame_t fr;
     if (!s_inited || s_power_off || req >= WB_REQ_COUNT ||
         !wb_module.build(req, arg, arglen, &fr) || !tx_push(&fr, (uint8_t)req)) {
-        ++wb_command_dropped;
+        WB_STAT_INC(wb_command_dropped);
         return false;
+    }
+    if (req == WB_REQ_SET_MODE) {
+        s_tx[s_tx_count - 1u].mode = arg[0];
     }
     return true;
 }
@@ -291,7 +306,7 @@ bool wb_cmd_enqueue(uint8_t cmd, const uint8_t payload[], uint8_t len) {
     wb_mod_frame_t fr;
     if (!s_inited || s_power_off || (len && !payload) ||
         !wb_module.build_cmd(cmd, payload, len, &fr) || !tx_push(&fr, WB_NO_REQ)) {
-        ++wb_command_dropped;
+        WB_STAT_INC(wb_command_dropped);
         return false;
     }
     return true;
@@ -313,10 +328,10 @@ static bool set_offline(bool offline) {
 }
 uint16_t wb_tx_raw(const uint8_t payload[], uint8_t len) {
     wb_mod_frame_t fr;
-    if (!s_inited || !s_wireless_path || !payload ||
+    if (!s_inited || s_mode_pending || !s_wireless_path || !payload ||
         len != wb_module.raw_max_len || !set_offline(false) ||
         !wb_module.build_raw(payload, len, &fr) || !tx_push(&fr, WB_NO_REQ)) {
-        ++wb_raw_dropped;
+        WB_STAT_INC(wb_raw_dropped);
         return 0u;
     }
     s_last_key_ms = wb_now_ms();
@@ -324,10 +339,10 @@ uint16_t wb_tx_raw(const uint8_t payload[], uint8_t len) {
 }
 uint16_t wb_tx_hid(wb_hid_t kind, const uint8_t payload[], uint8_t len) {
     wb_mod_frame_t fr;
-    if (!s_wireless_path || kind >= WB_HID_COUNT || len != wb_report_len(kind) ||
+    if (s_mode_pending || !s_wireless_path || kind >= WB_HID_COUNT || len != wb_report_len(kind) ||
         !payload || !set_offline(false) ||
         !wb_module.build_hid(kind, payload, len, &fr) || !tx_push(&fr, WB_NO_REQ)) {
-        ++wb_hid_dropped;
+        WB_STAT_INC(wb_hid_dropped);
         return 0u;
     }
     s_last_key_ms = wb_now_ms();
@@ -360,7 +375,7 @@ static void mode_commit(uint8_t mode) {
     s_wireless_path = mode != WB_MODE_USB;
     wb_host_end_startup();
     s_last_key_ms = wb_now_ms();
-    s_mode_pending = false;
+    s_mode_pending = s_mode_accepted = s_mode_ready = s_ready_probe_sent = false;
     s_mode_fail_ms = 0u;
     /* 记录与模式切换一致的硬件期望，避免下一次 wb_task() 误判 hw 变化
      * 再发一次 SET_MODE（会无条件释放按键并清空待发 HID/RAW）。
@@ -409,8 +424,8 @@ void wb_mode_request(uint8_t mode) {
     }
     uint8_t needed = (s_wireless_path ? 5u : 0u) + 1u + (s_offline ? 1u : 0u);
     if ((uint16_t)keep + needed > WB_TX_QUEUE_SIZE) {
-        ++wb_tx_overflow;
-        ++wb_command_dropped;
+        WB_STAT_INC(wb_tx_overflow);
+        WB_STAT_INC(wb_command_dropped);
         return;
     }
     tx_clear_old_path();
@@ -418,16 +433,20 @@ void wb_mode_request(uint8_t mode) {
     s_pending_pair = pair;
     s_pair_mode_sent = false;
     s_pair_mode = target;
-    if (s_wireless_path) {
+    if (s_wireless_path && !s_mode_pending) {
         release_wireless_host();
-    } else if (!wb_host_starting()) {
+    } else if (!s_wireless_path && !wb_host_starting()) {
         clear_keyboard(); /* 切换前释放直连USB主机 */
     }
     (void)wb_request(WB_REQ_SET_MODE, &target, 1u);
-    /* 主机驱动与模式在ACK确认后才切换：模块拒绝或超时不会让键盘误以为已切链路。
-     * 零报告仍走旧链路，因此这里只登记待确认目标。 */
+    /* 零报告仍走旧链路；无线目标在受理ACK、fresh探测ACK及STATUS后提交。 */
     s_mode_pending = true;
     s_pending_mode = target;
+    s_pending_mode_seq = s_tx[s_tx_count - 1u].seq;
+    s_mode_accepted = s_mode_ready = s_ready_probe_sent = false;
+    if (target != WB_MODE_USB && !wb_host_starting()) {
+        wb_host_begin_startup();
+    }
 }
 void wb_pair(void) {
     if (s_wireless_path) {
@@ -441,7 +460,7 @@ void wb_on_frame(const wb_frame_t *f) {
         return;
     }
     wb_uart_note_rx();
-    ++wb_dbg_frames;
+    WB_STAT_INC(wb_dbg_frames);
     wb_frame_role_t role = wb_module.role(f);
     if (role == WB_ROLE_ACK) {
         uint8_t ack_type = 0u, ack_seq = 0u, ack_status = 0u;
@@ -451,19 +470,21 @@ void wb_on_frame(const wb_frame_t *f) {
         if (ack_status != 0u) {
             wb_uart_cancel_pending();
             if (ack_status == WB_ECODE_BUSY || ack_status == WB_ECODE_TIMEOUT) {
-                ++wb_tx_busy;
+                WB_STAT_INC(wb_tx_busy);
                 s_tx_sent_ms = wb_now_ms();
                 s_tx_recovery_ms = s_tx_sent_ms;
             } else {
                 /* 永久拒绝：HID/RAW 立即丢帧；逻辑命令连续拒绝到上限后丢帧，
                  * 否则任意一帧被永久拒绝都会把整个发送队列死死阻塞。 */
                 uint32_t now = wb_now_ms();
-                ++wb_tx_rejected;
+                WB_STAT_INC(wb_tx_rejected);
                 wb_tx_error = ack_status;
                 s_tx_waiting_ack = false; /* 已不在此帧的确认窗口内 */
-                if (s_tx[0].req == WB_REQ_SET_MODE) {
+                if (s_tx[0].req == WB_REQ_SET_MODE && s_tx[0].seq == s_pending_mode_seq) {
                     /* 模式切换被拒：撤销待确认目标，不切换主机驱动。 */
-                    s_mode_pending = false;
+                    s_mode_pending = s_mode_accepted = s_mode_ready = s_ready_probe_sent = false;
+                    wb_host_end_startup();
+                    wb_host_use_wireless(s_wireless_path);
                     s_pending_pair = false;
                     s_pair_mode_sent = false;
                     s_mode_fail_ms = now ? now : 1u;
@@ -475,6 +496,17 @@ void wb_on_frame(const wb_frame_t *f) {
                     s_err_repeat = 1u;
                 }
                 if (s_tx[0].req == WB_NO_REQ || s_err_repeat >= WB_ERR_MAX_REPEAT) {
+                    if (s_mode_pending && s_ready_probe_sent &&
+                        s_tx[0].req == WB_REQ_GET_STATUS && s_tx[0].seq == s_ready_probe_seq) {
+                        /* 屏障永久失败：撤销切换而非发布目标ready，恢复旧主机路径。 */
+                        s_mode_pending = s_mode_accepted = s_mode_ready = s_ready_probe_sent = false;
+                        s_pending_pair = s_pair_mode_sent = false;
+                        s_restore_pending = false;
+                        s_mode_fail_ms = now ? now : 1u;
+                        wb_host_end_startup();
+                        wb_host_clear_pending();
+                        wb_host_use_wireless(s_wireless_path);
+                    }
                     tx_pop_head();
                     wb_tx_error = 0u;
                     wb_tx_blocked = 0u;
@@ -498,34 +530,54 @@ void wb_on_frame(const wb_frame_t *f) {
         s_probe_ms = 0u;
         s_tx_active = false;
         wb_uart_cancel_pending(); /* 晚到ACK可能撞上部分重发，取消其后缀。 */
-        if (s_tx[0].req == WB_REQ_SET_MODE) {
-            /* 模块已接受模式切换：此刻才切换主机驱动与链路状态。 */
-            mode_commit(s_pending_mode);
-            if (s_pending_pair && s_pending_mode == s_pair_mode) {
+        if (s_tx[0].req == WB_REQ_SET_MODE && s_tx[0].seq == s_pending_mode_seq) {
+            /* 只处理仍为当前切换的队列项，旧A的ACK不能提交或清除后续B。 */
+            uint8_t target = s_tx[0].mode;
+            if (target == WB_MODE_USB) {
+                mode_commit(target);
+            } else {
+                s_mode_accepted = true;
+            }
+            if (s_pending_pair && target == s_pair_mode) {
                 s_pair_mode_sent = true;
             }
+        } else if (s_tx[0].req == WB_REQ_GET_STATUS && s_ready_probe_sent &&
+                   s_tx[0].seq == s_ready_probe_seq) {
+            s_mode_ready = true;
         }
         s_tx_waiting_ack = false;
         tx_pop_head();
+        if (s_mode_pending && s_mode_accepted && !s_ready_probe_sent &&
+            wb_request(WB_REQ_GET_STATUS, NULL, 0u)) {
+            /* 探测紧跟SET_MODE，复位窗口内不能先发送恢复槽位/身份命令。 */
+            wb_tx_frame_t probe = s_tx[s_tx_count - 1u];
+            memmove(&s_tx[1], &s_tx[0], (s_tx_count - 1u) * sizeof(s_tx[0]));
+            s_tx[0] = probe;
+            s_ready_probe_seq = probe.seq;
+            s_ready_probe_sent = true;
+        }
         return;
     }
     if (role == WB_ROLE_STATUS) {
         wb_mod_state_t st = {0};
         if (!wb_module.parse_status(f, &st)) { return; }
+        if (wb_tx_error) {
+            /* 活性恢复独立于ready发布：合法STATUS允许原序号重试，但不确认模式。
+             * 保留连续拒绝次数，避免周期STATUS掩盖永久错误上限。 */
+            wb_tx_error = 0u;
+            s_probe_ms = 0u;
+            s_tx_recovery_ms = wb_now_ms();
+        }
+        if (s_mode_pending && (!s_mode_ready || st.mode != s_pending_mode)) {
+            return; /* ACK前、复位前及旧目标STATUS都不能结束启动缓存窗口。 */
+        }
         if (s_restore_pending) {
-            if (!wb_tx_idle() || st.mode != s_restore_mode || st.profile != s_restore_profile) {
+            if (s_tx_count || s_tx_waiting_ack || st.mode != s_restore_mode || st.profile != s_restore_profile) {
                 return;
             }
             s_restore_pending = false;
         }
         s_status_seen = true;
-        if (wb_tx_error) {
-            /* 模块能回STATUS说明仍然活着：解除停发，队首以原序号重试一次。
-             * 连续拒绝次数不清零，成功ACK后才归零，避免被周期STATUS掩盖。 */
-            wb_tx_error = 0u;
-            s_probe_ms = 0u;
-            s_tx_recovery_ms = wb_now_ms(); /* 重试窗口重新计时 */
-        }
         s_mode = st.mode;
         s_link = st.link;
         s_profile = st.profile;
@@ -536,7 +588,7 @@ void wb_on_frame(const wb_frame_t *f) {
         s_intent = st.intent;
         s_tag = st.tag;
         if (s_mode_pending && st.mode == s_pending_mode) {
-            /* ACK丢失时以STATUS作为模式已生效的兜底证据。 */
+            /* 目标STATUS必须在复位就绪探测成功ACK之后。 */
             mode_commit(s_pending_mode);
             s_link = st.link;
         }
@@ -559,14 +611,14 @@ void wb_on_frame(const wb_frame_t *f) {
     if (role == WB_ROLE_RAW) {
         if (f->len != wb_module.raw_max_len || !s_wireless_path || s_offline ||
             (s_raw_rx_guard && (uint32_t)(wb_now_ms() - s_raw_rx_guard_ms) < 25u)) {
-            ++wb_raw_dropped;
+            WB_STAT_INC(wb_raw_dropped);
             return;
         }
         s_raw_rx_guard = false;
 #ifdef RAW_ENABLE
         wb_host_raw_receive((uint8_t *)f->payload, f->len);
 #else
-        ++wb_raw_dropped;
+        WB_STAT_INC(wb_raw_dropped);
 #endif
     }
 }
@@ -609,7 +661,7 @@ static void link_check(uint32_t now) {
         /* 队列里还有未确认帧时交给tx_flush的1秒恢复，避免同一窗口重复重启。 */
         if (s_tx_count == 0u) {
             wb_uart_restart();
-            ++wb_tx_recoveries;
+            WB_STAT_INC(wb_tx_recoveries);
         }
     }
     if (age >= 3u * WB_LINK_TIMEOUT_MS) {
@@ -632,7 +684,7 @@ static void module_reset_poll(uint32_t now) {
                (uint32_t)(now - s_hw_reset_ms) >= WB_HW_RESET_LOW_MS) {
         palSetLine(WB_CFG->nreset_line);
         wb_uart_restart();
-        ++wb_hw_resets;
+        WB_STAT_INC(wb_hw_resets);
         s_hw_reset_stage = 2u;
     } else if (s_hw_reset_stage == 2u &&
                (uint32_t)(now - s_hw_reset_ms) >= WB_HW_RESET_SETTLE_MS) {
@@ -653,6 +705,7 @@ static void power_clear(void) {
 #endif
     s_tx_waiting_ack = s_tx_active = false;
     s_mode_pending = s_pending_pair = s_pair_mode_sent = false;
+    s_mode_accepted = s_mode_ready = s_ready_probe_sent = false;
     s_status_seen = s_restore_pending = false;
     s_link = s_led = s_state = s_intent = s_tag = 0u;
     s_offline = s_comm_lost = s_blocked = s_pair_prev = false;
@@ -842,8 +895,8 @@ void wb_profile_request(uint8_t profile) {
     for (uint8_t i = 0u; i < s_tx_count; ++i) { keep += tx_keep_on_mode(i); }
     uint8_t needed = (s_wireless_path ? 5u : 0u) + 1u + (s_offline ? 1u : 0u);
     if ((uint16_t)keep + needed > WB_TX_QUEUE_SIZE) {
-        ++wb_tx_overflow;
-        ++wb_command_dropped;
+        WB_STAT_INC(wb_tx_overflow);
+        WB_STAT_INC(wb_command_dropped);
         return;
     }
     tx_clear_old_path();
@@ -879,7 +932,7 @@ static bool wb_usb_text_valid(const char *name, uint8_t len, uint8_t max_len) {
 
 bool wb_set_usb_name(const char *name, uint8_t len) {
     if (!wb_usb_text_valid(name, len, wb_module.usb_text_max)) {
-        ++wb_command_dropped;
+        WB_STAT_INC(wb_command_dropped);
         return false;
     }
     return wb_request(WB_REQ_SET_USB_NAME, (const uint8_t *)name, len);
@@ -887,7 +940,7 @@ bool wb_set_usb_name(const char *name, uint8_t len) {
 
 bool wb_set_usb_ids(uint16_t vid, uint16_t pid) {
     if (vid == 0u || pid == 0u) {
-        ++wb_command_dropped;
+        WB_STAT_INC(wb_command_dropped);
         return false;
     }
     uint8_t p[4] = {(uint8_t)(vid & 0xFFu), (uint8_t)(vid >> 8),
@@ -897,7 +950,7 @@ bool wb_set_usb_ids(uint16_t vid, uint16_t pid) {
 
 bool wb_set_usb_manufacturer(const char *name, uint8_t len) {
     if (!wb_usb_text_valid(name, len, wb_module.usb_text_max)) {
-        ++wb_command_dropped;
+        WB_STAT_INC(wb_command_dropped);
         return false;
     }
     return wb_request(WB_REQ_SET_USB_MANUFACTURER, (const uint8_t *)name, len);

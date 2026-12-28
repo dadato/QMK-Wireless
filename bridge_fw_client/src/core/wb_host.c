@@ -38,6 +38,15 @@ static bool           s_saved_nkro   = false;
 #endif
 #define WB_HOST_FALLBACK_COUNT 5u
 
+#ifndef WB_DIAG_STATS
+#    define WB_DIAG_STATS 1
+#endif
+#if WB_DIAG_STATS
+#    define WB_STAT_INC(v) (++(v))
+#else
+#    define WB_STAT_INC(v) ((void)0)
+#endif
+
 /* 主机侧报告种类：HID 走 wb_tx_hid，RAW 走 wb_tx_raw。 */
 typedef enum { WB_HOST_HID = 0, WB_HOST_RAW } wb_host_class_t;
 
@@ -45,7 +54,7 @@ typedef struct {
     uint8_t class;
     uint8_t kind; /* wb_hid_t；RAW 时为 0 */
     uint8_t len;
-    uint8_t data[32];
+    uint8_t data[32]; /* 最长报告为 RAW（32 字节） */
 } wb_host_report_t;
 
 static wb_host_report_t s_fifo[WB_HOST_FIFO_DEPTH];
@@ -59,8 +68,10 @@ static uint8_t s_fallback_order[WB_HOST_FALLBACK_COUNT], s_fallback_count;
 static int32_t s_mouse_x, s_mouse_y, s_mouse_v;
 static uint8_t s_mouse_buttons;
 
+#if WB_DIAG_STATS
 uint32_t wb_host_raw_rejected;
 uint32_t wb_host_mouse_overflow;
+#endif
 
 static uint8_t *state_data(uint8_t kind) {
     switch (kind) {
@@ -131,7 +142,7 @@ static void submit_report(uint8_t cls, uint8_t kind, const uint8_t *data, uint8_
         fifo_push(cls, kind, data, len);
     } else if (cls == WB_HOST_RAW) {
         /* RAW不能合并或覆盖，计数仅表示主机缓存真正拒绝的新报告。 */
-        ++wb_host_raw_rejected;
+        WB_STAT_INC(wb_host_raw_rejected);
     } else {
         memcpy(state_data(kind), data, len);
         fallback_mark(kind);
@@ -142,10 +153,10 @@ static void mouse_accumulate(int32_t *total, int32_t delta) {
     /* 有界内存无法保存无限位移；饱和时显式计数，避免有符号溢出。 */
     if (delta > 0 && *total > INT32_MAX - delta) {
         *total = INT32_MAX;
-        ++wb_host_mouse_overflow;
+        WB_STAT_INC(wb_host_mouse_overflow);
     } else if (delta < 0 && *total < INT32_MIN - delta) {
         *total = INT32_MIN;
-        ++wb_host_mouse_overflow;
+        WB_STAT_INC(wb_host_mouse_overflow);
     } else {
         *total += delta;
     }
@@ -232,14 +243,15 @@ static uint8_t wb_leds(void) {
 static void wb_raw(uint8_t *data, uint8_t len) {
     /* 两无线链路均严格32字节且无前缀，拒绝的新RAW可由计数观察。 */
     if (!data || len != 32u) {
-        ++wb_host_raw_rejected;
+        WB_STAT_INC(wb_host_raw_rejected);
         return;
     }
     submit_report(WB_HOST_RAW, 0u, data, len);
 }
 #endif
 
-static host_driver_t s_wb_driver = {
+/* 驱动表只读，放 Flash 省 24 B RAM；QMK host 层只保存指针并调用其中的回调。 */
+static const host_driver_t s_wb_driver = {
     .keyboard_leds = wb_leds,
     .send_keyboard = wb_kbd,
     .send_nkro     = wb_nkro,
@@ -253,7 +265,7 @@ static host_driver_t s_wb_driver = {
 #ifdef RAW_ENABLE
 void wb_host_raw_receive(uint8_t *data, uint8_t len) {
     host_driver_t *driver = host_get_driver();
-    host_set_driver(&s_wb_driver);
+    host_set_driver((host_driver_t *)&s_wb_driver);
     raw_hid_receive(data, len);
     host_set_driver(driver);
 }
@@ -286,7 +298,7 @@ void wb_host_use_wireless(bool on) {
         s_saved_driver = host_get_driver();
         s_saved_nkro   = keymap_config.nkro;
         s_wireless = true;
-        host_set_driver(&s_wb_driver);
+        host_set_driver((host_driver_t *)&s_wb_driver);
     } else {
         s_wireless = false;
         /* 恢复有线驱动及其NKRO偏好。 */

@@ -95,6 +95,12 @@ int main(void) {
     }
     assert(sent[count - 1].payload[0] == 0x86u);
 
+    /* 初始GET_STATUS之后还有SET_MODE绑定的fresh探测，先确认该屏障。 */
+    ack_last();
+    step(2);
+    ack_last();
+    step(2);
+
     /* 注入假模组 4 字节 STATUS：BLE、槽1、已连接、电量80%。 */
     wb_frame_t st = {.type = 0x20u, .len = 4u, .payload = {0u, 0u, 1u, 80u}};
     inbox[inbox_n++] = st;

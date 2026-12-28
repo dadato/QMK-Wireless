@@ -238,17 +238,19 @@ typedef struct {
   */
 struct wb_kbd_s {
     const wb_kbd_cfg_t *cfg;            /*!< 用户配置指针，生命周期需覆盖运行期 */
-    uint32_t            idle_ms;        /*!< 生效的 IDLE 超时 */
-    uint32_t            standby_ms;     /*!< 生效的 STANDBY 超时 */
-    uint32_t            sleep_ms;       /*!< 生效的 SLEEP 超时 */
-    uint16_t            wake_guard_ms;  /*!< 生效的唤醒防抖窗口 */
-    uint8_t             low_pct;        /*!< 生效的低电量阈值 */
-    uint8_t             crit_pct;       /*!< 生效的严重低电量阈值 */
-    uint16_t            batt_period_ms; /*!< 生效的电量采样周期 */
-    bool                module_on, module_starting, usb_last;
+    /* 32 位时间戳集中排列，避免与 1 字节字段交错产生对齐空洞 */
     uint32_t            module_on_ms;
-    bool                restart_pending;
     uint32_t            restart_off_ms;
+    uint32_t            sync_retry_ms;  /*!< 身份同步失败后的重试时刻 */
+    uint32_t            last_activity_ms; /*!< 最近一次活动时刻 */
+    uint32_t            wake_ms;        /*!< 最近一次唤醒时刻 */
+    uint32_t            sleep_req_ms;   /*!< 深睡请求发出时刻 */
+    uint32_t            sleep_retry_at; /*!< 深睡失败后的下次重试时刻 */
+    uint32_t            last_sleep_sample_ms; /*!< 睡眠期间最近一次电量采样时刻 */
+    uint32_t            sync_ms;        /*!< 当前同步步骤起始时刻 */
+    /* 1 字节状态字段集中在后部 */
+    bool                module_on, module_starting, usb_last;
+    bool                restart_pending;
     uint8_t             saved_profile, start_mode;
     bool                started;        /*!< 是否已完成首次 wb_init */
     bool                have_status;    /*!< 是否收到过模组 STATUS */
@@ -265,14 +267,7 @@ struct wb_kbd_s {
     uint8_t             pending_profile; /*!< 待 BLE 模式生效后切换的槽位 1..3；0 表示无 */
     uint8_t             pending_ctrl_req;/*!< 待模块就绪后下发的控制请求；WB_REQ_COUNT 表示无 */
     uint8_t             pending_ctrl_arg;
-    uint32_t            sync_retry_ms;  /*!< 身份同步失败后的重试时刻 */
     bool                suspended;      /*!< 板级 suspend 标记 */
-    uint32_t            last_activity_ms; /*!< 最近一次活动时刻 */
-    uint32_t            wake_ms;        /*!< 最近一次唤醒时刻 */
-    uint32_t            sleep_req_ms;   /*!< 深睡请求发出时刻 */
-    uint32_t            sleep_retry_at; /*!< 深睡失败后的下次重试时刻 */
-    uint32_t            last_sleep_sample_ms; /*!< 睡眠期间最近一次电量采样时刻 */
-    uint32_t            sync_ms;        /*!< 当前同步步骤起始时刻 */
     bool                prev_comm_lost; /*!< 上一拍通讯失联状态 */
     uint8_t             prev_tx_error;  /*!< 上一拍协议错误码 */
     wb_kbd_snapshot_t   prev;           /*!< 上一拍状态快照，用于事件差分 */

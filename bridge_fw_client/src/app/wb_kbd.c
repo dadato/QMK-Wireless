@@ -161,6 +161,31 @@ static uint8_t max_profiles(const wb_kbd_t *k) {
     return (n >= 1u && n <= 3u) ? n : WB_KBD_DEFAULT_PROFILES;
 }
 
+/* 生效配置直接按“cfg 为 0 回落默认值”从 const 配置读取，省掉句柄里的 7 个冗余字段。 */
+static uint32_t cfg_idle_ms(const wb_kbd_t *k) {
+    return k->cfg->policy.idle_timeout_ms ? k->cfg->policy.idle_timeout_ms : WB_KBD_DEFAULT_IDLE_MS;
+}
+static uint32_t cfg_standby_ms(const wb_kbd_t *k) {
+    return k->cfg->policy.standby_timeout_ms ? k->cfg->policy.standby_timeout_ms : WB_KBD_DEFAULT_STANDBY_MS;
+}
+static uint32_t cfg_sleep_ms(const wb_kbd_t *k) {
+    return k->cfg->policy.sleep_timeout_ms ? k->cfg->policy.sleep_timeout_ms : WB_KBD_DEFAULT_SLEEP_MS;
+}
+static uint16_t cfg_wake_guard_ms(const wb_kbd_t *k) {
+    return k->cfg->policy.wake_guard_ms ? k->cfg->policy.wake_guard_ms : WB_KBD_DEFAULT_WAKE_GUARD_MS;
+}
+static uint8_t cfg_low_pct(const wb_kbd_t *k) {
+    return k->cfg->battery.low_pct ? k->cfg->battery.low_pct : WB_KBD_DEFAULT_LOW_PCT;
+}
+static uint8_t cfg_crit_pct(const wb_kbd_t *k) {
+    uint8_t crit = k->cfg->battery.crit_pct ? k->cfg->battery.crit_pct : WB_KBD_DEFAULT_CRIT_PCT;
+    uint8_t low  = cfg_low_pct(k);
+    return crit > low ? low : crit;
+}
+static uint16_t cfg_batt_period_ms(const wb_kbd_t *k) {
+    return k->cfg->battery.sample_period_ms ? k->cfg->battery.sample_period_ms : WB_KBD_DEFAULT_BATT_PERIOD_MS;
+}
+
 /**
   * @fn      sync_hw_mode
   * @brief   把“无 USB 时优先的无线模式”同步给通讯库。
@@ -684,7 +709,7 @@ static void power_task(wb_kbd_t *k) {
         }
         return;
     }
-    if ((uint32_t)(now - k->wake_ms) < k->wake_guard_ms) {
+    if ((uint32_t)(now - k->wake_ms) < cfg_wake_guard_ms(k)) {
         return; /* 唤醒防抖窗口内不重新计时入睡 */
     }
     uint32_t idle = idle_elapsed_ms(k);
@@ -692,18 +717,18 @@ static void power_task(wb_kbd_t *k) {
         idle = WB_KBD_ACTIVITY_UNAVAILABLE;
     }
     if (k->power == WB_KBD_POWER_ACTIVE) {
-        if (idle >= k->idle_ms) {
+        if (idle >= cfg_idle_ms(k)) {
             k->power = WB_KBD_POWER_IDLE;
         }
     }
     if (k->power == WB_KBD_POWER_IDLE) {
-        if (idle >= k->standby_ms) {
+        if (idle >= cfg_standby_ms(k)) {
             enter_standby(k);
             k->power = WB_KBD_POWER_STANDBY;
         }
     }
     if (k->power == WB_KBD_POWER_STANDBY) {
-        if (idle >= k->sleep_ms) {
+        if (idle >= cfg_sleep_ms(k)) {
             enter_sleep(k);
         }
     }
@@ -724,8 +749,7 @@ static void sleep_poll(wb_kbd_t *k) {
         return;
     }
     if (!(k->cfg->policy.flags & WB_KBD_POLICY_NO_WAKE_ON_CHARGE) && k->cfg->battery.sample) {
-        if ((uint32_t)(now - k->last_sleep_sample_ms) >=
-            (uint32_t)(k->batt_period_ms ? k->batt_period_ms : WB_KBD_DEFAULT_BATT_PERIOD_MS)) {
+        if ((uint32_t)(now - k->last_sleep_sample_ms) >= (uint32_t)cfg_batt_period_ms(k)) {
             uint16_t mv = 0u;
             uint8_t pct = 0u;
             bool charging = false;
@@ -780,8 +804,8 @@ static void fill_board_cfg(const wb_kbd_t *k) {
     s_board_cfg.usb_vid = c->identity.usb_vid;
     s_board_cfg.usb_pid = c->identity.usb_pid;
     s_board_cfg.max_ble_profile = max_profiles(k);
-    s_board_cfg.batt_low_pct = k->low_pct;
-    s_board_cfg.batt_crit_pct = k->crit_pct;
+    s_board_cfg.batt_low_pct = cfg_low_pct(k);
+    s_board_cfg.batt_crit_pct = cfg_crit_pct(k);
 
     memset(&s_board_ops, 0, sizeof(s_board_ops));
     s_board_ops.on_state = kbd_on_state;
@@ -876,24 +900,13 @@ bool wb_kbd_init(wb_kbd_t *k, const wb_kbd_cfg_t *cfg) {
     }
     memset(k, 0, sizeof(*k));
     k->cfg = cfg;
-    k->idle_ms = cfg->policy.idle_timeout_ms ? cfg->policy.idle_timeout_ms : WB_KBD_DEFAULT_IDLE_MS;
-    k->standby_ms = cfg->policy.standby_timeout_ms ? cfg->policy.standby_timeout_ms : WB_KBD_DEFAULT_STANDBY_MS;
-    k->sleep_ms = cfg->policy.sleep_timeout_ms ? cfg->policy.sleep_timeout_ms : WB_KBD_DEFAULT_SLEEP_MS;
-    k->wake_guard_ms = cfg->policy.wake_guard_ms ? cfg->policy.wake_guard_ms : WB_KBD_DEFAULT_WAKE_GUARD_MS;
-    k->low_pct = cfg->battery.low_pct ? cfg->battery.low_pct : WB_KBD_DEFAULT_LOW_PCT;
-    k->crit_pct = cfg->battery.crit_pct ? cfg->battery.crit_pct : WB_KBD_DEFAULT_CRIT_PCT;
-    k->batt_period_ms = cfg->battery.sample_period_ms ? cfg->battery.sample_period_ms
-                                                      : WB_KBD_DEFAULT_BATT_PERIOD_MS;
     k->power = WB_KBD_POWER_ACTIVE;
     k->saved_profile = 1u;
     k->pending_ctrl_req = WB_REQ_COUNT;
     k->last_wireless_mode = (uint8_t)WB_KBD_MODE_BLE;
     k->last_activity_ms = now_ms();
-    k->wake_ms = k->last_activity_ms - k->wake_guard_ms;
+    k->wake_ms = k->last_activity_ms - cfg_wake_guard_ms(k);
 
-    if (k->crit_pct > k->low_pct) {
-        k->crit_pct = k->low_pct;
-    }
     fill_board_cfg(k);
     s_active = k;
     wb_board_bind(&s_board_cfg, &s_board_ops);

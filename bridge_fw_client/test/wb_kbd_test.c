@@ -317,6 +317,9 @@ static void hard_power_tests(void) {
     memset(&wake_nkro, 0, sizeof(wake_nkro));
     host_get_driver()->send_nkro(&wake_nkro);
     run_task(100u);
+    for (unsigned i = mark; i < sent_count; ++i) { assert(sent[i].type != WB_TYPE_HID); }
+    inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 63u);
+    run_task(0u);
     unsigned nkro_reports = 0;
     for (unsigned i = mark; i < sent_count; ++i) {
         if (sent[i].type == WB_TYPE_HID && sent[i].payload[0] == 2u) {
@@ -515,6 +518,9 @@ int main(void) {
     assert(!wb_kbd_process_record(&kb, WB_PROFILE_2, &rec));
     run_task(0u);
     assert(find_cmd(mark, WB_CMD_SET_MODE) != NULL);
+    assert(find_cmd(mark, WB_CMD_SET_CHANNEL) == NULL); /* ACK受理不足以切槽。 */
+    inject_status(WB_WIRE_MODE_BLE, 0u, WB_LINK_CONNECTED, 80u);
+    run_task(0u);
     f = find_cmd(mark, WB_CMD_SET_CHANNEL);
     assert(f != NULL && f->len == 3u && f->payload[2] == 1u);
     inject_status(WB_WIRE_MODE_BLE, 1u, WB_LINK_CONNECTED, 80u);

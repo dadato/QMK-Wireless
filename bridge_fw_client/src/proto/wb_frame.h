@@ -18,7 +18,11 @@
 #define WB_HDR_LEN 4u
 #define WB_CRC_LEN 4u
 #define WB_FRAME_OVERHEAD 10u
-#define WB_MAX_PAYLOAD 64u
+/* 线格式允许最大 64 字节载荷；小板可编译期收窄（实际最大用量 34 字节：
+ * HID NKRO 31+3、RAW 32、身份文本 ≤26），收窄会同步缩小收发帧缓冲与队列长短帧尾部。 */
+#ifndef WB_MAX_PAYLOAD
+#    define WB_MAX_PAYLOAD 64u
+#endif
 #define WB_FRAME_MAX (WB_FRAME_OVERHEAD + WB_MAX_PAYLOAD)
 
 /* 线格式允许的类型码范围，仅用于成帧校验与重同步。 */

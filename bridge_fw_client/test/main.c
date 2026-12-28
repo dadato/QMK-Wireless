@@ -53,11 +53,29 @@ static void acknowledge(const wb_frame_t *f, uint8_t status) {
                      .payload={f->type, f->seq, status}};
     wb_on_frame(&ack);
 }
+static uint8_t module_mode;
+static bool module_pair;
+static void complete_frame(void) {
+    wb_frame_t *f = &sent[count - 1u];
+    bool probe = wb_mode_switching() && f->type == WB_TYPE_COMMAND &&
+                 f->payload[0] == WB_CMD_GET_STATUS;
+    if (f->type == WB_TYPE_COMMAND && f->payload[0] == WB_CMD_SET_MODE) {
+        module_mode = f->payload[2];
+    }
+    acknowledge(f, 0);
+    if (probe) {
+        if (!module_pair) {
+            wb_frame_t st = {.type=WB_TYPE_STATUS, .len=8, .payload={module_mode,0,3,0,80,0,0,0}};
+            wb_on_frame(&st);
+        }
+        --count; /* 既有测试只统计业务帧；专属ready探测在下方回归单独断言。 */
+    }
+}
 static void drain(void) {
     for (unsigned i = 0; i < 40; ++i) {
         unsigned before = count;
         wb_task();
-        if (count > before) { acknowledge(&sent[count-1], 0); }
+        if (count > before) { complete_frame(); }
     }
 }
 /* 推进时间并逐帧确认，确保队列彻底排空（含重传与周期轮询）。 */
@@ -65,7 +83,7 @@ static void settle(void) {
     for (unsigned i = 0; i < 80; ++i) {
         unsigned before = count;
         wb_task();
-        if (count > before) { acknowledge(&sent[count-1], 0); }
+        if (count > before) { complete_frame(); }
         now += 121u;
     }
 }
@@ -159,6 +177,109 @@ static void framing(void) {
     b[5]=65; assert(!decode(b,6,&f));
     wb_rx_reset(); wb_rx_byte(0xD3,NULL); b[5]=8; assert(decode(b,n,&f));
 }
+static void switching_regression(void) {
+    for (unsigned pass = 0u; pass < 2u; ++pass) {
+        uint8_t a = pass ? WB_MODE_2G4 : WB_MODE_BLE;
+        uint8_t b = pass ? WB_MODE_BLE : WB_MODE_2G4;
+        uint8_t old = wb_mode();
+        count = 0u;
+        wb_set_hw_wireless_mode(a);
+        wb_mode_request(a);
+        for (unsigned guard = 0u; guard < 8u; ++guard) {
+            wb_task();
+            if (sent[count - 1u].payload[0] == WB_CMD_SET_MODE) { break; }
+            acknowledge(&sent[count - 1u], 0u);
+        }
+        wb_frame_t first = sent[count - 1u];
+        assert(first.payload[0] == WB_CMD_SET_MODE);
+        wb_set_hw_wireless_mode(b);
+        wb_mode_request(b);
+        wb_frame_t st = {.type=WB_TYPE_STATUS, .len=8, .payload={pass ? 0u : 1u,0,3,0,80,0,0,0}};
+        wb_on_frame(&st); /* ACK前的目标STATUS不能ready。 */
+        acknowledge(&first, 0u);
+        assert(wb_mode() == old && wb_mode_switching() && wb_host_starting());
+        wb_task();
+        wb_frame_t second = sent[count - 1u];
+        assert(second.payload[0] == WB_CMD_SET_MODE && second.payload[2] == st.payload[0]);
+        acknowledge(&first, 0u); /* 晚到/重复A ACK不能清掉B。 */
+        acknowledge(&second, 0u);
+        report_keyboard_t key = {0};
+        key.keys[0] = 4u; driver->send_keyboard(&key);
+        key.keys[0] = 0u; driver->send_keyboard(&key);
+        key.keys[0] = 5u; driver->send_keyboard(&key);
+        key.keys[0] = 0u; driver->send_keyboard(&key);
+        wb_task();
+        wb_frame_t probe = sent[count - 1u];
+        assert(probe.payload[0] == WB_CMD_GET_STATUS);
+        acknowledge(&probe, 2u);
+        assert(wb_tx_error == 2u && wb_mode_switching() && wb_host_starting());
+        unsigned failed_count = count;
+        now += 2000u; wb_task(); /* 绕过被拒队首的活性探测。 */
+        assert(count > failed_count && sent[count - 1u].payload[0] == WB_CMD_GET_STATUS &&
+               sent[count - 1u].seq != probe.seq);
+        acknowledge(&sent[count - 1u], 0u); /* 非屏障探测ACK不能ready。 */
+        assert(wb_tx_error == 2u && wb_mode() == old);
+        wb_on_frame(&st);
+        assert(!wb_tx_error && wb_mode() == old && wb_mode_switching() && wb_host_starting());
+        wb_task();
+        assert(sent[count - 1u].seq == probe.seq);
+        acknowledge(&probe, WB_ECODE_BUSY);
+        wb_on_frame(&st); /* ACK后的复位前STATUS也不能ready。 */
+        wb_task();
+        assert(wb_mode() == old && wb_mode_switching() && wb_host_starting());
+        now += 120u; wb_task();
+        assert(probe.type == sent[count - 1u].type && probe.seq == sent[count - 1u].seq &&
+               probe.len == sent[count - 1u].len && !memcmp(probe.payload, sent[count - 1u].payload, probe.len));
+        for (unsigned i = 0u; i < count; ++i) {
+            assert(sent[i].type != WB_TYPE_HID || sent[i].payload[5] == 0u);
+        }
+        acknowledge(&probe, 0u);
+        assert(wb_mode_switching() && wb_host_starting());
+        wb_on_frame(&st);
+        assert(wb_mode() == b && !wb_mode_switching() && !wb_host_starting());
+        unsigned mark = count;
+        drain();
+        unsigned reports = 0u;
+        for (unsigned i = mark; i < count; ++i) {
+            if (sent[i].type == WB_TYPE_HID && sent[i].payload[0] == 1u) {
+                assert(sent[i].payload[5] == (reports == 0u ? 4u : reports == 2u ? 5u : 0u));
+                ++reports;
+            }
+        }
+        assert(reports == 4u);
+        wb_mode_request(WB_MODE_USB); drain();
+    }
+    count = 0u;
+    uint8_t old = wb_mode();
+    wb_set_hw_wireless_mode(WB_MODE_BLE);
+    wb_mode_request(WB_MODE_BLE_PAIR);
+    wb_task();
+    assert(sent[count - 1u].payload[0] == WB_CMD_SET_MODE);
+    acknowledge(&sent[count - 1u], 0u);
+    wb_task();
+    wb_frame_t probe = sent[count - 1u];
+    assert(probe.payload[0] == WB_CMD_GET_STATUS);
+    wb_frame_t st = {.type=WB_TYPE_STATUS, .len=8, .payload={0,0,3,0,80,0,0,0}};
+    for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+        acknowledge(&probe, 2u);
+        if (attempt < 2u) {
+            assert(wb_tx_error == 2u && wb_mode_switching());
+            wb_on_frame(&st);
+            assert(!wb_tx_error && wb_mode() == old && wb_mode_switching() && wb_host_starting());
+            wb_task();
+            assert(sent[count - 1u].seq == probe.seq);
+        }
+    }
+    assert(!wb_tx_error && !wb_mode_switching() && !wb_host_starting() && wb_tx_idle());
+    assert(wb_mode() == old && !wb_host_is_wireless());
+    unsigned mark = count;
+    wb_task(); /* 冷却期间不重启切换或发送PAIR/HID。 */
+    assert(count == mark);
+    now += 1000u;
+    wb_mode_request(WB_MODE_BLE); drain();
+    assert(!wb_mode_switching() && wb_mode() == WB_MODE_BLE);
+    puts("PASS: consecutive ACK binding, permanent probe STATUS retry/drop recovery, BUSY ready barrier, startup keys");
+}
 int main(void) {
     framing();
     uint8_t seq=wb_seq_peek();
@@ -204,7 +325,9 @@ int main(void) {
     count=0; wb_tx_hid(WB_HID_KEYBOARD,key,8); wb_tx_raw(raw,32);
     wb_cmd(WB_CMD_SET_CHANNEL,(uint8_t[]){2},1);
     wb_cmd(WB_CMD_PAIR,NULL,0);
+    module_pair=true;
     wb_mode_request(WB_MODE_2G4_PAIR); drain();
+    module_pair=false;
     assert(count==6); /* 旧RAW丢弃；STATUS确认前不得发送PAIR */
     const uint8_t sizes[]={8,31,4,2,1};
     for (unsigned i=0;i<5;++i) {
@@ -387,6 +510,7 @@ int main(void) {
     assert(!wb_set_usb_ids(1,0));
     assert(!wb_cmd_enqueue(0x3F,raw,1));
     assert(wb_command_dropped==usb_id_drops+10 && count==before_usb);
+    switching_regression();
     puts("PASS: CRC32/resync, ACK stop-and-wait/BUSY, permanent-error probe recovery + blocked, deferred mode switch, link-loss detect, dual long-frame slots, HID/mouse/RAW backlog, STATUS/LED/OFFLINE, USB identity/auto-sync");
     return 0;
 }

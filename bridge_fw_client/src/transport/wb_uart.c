@@ -25,6 +25,11 @@
 #define WB_BAUD 921600u
 #endif
 
+/* 台架诊断变量（SWD 可读）；小板可 -DWB_DIAG_STATS=0 省约 40 B RAM。 */
+#ifndef WB_DIAG_STATS
+#define WB_DIAG_STATS 1
+#endif
+
 static SerialConfig s_uart_cfg = {
     .speed = WB_BAUD,
     .cr1   = 0u,
@@ -40,6 +45,7 @@ static uint16_t s_tx_len, s_tx_offset;
 static uint32_t s_tx_cancel_ms;
 static bool s_tx_cancel_guard;
 
+#if WB_DIAG_STATS
 /* Bench diagnostics: raw byte / frame counters, readable over SWD so the link
  * can be judged without a logic analyser (COM10 may be off the module). */
 volatile uint32_t wb_dbg_rx_bytes  = 0u;
@@ -56,6 +62,7 @@ volatile uint8_t  wb_dbg_tx_cmd  = 0u;
 volatile uint32_t wb_dbg_tx_cnt  = 0u;
 volatile uint8_t  wb_dbg_tx_hist[8];
 volatile uint8_t  wb_dbg_tx_hist_idx = 0u;
+#endif
 
 uint32_t wb_now_ms(void) {
     return TIME_I2MS(chVTGetSystemTime());
@@ -155,10 +162,12 @@ uint16_t wb_uart_send(uint8_t type, uint8_t seq,
     uint16_t n = s_tx_len;
     s_tx_len = 0u;
     s_last_tx_ms = wb_now_ms();
+#if WB_DIAG_STATS
     wb_dbg_tx_cmd = type;
     wb_dbg_tx_cnt++;
     wb_dbg_tx_hist[wb_dbg_tx_hist_idx & 0x07u] = type;
     wb_dbg_tx_hist_idx++;
+#endif
     return n;
 }
 
@@ -171,12 +180,16 @@ bool wb_uart_poll(wb_frame_t *out) {
         if (r < (msg_t)0) {
             break; /* error state */
         }
+#if WB_DIAG_STATS
         wb_dbg_rx_bytes++;
         wb_dbg_raw[wb_dbg_raw_idx & 0x0Fu] = (uint8_t)r;
         wb_dbg_raw_idx++;
+#endif
         if (wb_rx_byte((uint8_t)r, out)) {
             got    = true;
+#if WB_DIAG_STATS
             wb_dbg_rx_frames++;
+#endif
             s_last_rx_ms = wb_now_ms();
             break; /* one frame per poll is enough; rest drained next tick */
         }
