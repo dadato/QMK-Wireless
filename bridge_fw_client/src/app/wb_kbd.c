@@ -1563,16 +1563,10 @@ bool wb_kbd_process_record(wb_kbd_t *k, uint16_t keycode, keyrecord_t *record) {
     if (!record->event.pressed) {
         return true;
     }
-    if (keycode < WB_MODE_NEXT || keycode > WB_UNPAIR_ALL) {
+    if (keycode < WB_KC_BLE || keycode > WB_PROFILE_3) {
         return true;
     }
     switch (keycode) {
-        case WB_MODE_NEXT:
-            wb_kbd_mode_next(k);
-            break;
-        case WB_KC_USB:
-            wb_kbd_mode_set(k, WB_KBD_MODE_USB);
-            break;
         case WB_KC_BLE:
             wb_kbd_mode_set(k, WB_KBD_MODE_BLE);
             break;
@@ -1582,18 +1576,6 @@ bool wb_kbd_process_record(wb_kbd_t *k, uint16_t keycode, keyrecord_t *record) {
         case WB_PAIR:
             wb_kbd_pair(k);
             break;
-        case WB_UNPAIR:
-            wb_kbd_unpair(k);
-            break;
-        case WB_RESET:
-            wb_kbd_reset_module(k);
-            break;
-        case WB_HOST_NEXT:
-            wb_kbd_profile_next(k);
-            break;
-        case WB_HOST_PREV:
-            wb_kbd_profile_prev(k);
-            break;
         case WB_PROFILE_1:
             wb_kbd_profile_set(k, 1u);
             break;
@@ -1602,9 +1584,6 @@ bool wb_kbd_process_record(wb_kbd_t *k, uint16_t keycode, keyrecord_t *record) {
             break;
         case WB_PROFILE_3:
             wb_kbd_profile_set(k, 3u);
-            break;
-        case WB_UNPAIR_ALL:
-            wb_kbd_unpair_all(k);
             break;
         default:
             break;

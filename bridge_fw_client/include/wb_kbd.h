@@ -30,7 +30,7 @@
   *       return process_record_user(kc, rec);
   *   }
   * rules.mk 中加入 wb_kbd.c 与 wb_kbd_qmk.c（QMK 适配，提供 USB 在位与空闲检测）。
-  * 键码沿用 wb_keycodes.h 的 WB_MODE_NEXT / WB_PAIR / WB_PROFILE_1..3 等。
+  * 键码沿用 wb_keycodes.h 的 WB_KC_BLE / WB_KC_2G4 / WB_PAIR / WB_PROFILE_1..3。
   *
   ******************************************************************************
   */

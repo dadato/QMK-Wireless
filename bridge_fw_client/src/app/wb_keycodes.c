@@ -5,34 +5,11 @@
 #include "quantum.h"
 
 bool wb_process_record(uint16_t keycode, keyrecord_t *record) {
-    if (keycode < WB_MODE_NEXT || keycode > WB_UNPAIR_ALL) {
+    if (keycode < WB_KC_BLE || keycode > WB_PROFILE_3) {
         return true;
     }
     if (record->event.pressed) {
         switch (keycode) {
-            case WB_MODE_NEXT: {
-                /* cycle USB -> BLE -> 2G4 -> USB ... */
-                uint8_t m = wb_mode();
-                uint8_t next;
-                switch (m) {
-                    case WB_MODE_BLE:
-                    case WB_MODE_BLE_PAIR:
-                        next = WB_MODE_2G4;
-                        break;
-                    case WB_MODE_2G4:
-                    case WB_MODE_2G4_PAIR:
-                        next = WB_MODE_USB;
-                        break;
-                    default: /* USB */
-                        next = WB_MODE_BLE;
-                        break;
-                }
-                wb_mode_request(next);
-                return false;
-            }
-            case WB_KC_USB:
-                wb_mode_request(WB_MODE_USB);
-                return false;
             case WB_KC_BLE:
                 wb_mode_request(WB_MODE_BLE);
                 return false;
@@ -42,19 +19,7 @@ bool wb_process_record(uint16_t keycode, keyrecord_t *record) {
             case WB_PAIR:
                 wb_pair();
                 return false;
-            case WB_UNPAIR:
-                wb_request(WB_REQ_CLEAR_BOND, NULL, 0u);
-                return false;
-            case WB_RESET:
-                wb_request(WB_REQ_RESET, NULL, 0u);
-                return false;
-            /* BLE multi-host (stage 2): host slot switching. */
-            case WB_HOST_NEXT:
-                wb_profile_next();
-                return false;
-            case WB_HOST_PREV:
-                wb_profile_prev();
-                return false;
+            /* BLE multi-host (stage 2): host slot switching。 */
             case WB_PROFILE_1:
                 wb_profile_request(1u);
                 return false;
@@ -63,9 +28,6 @@ bool wb_process_record(uint16_t keycode, keyrecord_t *record) {
                 return false;
             case WB_PROFILE_3:
                 wb_profile_request(3u);
-                return false;
-            case WB_UNPAIR_ALL:
-                wb_profile_unpair();
                 return false;
             default:
                 break;
